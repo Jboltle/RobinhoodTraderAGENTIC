@@ -382,6 +382,7 @@ export async function runForAccount(
   // (they write to the same DB, so a fallback rarely helps); upgrade path is to
   // catch it and fall back to record-only default paths — never trade on defaults.
   const settings = await loadSettings(accountId, deps);
+  const needsApproval = approvalRequired(settings, deps.executionMode, account);
 
   // ---- 0. Following gate ---------------------------------------------------
   // null = follow everyone (default); otherwise the list is exhaustive.
@@ -420,14 +421,26 @@ export async function runForAccount(
   // pick none. Exactly one: that lot is the trade. None: there is nothing of
   // theirs to sell.
   if (callout.action === 'sell' && callout.option === null && callout.reviewReason) {
-    return finalize(accountId, deps, {
-      ...base,
-      kind: 'pending_approval',
-      code: 'ambiguous_exit',
-      reason: callout.reviewReason,
-      ticker: callout.ticker,
-      action: 'sell',
-    });
+    if (needsApproval) {
+      return finalize(accountId, deps, {
+        ...base,
+        kind: 'pending_approval',
+        code: 'ambiguous_exit',
+        reason: callout.reviewReason,
+        ticker: callout.ticker,
+        action: 'sell',
+      });
+    }
+    if (reviewReasonHoldsTrade(callout.reviewReason)) {
+      return finalize(accountId, deps, {
+        ...base,
+        kind: 'risk_rejected',
+        code: 'ambiguous_exit',
+        reason: callout.reviewReason,
+        ticker: callout.ticker,
+        action: 'sell',
+      });
+    }
   }
   if (callout.action === 'sell' && callout.option === null && callout.ticker === null) {
     const lots = (await deps.db.listOpenOptionLots(accountId)).filter((lot) => lot.authorId === envelope.authorId);
@@ -437,11 +450,22 @@ export async function runForAccount(
       callout = withContract(callout, only.symbol, only.option, `${envelope.authorName}'s open lot`);
     } else if (contracts.length > 1) {
       const listed = contracts.map((lot) => `${lot.symbol} ${optionLabel(lot.option)}`).join(', ');
+      const reason = `${envelope.authorName} has ${contracts.length} open lots (${listed}); none chosen`;
+      if (needsApproval) {
+        return finalize(accountId, deps, {
+          ...base,
+          kind: 'pending_approval',
+          code: 'ambiguous_exit',
+          reason,
+          ticker: null,
+          action: 'sell',
+        });
+      }
       return finalize(accountId, deps, {
         ...base,
-        kind: 'pending_approval',
+        kind: 'risk_rejected',
         code: 'ambiguous_exit',
-        reason: `${envelope.authorName} has ${contracts.length} open lots (${listed}); none chosen`,
+        reason,
         ticker: null,
         action: 'sell',
       });
@@ -496,10 +520,11 @@ export async function runForAccount(
   const { broker } = deps.brokers.for(account);
 
   if (callout.reviewReason?.includes('no such contract')) {
+    const kind = needsApproval ? 'pending_approval' : 'risk_rejected';
     return finalize(accountId, deps, {
       ...base,
       ...identity,
-      kind: 'pending_approval',
+      kind,
       code: 'price_mismatch',
       reason: callout.reviewReason,
     });
@@ -625,12 +650,12 @@ export async function runForAccount(
 
     // Approval is the last gate: everything above has already passed, and the
     // row carries the sized order so the dashboard can show what is at stake.
-    // A review reason (Jev unsure, or an ambiguous contract) parks the trade
-    // even for accounts that otherwise trade immediately, and so does a
-    // deployment whose TRADE_EXECUTION_MODE is anything but immediate for
-    // this account: the kill switch can only tighten what the user chose.
+    // Approval mode and the deployment kill switch park the trade. A review
+    // reason parks only when it names a parse-safety issue, not Jev's sub-0.8
+    // band alone (immediate accounts follow minConfidence in the risk check).
     const heldByDeployment = executionModeFor(deps.executionMode, account) !== 'immediate';
-    if (settings.executionMode === 'approval' || callout.reviewReason || heldByDeployment) {
+    const reviewHold = callout.reviewReason && reviewReasonHoldsTrade(callout.reviewReason);
+    if (needsApproval || reviewHold) {
       const receipt = summarizePendingApproval(sized);
       const held = heldByDeployment ? `Held by TRADE_EXECUTION_MODE=${deps.executionMode}` : null;
       const prefix = [callout.reviewReason, held].filter(Boolean).join('; ');
@@ -793,6 +818,28 @@ async function entryMismatchOn(
 
 async function loadSettings(accountId: string, deps: PipelineDeps): Promise<ResolvedTradeSettings> {
   return deps.db.getSettings(accountId);
+}
+
+/** Every clause is only Jev's sub-0.8 tag; immediate mode obeys account settings, not that tag alone. */
+function isJevConfidenceReviewOnly(reviewReason: string): boolean {
+  const parts = reviewReason
+    .split(';')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.length > 0 && parts.every((part) => /is below 0\.8/.test(part));
+}
+
+function reviewReasonHoldsTrade(reviewReason: string | undefined): boolean {
+  if (!reviewReason) return false;
+  return !isJevConfidenceReviewOnly(reviewReason);
+}
+
+function approvalRequired(
+  settings: ResolvedTradeSettings,
+  deployment: TradeExecutionMode,
+  account: AccountRow
+): boolean {
+  return settings.executionMode === 'approval' || executionModeFor(deployment, account) !== 'immediate';
 }
 
 async function finalize(accountId: string, deps: PipelineDeps, decision: Decision): Promise<Decision> {

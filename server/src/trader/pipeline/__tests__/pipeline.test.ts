@@ -727,7 +727,7 @@ describe('fan-out — error paths', () => {
       }
     );
 
-    expect(decision.kind).toBe('pending_approval');
+    expect(decision.kind).toBe('risk_rejected');
     expect(decision.code).toBe('price_mismatch');
     expect(decision.reason).toMatch(/no such contract/);
     expect(placedOrders(broker, 'option')).toHaveLength(0);
@@ -778,7 +778,7 @@ describe('fan-out — error paths', () => {
 
     expect(brokerByUser.get(USER)!.confirmInstrument).not.toHaveBeenCalled();
     const [decision] = await db.listDecisions(OTHER_USER, 10);
-    expect(decision!.kind).toBe('pending_approval');
+    expect(decision!.kind).toBe('risk_rejected');
     expect(decision!.code).toBe('price_mismatch');
     expect(decision!.reason).toMatch(/no such contract/);
     expect(placedOrders(brokerByUser.get(OTHER_USER)!, 'option')).toHaveLength(0);
@@ -1042,7 +1042,7 @@ describe('fan-out — which session checks the entry', () => {
         },
       },
       asked: ['getMark', 'confirmInstrument'],
-      outcome: { kind: 'pending_approval', code: 'price_mismatch' },
+      outcome: { kind: 'risk_rejected', code: 'price_mismatch' },
     },
     {
       // The strike was already read against spot (150), and that verdict stands.
@@ -1458,7 +1458,7 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
 
   const ENTRY = "I'm Entering\n**Option:** QQQ 707 C 6/11\n**Entry:** 0.97";
 
-  it('trades a confident Buy at the template price, and parks a 0.6-0.8 one even in immediate mode', async () => {
+  it('trades a confident Buy at the template price, and submits a 0.75 in immediate mode when minConfidence allows', async () => {
     const confident = setupJev(verdict('BUY', 0.9));
     await createMessageProcessor(confident.deps).process(message(ENTRY));
     expect((await confident.db.listDecisions(USER, 10))[0]).toMatchObject({
@@ -1468,10 +1468,22 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
 
     const unsure = setupJev(verdict('BUY', 0.75));
     await createMessageProcessor(unsure.deps).process(message(ENTRY));
-    const [parked] = await unsure.db.listDecisions(USER, 10);
+    const [traded] = await unsure.db.listDecisions(USER, 10);
+    expect(traded).toMatchObject({
+      kind: 'submitted',
+      order: { symbol: 'QQQ', side: 'buy', orderType: 'limit', limitPrice: 0.97 },
+    });
+    expect(placedOrders(unsure.broker, 'option')).toHaveLength(1);
+  });
+
+  it('still parks a sub-0.8 Jev Buy when the account is in approval mode', async () => {
+    const { db, deps, broker } = setupJev(verdict('BUY', 0.75));
+    db.seedSettings(USER, { ...TRADING_SETTINGS, executionMode: 'approval' });
+    await createMessageProcessor(deps).process(message(ENTRY));
+    const [parked] = await db.listDecisions(USER, 10);
     expect(parked).toMatchObject({ kind: 'pending_approval' });
     expect(parked!.reason).toMatch(/^Jev BUY 0\.75 .* is below 0\.8\. Approval required: BUY/);
-    expect(placedOrders(unsure.broker, 'option')).toHaveLength(0);
+    expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
   it('skips a lotto entry as lotto_blocked until the user turns lotto trades on', async () => {
@@ -1489,10 +1501,11 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
     expect((await on.db.listDecisions(USER, 10))[0]).toMatchObject({ kind: 'submitted', order: { quantity: 2 } });
   });
 
-  it("uses Jev's cutoffs instead of the user's minConfidence", async () => {
-    const { db, deps } = setupJev(verdict('BUY', 0.85), {}, { minConfidence: 0.9 });
+  it("respects the user's minConfidence on the Jev path", async () => {
+    const { db, deps, broker } = setupJev(verdict('BUY', 0.85), {}, { minConfidence: 0.9 });
     await createMessageProcessor(deps).process(message(ENTRY));
-    expect((await db.listDecisions(USER, 10))[0]!.kind).toBe('submitted');
+    expect((await db.listDecisions(USER, 10))[0]).toMatchObject({ kind: 'risk_rejected', code: 'low_confidence' });
+    expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
   it('never trades an Average and writes no trade rows', async () => {
@@ -1543,7 +1556,7 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
     expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
-  it("sends an exit to approval when the Caller has several live entries in the ticker", async () => {
+  it("rejects an exit in immediate mode when the Caller has several live entries in the ticker", async () => {
     const { db, deps, broker } = setupJev(verdict('SELL', 0.95), holding(710, 3));
     const entryAt = (strike: number, sentAt: string) =>
       db.seedMessage({
@@ -1565,7 +1578,7 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
     await createMessageProcessor(deps).process(message('Out of QQQ'));
 
     const [decision] = await db.listDecisions(USER, 10);
-    expect(decision).toMatchObject({ kind: 'pending_approval', code: 'ambiguous_exit', order: null });
+    expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'ambiguous_exit', order: null });
     expect(decision!.reason).toMatch(/Bishop has 2 open QQQ entries/);
     expect(decision!.reason).toMatch(/707C/);
     expect(decision!.reason).toMatch(/710C/);
