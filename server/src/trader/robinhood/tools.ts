@@ -740,7 +740,8 @@ async function withRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
       // Deterministic answers: retrying cannot change them, only delay them.
       if (err instanceof BrokerUnavailableError || err instanceof SymbolNotFoundError) throw err;
       lastErr = err;
-      log.warn('tool call failed, will retry', {
+      // Tool and reason in the message: the log viewer shows only the message.
+      log.warn(`tool call failed, will retry: ${label} (attempt ${i + 1}/${RETRY_ATTEMPTS}): ${(err as Error).message}`, {
         label,
         attempt: i + 1,
         attempts: RETRY_ATTEMPTS,

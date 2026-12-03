@@ -449,6 +449,26 @@ describe('sweepMaxLoss', () => {
     expect(afterRetry.filter((d) => d.kind === 'max_loss_exit')).toHaveLength(1);
   });
 
+  it('puts a failed close on the feed with its reason, once per retry window, and keeps retrying', async () => {
+    const contract = { optionType: 'call' as const, strike: 707, expiration: '2026-06-11' };
+    const { db, broker, flattening, deps } = setupMonitor({
+      maxLossPct: 50,
+      optionPositions: [{ symbol: 'QQQ', ...contract, quantity: 2 }],
+      markFor: () => 0.75,
+    });
+    db.seedDecision(USER, submittedBuy('QQQ', 1.5, contract));
+    broker.placeOrder.mockRejectedValue(new Error('insufficient contracts available'));
+
+    await sweepMaxLoss(deps, flattening);
+    await sweepMaxLoss(deps, flattening);
+
+    expect(placedOrders(broker, 'option')).toHaveLength(2);
+    const failed = (await db.listDecisions(USER, 10)).filter((d) => d.messageId.startsWith('max-loss-failed:'));
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ kind: 'execution_failed', ticker: 'QQQ', action: 'sell' });
+    expect(failed[0]!.reason).toContain('insufficient contracts available');
+  });
+
   it('re-sells after the retry TTL when the close died but the position is still open', async () => {
     const contract = { optionType: 'call' as const, strike: 707, expiration: '2026-06-11' };
     const { db, broker, flattening, deps, nowRef } = setupMonitor({

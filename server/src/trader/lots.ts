@@ -255,3 +255,28 @@ export function stopTrigger(fill: number, maxLossPct: number): number {
 export function isFullClose(exitPortion: ExitPortion | null | undefined, tickerOnlyExit: boolean | undefined): boolean {
   return tickerOnlyExit === true || exitPortion?.kind === 'all';
 }
+
+/** Today's date in New York, as YYYY-MM-DD: the calendar an option expires on. */
+export function newYorkDate(now: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+}
+
+/**
+ * True once the contract's expiration day has passed in New York. The ledger
+ * never closes a lot that expired unsold, so without this every monitor kept
+ * quoting dead contracts every sweep, forever: each quote failed and was
+ * retried three times, which is the after-hours retry storm in production.
+ */
+export function lotExpired(lot: Pick<OpenOptionLot, 'option'>, now: Date): boolean {
+  return lot.option.expiration < newYorkDate(now);
+}
+
+/** The lots a monitor should still watch: open and not yet expired. */
+export function liveLots<T extends Pick<OpenOptionLot, 'option'>>(lots: readonly T[], now: Date): T[] {
+  return lots.filter((lot) => !lotExpired(lot, now));
+}

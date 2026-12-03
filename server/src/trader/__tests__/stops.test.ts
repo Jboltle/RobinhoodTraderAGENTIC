@@ -395,6 +395,7 @@ describe('own-target ladder over a stop that had already filled', () => {
       quotes: createQuoteSource({ db, brokers }),
       events: new TraderEvents(),
       executionMode: 'immediate' as const,
+      now: () => new Date('2026-06-11T15:00:00.000Z'),
     };
 
     expect(await sweepLadders(deps)).toBe(0);
