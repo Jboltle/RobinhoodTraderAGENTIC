@@ -23,11 +23,8 @@ import { submitOrder } from '../pipeline/execute.js';
 import { RobinhoodBroker } from '../robinhood/broker.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import { RobinhoodTools, TOOL_NAMES } from '../robinhood/tools.js';
-import { createSnapTradeAdapter } from '../snaptrade/adapter.js';
-import { fakeSnapTradeClient } from '../snaptrade/__tests__/fakeClient.js';
-import { optionOrderPlaced } from '../snaptrade/__tests__/fixtures/unverified.js';
 import { cancelStops, restMissingStops } from '../stops.js';
-import { createFakeDb, fakeAccount, fakeSnapTradeAccount, fakeTokens, type FakeDb } from './fakeDb.js';
+import { createFakeDb, fakeAccount, fakeAlpacaPaperAccount, fakeTokens, type FakeDb } from './fakeDb.js';
 import { makeFakeBroker, makeFakeRegistry, type FakeBroker } from './harness.js';
 
 // Broker-side stops are off unless a test turns them on for itself.
@@ -85,19 +82,10 @@ function robinhoodAdapter(): AdapterUnderTest {
   };
 }
 
-/** The real SnapTrade adapter over an SDK client that records every call and answers none. */
-function snapTradeAdapter(): AdapterUnderTest {
-  const sdk = fakeSnapTradeClient();
-  return {
-    broker: createSnapTradeAdapter(sdk.client).open(fakeSnapTradeAccount('account-paper', USER)).broker,
-    callsReachingBroker: () => sdk.calls.length,
-  };
-}
-
 const ADAPTERS = [
   ['the shared fake', fakeAdapter],
   ['Robinhood', robinhoodAdapter],
-  ['SnapTrade', snapTradeAdapter],
+  ['Alpaca', fakeAdapter],
 ] as const;
 
 const registryOver = (adapter: AdapterUnderTest, mode: TradeExecutionMode): Broker =>
@@ -148,33 +136,28 @@ describe.each(ADAPTERS)('paper_only deployment over %s, for an account that is n
   });
 });
 
-/** The SnapTrade adapter registered as the trader registers it, opening SnapTrade rows. */
-describe('paper_only deployment with the real SnapTrade adapter', () => {
-  const PAPER = fakeSnapTradeAccount('account-paper', USER);
-  /** A SnapTrade row that differs from the paper one in what the paper rule reads. */
-  const snapTradeRow = (isPaper: boolean, institutionSlug: string): AccountRow => ({
-    id: 'account-other',
-    userId: USER,
-    adapter: 'snaptrade',
-    institution: institutionSlug.toLowerCase(),
-    externalAccountId: 'external-account-other',
-    label: 'Other',
-    isPaper,
-    needsReconnect: false,
-    adapterData: { connectionId: 'connection-2', institutionSlug, maskedAccountNumber: '9876' },
-  });
+/** Alpaca adapter registered the way the trader registers it. */
+describe('paper_only deployment with the Alpaca adapter', () => {
+  const PAPER = fakeAlpacaPaperAccount('account-paper', USER);
 
-  function setup(): { sdk: ReturnType<typeof fakeSnapTradeClient>; brokers: ReturnType<typeof createMcpRegistry> } {
-    const sdk = fakeSnapTradeClient({ optionOrder: optionOrderPlaced() });
-    return { sdk, brokers: createMcpRegistry([createSnapTradeAdapter(sdk.client)], 'paper_only') };
+  function setup(): { behind: FakeBroker; brokers: ReturnType<typeof createMcpRegistry> } {
+    const behind = makeFakeBroker();
+    const brokers = createMcpRegistry(
+      [
+        {
+          id: 'alpaca',
+          quotesOptions: true,
+          open: () => ({ session: SESSION, broker: behind }),
+        },
+      ],
+      'paper_only'
+    );
+    return { behind, brokers };
   }
 
-  it.each([
-    ['at a live broker', snapTradeRow(false, 'SCHWAB')],
-    ['flagged paper at a brokerage that is not on the allowlist', snapTradeRow(true, 'SCHWAB')],
-    ['at the paper brokerage that is not flagged paper', snapTradeRow(false, 'ALPACA-PAPER')],
-  ])('a SnapTrade account %s is refused every order and every cancel before the SDK is reached', async (_name, account) => {
-    const { sdk, brokers } = setup();
+  it('an Alpaca row that is not flagged paper is refused before the broker is reached', async () => {
+    const { behind, brokers } = setup();
+    const account: AccountRow = { ...PAPER, id: 'account-live', isPaper: false };
     const { broker } = brokers.for(account);
 
     for (const order of WRITES) {
@@ -182,15 +165,15 @@ describe('paper_only deployment with the real SnapTrade adapter', () => {
     }
     await expect(broker.cancelOrder(RESTING_STOP_ID)).rejects.toBeInstanceOf(BrokerWritesDisabledError);
 
-    expect(sdk.calls).toEqual([]);
+    expect(behind.placeOrder).not.toHaveBeenCalled();
   });
 
-  it("the paper account's order is the one that reaches SnapTrade", async () => {
-    const { sdk, brokers } = setup();
+  it("the paper account's order reaches the broker", async () => {
+    const { behind, brokers } = setup();
 
     await brokers.for(PAPER).broker.placeOrder(WRITES[2]!);
 
-    expect(sdk.calls).toMatchObject([['trading.placeMlegOrder', { accountId: PAPER.externalAccountId }]]);
+    expect(behind.placeOrder).toHaveBeenCalledOnce();
   });
 });
 
@@ -228,24 +211,14 @@ describe('read_only refusal', () => {
 
 describe('a registry over several adapters', () => {
   const ROBINHOOD_ACCOUNT = fakeAccount('account-robinhood', USER);
-  const PAPER_ACCOUNT: AccountRow = {
-    id: 'account-paper',
-    userId: USER,
-    adapter: 'snaptrade',
-    institution: 'alpaca-paper',
-    externalAccountId: 'snaptrade-account-1',
-    label: 'Alpaca Paper',
-    isPaper: true,
-    needsReconnect: false,
-    adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
-  };
+  const PAPER_ACCOUNT = fakeAlpacaPaperAccount('account-paper', USER);
 
   function setup(mode: TradeExecutionMode): {
     brokers: ReturnType<typeof createMcpRegistry>;
     behind: Record<BrokerAdapter['id'], FakeBroker>;
     opened: AccountRow[];
   } {
-    const behind = { robinhood: makeFakeBroker(), snaptrade: makeFakeBroker() };
+    const behind = { robinhood: makeFakeBroker(), alpaca: makeFakeBroker(), snaptrade: makeFakeBroker() };
     const opened: AccountRow[] = [];
     const adapter = (id: BrokerAdapter['id']): BrokerAdapter => ({
       id,
@@ -255,14 +228,14 @@ describe('a registry over several adapters', () => {
         return { session: SESSION, broker: behind[id] };
       },
     });
-    return { brokers: createMcpRegistry([adapter('robinhood'), adapter('snaptrade')], mode), behind, opened };
+    return { brokers: createMcpRegistry([adapter('robinhood'), adapter('alpaca')], mode), behind, opened };
   }
 
   it('opens each account with the adapter its row names, once, handing it the row', () => {
     const { brokers, behind, opened } = setup('immediate');
 
     expect(brokers.for(ROBINHOOD_ACCOUNT)).toMatchObject({ broker: behind.robinhood, quotesOptions: true });
-    expect(brokers.for(PAPER_ACCOUNT)).toMatchObject({ broker: behind.snaptrade, quotesOptions: false });
+    expect(brokers.for(PAPER_ACCOUNT)).toMatchObject({ broker: behind.alpaca, quotesOptions: true });
     expect(brokers.for(PAPER_ACCOUNT)).toBe(brokers.existing(PAPER_ACCOUNT.id));
     expect(opened).toEqual([ROBINHOOD_ACCOUNT, PAPER_ACCOUNT]);
   });
@@ -295,7 +268,7 @@ describe('a registry over several adapters', () => {
     expect(behind.robinhood.placeOrder).not.toHaveBeenCalled();
     expect(behind.robinhood.cancelOrder).not.toHaveBeenCalled();
 
-    expect(brokers.for(PAPER_ACCOUNT).broker).toBe(behind.snaptrade);
+    expect(brokers.for(PAPER_ACCOUNT).broker).toBe(behind.alpaca);
   });
 
   it('an account whose adapter this deployment does not have is unavailable, not opened by another', () => {

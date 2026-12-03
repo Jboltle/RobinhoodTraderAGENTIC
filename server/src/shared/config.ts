@@ -134,14 +134,14 @@ export const config = {
   robinhoodOAuthCallbackPort: oauthCallbackPort,
   robinhoodOAuthCallbackHost: env.ROBINHOOD_OAUTH_CALLBACK_HOST ?? '0.0.0.0',
 
-  // ---- SnapTrade ---------------------------------------------------------------
-  // A Personal key: the owner's own SnapTrade login. All three are optional;
-  // connecting other brokers is simply off while any of them is absent
-  // (trader/snaptrade/client.ts).
-  snaptradeClientId: env.SNAPTRADE_CLIENT_ID?.trim() || null,
-  snaptradeConsumerKey: env.SNAPTRADE_CONSUMER_KEY?.trim() || null,
-  /** The one dashboard sign-in email allowed to connect SnapTrade accounts. */
-  snaptradeOwnerEmail: env.SNAPTRADE_OWNER_EMAIL?.trim() || null,
+  // ---- Alpaca (direct paper trading) ------------------------------------------
+  // Optional: while either key is absent, Alpaca paper is off (trader/alpaca/client.ts).
+  alpacaApiKey: env.ALPACA_API_KEY?.trim() || null,
+  alpacaApiSecret: env.ALPACA_API_SECRET?.trim() || null,
+  /** Unset defaults to paper (true). Set ALPACA_PAPER=false for a live key. */
+  alpacaPaper: env.ALPACA_PAPER === undefined || env.ALPACA_PAPER === '' ? true : env.ALPACA_PAPER !== 'false',
+  /** When set, only this dashboard sign-in may provision the shared Alpaca paper account. */
+  alpacaOwnerEmail: env.ALPACA_OWNER_EMAIL?.trim() || null,
 
   // ---- Fill read-back ----------------------------------------------------------
   /**

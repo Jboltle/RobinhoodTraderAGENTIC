@@ -427,6 +427,8 @@ export interface TrackedPosition {
   realizedPnl: number
   unrealizedPnl: number | null
   pctNow: number | null
+  /** Present on GET /api/book rows for the selected account. */
+  decision?: Decision | null
 }
 
 export type BookPeriod = 'today' | 'week' | 'all'
@@ -463,10 +465,15 @@ export interface SnapTradeAccountSummary extends AccountSummary {
   connectionId: string
 }
 
+export interface AlpacaAccountSummary extends AccountSummary {
+  externalAccountId: string
+}
+
 /** How an account is reached. A later adapter adds one variant. */
 export type BrokerEntry =
   | { adapter: 'robinhood'; account: AccountSummary }
   | { adapter: 'snaptrade'; accounts: Record<string, SnapTradeAccountSummary> }
+  | { adapter: 'alpaca'; accounts: Record<string, AlpacaAccountSummary> }
 
 /** An account whose saved details the server cannot read: listed, never selectable. */
 export interface UnusableAccount {
@@ -482,19 +489,8 @@ export interface AccountsResponse {
   brokers: BrokerEntry[]
   /** Absent when every account can be read. */
   unusableAccounts?: UnusableAccount[]
-  /** Whether this sign-in may connect another broker (the dialog's "Other broker"). */
-  canConnectSnapTrade: boolean
-}
-
-/** POST /api/snaptrade/sync: what the sync found at SnapTrade and did here. */
-export interface SnapTradeSyncResult {
-  added: number
-  updated: number
-  disconnected: number
-  skippedReadOnlyConnections: number
-  skippedSandboxConnections: number
-  /** Connections whose accounts SnapTrade does not list yet. */
-  connectionsAwaitingAccounts: number
+  /** Whether this sign-in may add the deployment's Alpaca paper account. */
+  canConnectAlpacaPaper: boolean
 }
 
 /** GET /api/broker/status: the connection state of the account being viewed. */
@@ -612,24 +608,9 @@ export const disconnectBroker = (accountId: string): Promise<void> =>
 export const submitBrokerRedirect = (redirectUrl: string): Promise<void> =>
   postJson<{ ok: true }>('/api/broker/callback', { redirectUrl }).then(() => undefined)
 
-/**
- * A fresh SnapTrade Connection Portal link, for any broker or (`reconnect`,
- * a connection id) to repair one. It expires in five minutes: ask for it as
- * the portal opens.
- */
-export const fetchSnapTradeLink = (accountId: string, reconnect?: string): Promise<string> =>
-  postJson<{ url: string }>(
-    '/api/snaptrade/link',
-    reconnect === undefined ? {} : { reconnect },
-    accountId,
-  ).then((r) => r.url)
-
-/**
- * Bring in the accounts SnapTrade lists. A new one copies the settings of
- * `accountId`, the account being viewed, but starts in approval mode.
- */
-export const syncSnapTrade = (accountId: string): Promise<SnapTradeSyncResult> =>
-  postJson<SnapTradeSyncResult>('/api/snaptrade/sync', {}, accountId)
+/** Attach this user's Alpaca paper account row (copies settings from the viewed account). */
+export const fetchAlpacaPaper = (accountId: string): Promise<AlpacaAccountSummary> =>
+  postJson<{ account: AlpacaAccountSummary }>('/api/alpaca/paper', {}, accountId).then((r) => r.account)
 
 /** What POST /api/auth/login issues, and what lib/auth.tsx keeps. */
 export interface Session {

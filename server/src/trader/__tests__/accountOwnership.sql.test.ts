@@ -33,7 +33,7 @@ import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createTraderDb, type TraderDb } from '../db.js';
-import type { SnapTradeAccountRow } from '../snaptrade/sync.js';
+import type { SnapTradeAccountRow } from '../db.js';
 
 const DATABASE_URL = process.env.ACCOUNT_OWNERSHIP_TEST_DATABASE_URL?.trim() ?? '';
 const RUN = DATABASE_URL !== '';

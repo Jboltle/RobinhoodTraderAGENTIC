@@ -118,6 +118,18 @@ export const fakeSnapTradeAccount = (id: string, userId: string): AccountRow => 
   adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
 });
 
+export const fakeAlpacaPaperAccount = (id: string, userId: string): AccountRow => ({
+  id,
+  userId,
+  adapter: 'alpaca',
+  institution: 'alpaca-paper',
+  externalAccountId: `alpaca-${id}`,
+  label: 'Alpaca Paper',
+  isPaper: true,
+  needsReconnect: false,
+  adapterData: {},
+});
+
 /** A stored broker connection, shaped like what the MCP SDK persists. */
 export const fakeTokens = (accessToken: string, refreshToken?: string): PersistedState => ({
   tokens: {
@@ -211,7 +223,7 @@ export function createFakeDb(): FakeDb {
   };
   // Mirrors CONNECTED in db.ts: a SnapTrade account stores no credentials.
   const isConnected = (account: AccountRow): boolean =>
-    account.adapter === 'snaptrade'
+    account.adapter === 'snaptrade' || account.adapter === 'alpaca'
       ? !disconnected.has(account.id) && !account.needsReconnect
       : brokerTokens.has(account.id);
   const feedRows = (limit: number): FakeMessageRow[] =>
@@ -661,9 +673,13 @@ export function createFakeDb(): FakeDb {
         accounts.set(id, { ...row, id, userId, adapter: 'snaptrade' });
         if (existing === undefined) {
           added += 1;
-          settings.set(id, { ...settingsOf(settingsFromAccountId), executionMode: 'approval' });
-        } else if (disconnected.delete(id)) {
-          settings.set(id, { ...settingsOf(id), executionMode: 'approval' });
+          const template = settingsOf(settingsFromAccountId);
+          settings.set(id, {
+            ...template,
+            executionMode: row.isPaper ? template.executionMode : 'approval',
+          });
+        } else {
+          disconnected.delete(id);
         }
       }
 
@@ -675,6 +691,34 @@ export function createFakeDb(): FakeDb {
       );
       for (const account of vanished) disconnected.add(account.id);
       return { added, updated: rows.length - added, disconnected: vanished.length };
+    },
+    async ensureAlpacaPaperAccount(userId, settingsFromAccountId, ids) {
+      if (accounts.get(settingsFromAccountId)?.userId !== userId) {
+        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
+      }
+      const template = settings.get(settingsFromAccountId) ?? TradeSettingsSchema.parse({});
+      const existing = [...accounts.values()].find(
+        (account) =>
+          account.userId === userId &&
+          account.adapter === 'alpaca' &&
+          account.externalAccountId === ids.externalAccountId
+      );
+      const id = existing?.id ?? randomUUID();
+      const row: AccountRow = {
+        id,
+        userId,
+        adapter: 'alpaca',
+        institution: 'alpaca-paper',
+        externalAccountId: ids.externalAccountId,
+        label: ids.accountNumber === '' ? 'Alpaca Paper' : `Alpaca Paper · ${ids.accountNumber}`,
+        isPaper: true,
+        needsReconnect: false,
+        adapterData: {},
+      };
+      accounts.set(id, row);
+      if (!settings.has(id)) settings.set(id, template);
+      disconnected.delete(id);
+      return row;
     },
     async selectAccount(userId, accountId) {
       // Mirrors the real UPDATE: matched among this user's own accounts only.

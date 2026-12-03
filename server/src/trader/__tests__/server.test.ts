@@ -642,9 +642,15 @@ describe('GET /api/book', () => {
     expect(today.statusCode).toBe(200);
     expect(today.json()).toMatchObject({ period: 'today', today: '2026-10-21' });
     expect(today.json().open.map((p: { messageId: string }) => p.messageId)).toEqual(['open-1']);
-    expect(today.json().open[0]).toMatchObject({ remainingQty: 50, realizedPnl: 0, unrealizedPnl: 2500, pctNow: 50 });
+    expect(today.json().open[0]).toMatchObject({
+      remainingQty: 50,
+      realizedPnl: 0,
+      unrealizedPnl: 2500,
+      pctNow: 50,
+      decision: null,
+    });
     expect(today.json().closed.map((p: { messageId: string }) => p.messageId)).toEqual(['closed-today']);
-    expect(today.json().closed[0]).toMatchObject({ realizedPnl: 5000, unrealizedPnl: null });
+    expect(today.json().closed[0]).toMatchObject({ realizedPnl: 5000, unrealizedPnl: null, decision: null });
 
     const week = await get('/api/book?period=week');
     expect(week.json().closed.map((p: { messageId: string }) => p.messageId)).toEqual([

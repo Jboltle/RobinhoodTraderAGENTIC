@@ -100,8 +100,8 @@ const UNNAMED_ACCOUNT = 'Account'
  * its connection. A sign-in that may connect other brokers gets "Connect a
  * broker" (the chooser) from whichever account is not connected.
  *
- * Disconnect stays Robinhood's: it forgets stored credentials, and another
- * broker's account has none here (its connection is ended at the broker).
+ * Disconnect ends trading for whichever account is being viewed: Robinhood
+ * credentials are cleared, or a SnapTrade row is marked disconnected.
  */
 function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   const queryClient = useQueryClient()
@@ -173,7 +173,7 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
             Reconnect
           </button>
         )}
-        {isRobinhood && connected && (
+        {connected && (
           <button
             type="button"
             disabled={disconnect.isPending}

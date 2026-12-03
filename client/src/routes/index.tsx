@@ -318,7 +318,7 @@ function Book({
                 key={position.messageId}
                 position={position}
                 caller={callerById.get(position.authorId)}
-                decision={decisionByMessageId.get(position.messageId)}
+                decision={position.decision ?? decisionByMessageId.get(position.messageId)}
                 density={density}
               />
             ))}
@@ -340,7 +340,7 @@ function Book({
                 key={position.messageId}
                 position={position}
                 caller={callerById.get(position.authorId)}
-                decision={decisionByMessageId.get(position.messageId)}
+                decision={position.decision ?? decisionByMessageId.get(position.messageId)}
               />
             ))}
           </ul>

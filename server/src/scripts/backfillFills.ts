@@ -16,7 +16,7 @@ import { createTraderDb } from '../trader/db.js';
 import { TraderEvents } from '../trader/events.js';
 import { sweepFills } from '../trader/fills.js';
 import { createMcpRegistry } from '../trader/broker/registry.js';
-import { createSnapTrade } from '../trader/snaptrade/client.js';
+import { createAlpaca } from '../trader/alpaca/client.js';
 
 const log = createLogger('scripts:backfill-fills');
 const DEFAULT_DAYS = 90;
@@ -31,12 +31,12 @@ async function main(): Promise<void> {
   const before = await db.listOpenOrders(since);
   log.info('backfill start', { since: since.toISOString(), openOrders: before.length });
 
-  const snapTrade = createSnapTrade({
-    clientId: config.snaptradeClientId,
-    consumerKey: config.snaptradeConsumerKey,
-    ownerEmail: config.snaptradeOwnerEmail,
+  const alpacaClient = createAlpaca({
+    apiKey: config.alpacaApiKey,
+    apiSecret: config.alpacaApiSecret,
+    paper: config.alpacaPaper,
   });
-  const brokers = createMcpRegistry(deployedAdapters(db, snapTrade?.brokerClient ?? null), 'read_only');
+  const brokers = createMcpRegistry(deployedAdapters(db, alpacaClient), 'read_only');
   const result = await sweepFills({ db, brokers, events: new TraderEvents() }, since);
   const after = await db.listOpenOrders(since);
   log.info('backfill done', { ...result, stillOpen: after.length });

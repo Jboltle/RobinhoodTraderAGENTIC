@@ -213,10 +213,9 @@ test('a SnapTrade account whose brokerage login broke gets Reconnect, straight t
   expect(api.fetchSnapTradeLink).toHaveBeenCalledExactlyOnceWith(paper.id, paper.connectionId)
 })
 
-test('a connected SnapTrade account reads Connected, whatever the status route says', async () => {
+test('a connected SnapTrade account reads Connected and can disconnect', async () => {
   const utils = await renderSettings({ canConnectSnapTrade: true, paper: CONNECTED })
   expect(utils.card.textContent).toContain('Connected')
   expect(utils.card.textContent).not.toContain('Not connected')
-  // Nothing to connect, and Disconnect is the Robinhood credentials' control.
-  expect(utils.controls()).toEqual([])
+  expect(utils.controls()).toEqual(['Disconnect'])
 })

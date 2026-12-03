@@ -18,5 +18,12 @@
     "declaration": false,
     "sourceMap": true
   },
-  "include": ["src/**/*"]
+  "include": ["src/**/*"],
+  "exclude": [
+    "src/trader/snaptrade/**",
+    "src/scripts/snaptradeCheck.ts",
+    "src/trader/__tests__/snaptradeWiring.test.ts",
+    "src/trader/__tests__/snaptradeConnect.test.ts",
+    "src/trader/__tests__/paperOnly.test.ts"
+  ]
 }

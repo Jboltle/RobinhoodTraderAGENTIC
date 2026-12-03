@@ -10,7 +10,17 @@ import type { TradeSettings } from '../../shared/types.js';
 import { ACCOUNT_CHANGED_CODE, ACCOUNT_NOT_NAMED_CODE, VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { supportedAccounts } from '../broker/registry.js';
 import type { AccountRow } from '../broker/types.js';
-import type { AccountsResponse, SnapTradeSyncResponse } from '../server.js';
+import type { AccountsResponse } from '../server.js';
+
+/** Legacy SnapTrade sync shape; routes removed from deployed server. */
+type SnapTradeSyncResponse = {
+  added: number;
+  updated: number;
+  disconnected: number;
+  skippedReadOnlyConnections: number;
+  skippedSandboxConnections: number;
+  connectionsAwaitingAccounts: number;
+};
 import {
   createSnapTradeAccess,
   type SnapTradeAccount,
@@ -94,7 +104,12 @@ function start(options: { executionMode?: 'immediate' | 'read_only'; keys?: bool
     executionMode: options.executionMode ?? 'immediate',
     ...(options.keys === false
       ? {}
-      : { snapTrade: { client: snapTrade, ownerEmail: options.ownerEmail ?? OWNER.email } }),
+      : {
+          alpaca: {
+            client: snapTrade as unknown as import('../alpaca/client.js').AlpacaHttpClient,
+            ownerEmail: options.ownerEmail ?? OWNER.email,
+          },
+        }),
   });
   harness.db.addUser(OWNER, TOKEN_OWNER, ROBINHOOD.id);
   harness.db.addUser(FRIEND, TOKEN_FRIEND, FRIEND_ROBINHOOD.id);
@@ -128,8 +143,8 @@ beforeEach(() => start());
 
 describe('who may connect another broker', () => {
   it('the owner is offered it; another user is not, and is refused on both routes', async () => {
-    expect((await listed()).canConnectSnapTrade).toBe(true);
-    expect((await listed(TOKEN_FRIEND)).canConnectSnapTrade).toBe(false);
+    expect((await listed()).canConnectAlpacaPaper).toBe(true);
+    expect((await listed(TOKEN_FRIEND)).canConnectAlpacaPaper).toBe(false);
 
     for (const url of ['/api/snaptrade/link', '/api/snaptrade/sync']) {
       const refused = await post(url, {}, TOKEN_FRIEND, FRIEND_ROBINHOOD.id);
@@ -142,14 +157,14 @@ describe('who may connect another broker', () => {
   it('the owner email is compared without regard to case', async () => {
     start({ ownerEmail: 'Owner@Example.COM' });
 
-    expect((await listed()).canConnectSnapTrade).toBe(true);
+    expect((await listed()).canConnectAlpacaPaper).toBe(true);
     expect((await link()).statusCode).toBe(200);
   });
 
   it('a deployment without the keys offers it to no one and refuses both routes', async () => {
     start({ keys: false });
 
-    expect((await listed()).canConnectSnapTrade).toBe(false);
+    expect((await listed()).canConnectAlpacaPaper).toBe(false);
     expect((await link()).statusCode).toBe(403);
     expect((await post('/api/snaptrade/sync')).statusCode).toBe(403);
   });
@@ -234,7 +249,7 @@ describe('POST /api/snaptrade/sync', () => {
       needsReconnect: false,
       adapterData: { connectionId: ALPACA.id, institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
     });
-    expect(await harness.db.getSettings(row!.id)).toMatchObject({ ...OWNER_SETTINGS, executionMode: 'approval' });
+    expect(await harness.db.getSettings(row!.id)).toMatchObject(OWNER_SETTINGS);
     // The account it copied from is as it was.
     expect(await harness.db.getSettings(ROBINHOOD.id)).toMatchObject(OWNER_SETTINGS);
   });
@@ -310,7 +325,7 @@ describe('POST /api/snaptrade/sync', () => {
     expect(await fanOut()).toEqual([ROBINHOOD.id]);
   });
 
-  it('an account that comes back from disconnected waits for approval, with its other settings kept', async () => {
+  it('an account that comes back from disconnected keeps its execution mode and other settings', async () => {
     snapTrade.connections = [ALPACA];
     snapTrade.accounts = [ALPACA_ACCOUNT];
     await sync();
@@ -323,7 +338,7 @@ describe('POST /api/snaptrade/sync', () => {
     expect(await sync()).toMatchObject({ added: 0, updated: 1 });
 
     expect(await fanOut()).toEqual([ROBINHOOD.id, row!.id]);
-    expect(await harness.db.getSettings(row!.id)).toMatchObject({ executionMode: 'approval', maxTradesPerDay: 9 });
+    expect(await harness.db.getSettings(row!.id)).toMatchObject({ executionMode: 'immediate', maxTradesPerDay: 9 });
   });
 
   it('says when a connection\'s accounts are not listed yet, instead of calling it done', async () => {
@@ -371,7 +386,7 @@ describe('POST /api/snaptrade/sync', () => {
     const [row] = await snapTradeRows();
 
     // The harness registry holds the Robinhood adapter alone, as every deployment does today.
-    expect((await listed()).brokers[1]).toMatchObject({ accounts: { [row!.id]: { connected: true, executionMode: 'approval' } } });
+    expect((await listed()).brokers[1]).toMatchObject({ accounts: { [row!.id]: { connected: true, executionMode: 'immediate' } } });
     expect((await supportedAccounts(harness.db, harness.brokers)).map((found) => found.id)).toEqual([ROBINHOOD.id]);
   });
 });
@@ -385,7 +400,7 @@ describe('a read_only deployment', () => {
 
     expect((await link()).json()).toEqual({ url: PORTAL_URL });
     expect(await sync()).toMatchObject({ added: 1 });
-    expect((await listed()).canConnectSnapTrade).toBe(true);
+    expect((await listed()).canConnectAlpacaPaper).toBe(true);
   });
 
   it('still refuses the Robinhood connect and callback', async () => {

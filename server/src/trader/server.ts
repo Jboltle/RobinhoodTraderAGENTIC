@@ -1,6 +1,6 @@
 /**
  * Trader HTTP server: the per-account REST API (feed, position performance,
- * trade settings, Robinhood connection, SnapTrade connect). Message ingestion does not pass
+ * trade settings, Robinhood connection, Alpaca paper). Message ingestion does not pass
  * through HTTP any more — the poller reads the `messages` table directly.
  *
  * Every /api route runs behind the session-token hook in auth.ts and reads or
@@ -46,11 +46,11 @@ import {
 import { readTokenStatus } from './robinhood/mcpClient.js';
 import { executionModeFor } from './broker/paperAccount.js';
 import type { McpRegistry } from './broker/registry.js';
+import { readEquityMarks } from './broker/equityMarks.js';
 import { createSpacedRead, METERED_DASHBOARD_READ_INTERVAL_MS } from './broker/requestBudget.js';
 import type { AccountRow, Broker, BrokerPosition, UserBroker } from './broker/types.js';
 import type { TokenState } from './robinhood/types.js';
-import type { SnapTradeAccess, SnapTradeClient } from './snaptrade/client.js';
-import { planSnapTradeSync, type SnapTradeSyncPlan } from './snaptrade/sync.js';
+import type { AlpacaHttpClient } from './alpaca/client.js';
 
 const log = createLogger('trader:server');
 
@@ -90,9 +90,8 @@ const robinhoodLoginRefused = (mode: TradeExecutionMode): string =>
   `Robinhood cannot be connected from this environment (TRADE_EXECUTION_MODE=${mode})`;
 const NO_ROBINHOOD_ACCOUNT_ERROR = 'this user has no Robinhood account to connect';
 /** One answer for "not the owner" and "no keys here": neither is told which. */
-const SNAPTRADE_UNAVAILABLE_ERROR = 'Connecting another broker is not available for this sign-in';
-const SNAPTRADE_LINK_FAILED_ERROR = 'SnapTrade did not issue a connection link. Nothing was changed. Try again.';
-const SNAPTRADE_READ_FAILED_ERROR = 'SnapTrade could not be read. Nothing was changed. Try again.';
+const ALPACA_UNAVAILABLE_ERROR = 'Alpaca paper is not available for this sign-in';
+const ALPACA_READ_FAILED_ERROR = 'Alpaca could not be read. Nothing was changed. Try again.';
 const UNUSABLE_ACCOUNT_ERROR =
   'that account cannot be used: its saved connection details cannot be read. Nothing was changed.';
 
@@ -103,9 +102,6 @@ const BrokerCallbackBodySchema = z.object({ redirectUrl: z.string() });
 const BrokerConnectBodySchema = z.object({ force: z.boolean().optional() });
 
 const SelectAccountBodySchema = z.object({ accountId: z.string().min(1) });
-
-/** `reconnect`: the connection id of one of the user's own SnapTrade accounts, to repair it. */
-const SnapTradeLinkBodySchema = z.object({ reconnect: z.string().min(1).optional() });
 
 /** One account in GET /api/accounts: what the account menu shows about it. */
 export interface AccountSummary {
@@ -120,9 +116,8 @@ export interface AccountSummary {
   readonly followedCallerCount: number;
 }
 
-export interface SnapTradeAccountSummary extends AccountSummary {
+export interface AlpacaAccountSummary extends AccountSummary {
   readonly externalAccountId: string;
-  readonly connectionId: string;
 }
 
 /** A later adapter adds one variant. */
@@ -130,8 +125,12 @@ export type BrokerEntry =
   | { readonly adapter: 'robinhood'; readonly account: AccountSummary }
   | {
       readonly adapter: 'snaptrade';
+      readonly accounts: Record<string, AccountSummary & { externalAccountId: string; connectionId: string }>;
+    }
+  | {
+      readonly adapter: 'alpaca';
       /** Keyed by our own account id. */
-      readonly accounts: Record<string, SnapTradeAccountSummary>;
+      readonly accounts: Record<string, AlpacaAccountSummary>;
     };
 
 export interface AccountsResponse {
@@ -144,19 +143,8 @@ export interface AccountsResponse {
    * from the menu, but never selectable. Absent when there are none.
    */
   readonly unusableAccounts?: UnusableAccount[];
-  /** Whether this sign-in may connect another broker through SnapTrade. */
-  readonly canConnectSnapTrade: boolean;
-}
-
-/** POST /api/snaptrade/sync: what the sync found at SnapTrade and did here. */
-export interface SnapTradeSyncResponse {
-  readonly added: number;
-  readonly updated: number;
-  readonly disconnected: number;
-  readonly skippedReadOnlyConnections: number;
-  readonly skippedSandboxConnections: number;
-  /** Connections whose accounts SnapTrade does not list yet; sync again later. */
-  readonly connectionsAwaitingAccounts: number;
+  /** Whether this sign-in may add the deployment's Alpaca paper account. */
+  readonly canConnectAlpacaPaper: boolean;
 }
 
 export interface ServerDeps {
@@ -165,8 +153,8 @@ export interface ServerDeps {
   readonly brokers: McpRegistry;
   /** The deployment's TRADE_EXECUTION_MODE: anything but immediate, for the account, refuses Approve. */
   readonly executionMode: TradeExecutionMode;
-  /** Null on a deployment without the SnapTrade keys: connecting other brokers is off. */
-  readonly snapTrade: SnapTradeAccess | null;
+  /** Null on a deployment without Alpaca keys. */
+  readonly alpaca: { readonly client: AlpacaHttpClient; readonly ownerEmail: string | null } | null;
 }
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
@@ -352,74 +340,44 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     return reply.send({ ok: true });
   });
 
-  // ---- SnapTrade connect (owner only) -----------------------------------------
-  //
-  // Both routes place no order, so a read_only or paper_only deployment allows
-  // them: the write guard still refuses every order of every account the mode
-  // holds. Both are changes,
-  // so both must name the viewed account like any other (auth.ts): the sync
-  // copies that account's settings onto a new account, and the link is issued
-  // from the same dialog.
+  // ---- Alpaca paper (optional owner gate) -------------------------------------
 
-  // A fresh Connection Portal link. It lives five minutes, so the dashboard
-  // asks for it as the portal opens.
-  fastify.post('/api/snaptrade/link', async (request, reply) => {
+  fastify.post('/api/alpaca/paper', async (request, reply) => {
     const account = requireAccount(request);
-    const snapTrade = snapTradeFor(deps, requireUser(request));
-    if (snapTrade === null) {
-      return reply.status(403).send({ error: SNAPTRADE_UNAVAILABLE_ERROR });
+    const alpaca = alpacaFor(deps, requireUser(request));
+    if (alpaca === null) {
+      return reply.status(403).send({ error: ALPACA_UNAVAILABLE_ERROR });
     }
-    const parsed = SnapTradeLinkBodySchema.safeParse(request.body ?? {});
-    if (!parsed.success) {
-      return reply.status(400).send({ error: 'body must be { reconnect?: string }' });
-    }
-    const { reconnect } = parsed.data;
-    if (reconnect !== undefined && !(await ownsSnapTradeConnection(deps, account.userId, reconnect))) {
-      return reply.status(404).send({ error: 'no such connection' });
-    }
-    let url: string;
+    let remote;
     try {
-      url = await snapTrade.portalLink(reconnect);
+      remote = await alpaca.getAccount();
     } catch (err: unknown) {
-      log.warn('SnapTrade portal link failed', { error: (err as Error).message });
-      return reply.status(502).send({ error: SNAPTRADE_LINK_FAILED_ERROR });
+      log.warn('Alpaca paper account read failed', { error: (err as Error).message });
+      return reply.status(502).send({ error: ALPACA_READ_FAILED_ERROR });
     }
-    // The link signs its holder in to the portal: never kept by a cache.
-    return reply.header('cache-control', 'no-store').send({ url });
-  });
-
-  // Makes the user's SnapTrade accounts match what SnapTrade lists.
-  fastify.post('/api/snaptrade/sync', async (request, reply) => {
-    const account = requireAccount(request);
-    const snapTrade = snapTradeFor(deps, requireUser(request));
-    if (snapTrade === null) {
-      return reply.status(403).send({ error: SNAPTRADE_UNAVAILABLE_ERROR });
-    }
-    // Read in full before anything is written: a failed read must never be
-    // taken for "SnapTrade lists nothing" and disconnect every account.
-    let plan: SnapTradeSyncPlan;
-    try {
-      const [connections, accounts] = await Promise.all([snapTrade.listConnections(), snapTrade.listAccounts()]);
-      plan = planSnapTradeSync(connections, accounts);
-    } catch (err: unknown) {
-      log.warn('SnapTrade sync could not read SnapTrade', { error: (err as Error).message });
-      return reply.status(502).send({ error: SNAPTRADE_READ_FAILED_ERROR });
-    }
-    const { rows, ...found } = plan;
-    const counts = await deps.db.syncSnapTradeAccounts(account.userId, account.id, rows);
-    // A SnapTrade session answers from the row it was opened with, and a sync
-    // is what changes that row (needs reconnect, disconnected, back again).
-    // Each of the user's SnapTrade accounts is opened again on its next use.
-    for (const { account: synced } of (await deps.db.listAccounts(account.userId)).accounts) {
-      if (synced.adapter !== 'snaptrade') continue;
-      deps.brokers.drop(synced.id);
-      connections.invalidate(synced.id);
-      portfolios.forget(synced.id);
-      performances.forget(synced.id);
-    }
-    const result: SnapTradeSyncResponse = { ...counts, ...found };
-    log.info('SnapTrade sync', { userId: account.userId, ...result });
-    return reply.send(result);
+    const added = await deps.db.ensureAlpacaPaperAccount(account.userId, account.id, {
+      externalAccountId: remote.id,
+      accountNumber: remote.account_number,
+    });
+    deps.brokers.drop(added.id);
+    connections.invalidate(added.id);
+    portfolios.forget(added.id);
+    performances.forget(added.id);
+    const { accounts: listings } = await deps.db.listAccounts(account.userId);
+    const listing = listings.find(({ account: row }) => row.id === added.id);
+    const summary: AlpacaAccountSummary = {
+      id: added.id,
+      label: added.label,
+      institution: added.institution,
+      isPaper: added.isPaper,
+      connected: listing?.connected ?? true,
+      needsReconnect: added.needsReconnect,
+      executionMode: listing?.executionMode ?? 'approval',
+      followedCallerCount: 0,
+      externalAccountId: added.externalAccountId ?? remote.id,
+    };
+    log.info('Alpaca paper account provisioned', { userId: account.userId, accountId: added.id });
+    return reply.send({ account: summary });
   });
 
   // ---- Feed --------------------------------------------------------------------
@@ -572,7 +530,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   // (same for every user; the dashboard filters by Caller and attaches the
   // user's own decisions client-side), auth still required.
   fastify.get('/api/book', async (request, reply) => {
-    requireUser(request);
+    const account = requireAccount(request);
     const periodRaw = (request.query as { period?: string }).period ?? 'today';
     if (!BOOK_PERIODS.includes(periodRaw as BookPeriod)) {
       return reply.status(400).send({ error: `period must be one of ${BOOK_PERIODS.join(', ')}` });
@@ -590,12 +548,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const closed = closedRecent.filter(
       (p) => startDate === null || isoDateEt(new Date(p.closedAt!)) >= startDate
     );
+    const decisions = await deps.db.decisionsByMessageId(account.id, [
+      ...open.map((p) => p.messageId),
+      ...closed.map((p) => p.messageId),
+    ]);
+    const withDecision = (position: (typeof open)[number]) => ({
+      ...viewOf(position),
+      decision: decisions.get(position.messageId) ?? null,
+    });
     return reply.send({
       period,
       today,
       asOf: now.toISOString(),
-      open: open.map(viewOf),
-      closed: closed.map(viewOf),
+      open: open.map(withDecision),
+      closed: closed.map(withDecision),
     });
   });
 
@@ -825,7 +791,11 @@ async function listAccounts(deps: ServerDeps, user: AuthUser, selected: AccountR
   const rosterSize = followsEveryone ? (await deps.db.listCallers()).length : 0;
 
   const brokers: BrokerEntry[] = [];
-  const snapTradeAccounts: Record<string, SnapTradeAccountSummary> = {};
+  const snapTradeAccounts: Record<
+    string,
+    AccountSummary & { externalAccountId: string; connectionId: string }
+  > = {};
+  const alpacaAccounts: Record<string, AlpacaAccountSummary> = {};
   for (const { account, connected, executionMode, followedCallerIds } of listings) {
     const summary: AccountSummary = {
       id: account.id,
@@ -846,9 +816,14 @@ async function listAccounts(deps: ServerDeps, user: AuthUser, selected: AccountR
       case 'snaptrade':
         snapTradeAccounts[account.id] = {
           ...summary,
-          // Every SnapTrade row is written with one; '' only on a hand-made row.
           externalAccountId: account.externalAccountId ?? '',
           connectionId: account.adapterData.connectionId,
+        };
+        break;
+      case 'alpaca':
+        alpacaAccounts[account.id] = {
+          ...summary,
+          externalAccountId: account.externalAccountId ?? '',
         };
         break;
     }
@@ -856,31 +831,23 @@ async function listAccounts(deps: ServerDeps, user: AuthUser, selected: AccountR
   if (Object.keys(snapTradeAccounts).length > 0) {
     brokers.push({ adapter: 'snaptrade', accounts: snapTradeAccounts });
   }
+  if (Object.keys(alpacaAccounts).length > 0) {
+    brokers.push({ adapter: 'alpaca', accounts: alpacaAccounts });
+  }
   return {
     selectedAccountId: selected.id,
     brokers,
     ...(unusable.length > 0 ? { unusableAccounts: unusable } : {}),
-    canConnectSnapTrade: snapTradeFor(deps, user) !== null,
+    canConnectAlpacaPaper: alpacaFor(deps, user) !== null,
   };
 }
 
-/**
- * The SnapTrade client, for the one sign-in that may use it. The key is the
- * owner's own SnapTrade login, so every other user gets null, exactly as on a
- * deployment that has no key.
- */
-const snapTradeFor = (deps: ServerDeps, user: AuthUser): SnapTradeClient | null =>
-  deps.snapTrade !== null && user.email?.toLowerCase() === deps.snapTrade.ownerEmail.toLowerCase()
-    ? deps.snapTrade.client
-    : null;
-
-/** Whether `connectionId` is the connection of one of the user's own SnapTrade accounts. */
-async function ownsSnapTradeConnection(deps: ServerDeps, userId: string, connectionId: string): Promise<boolean> {
-  const { accounts } = await deps.db.listAccounts(userId);
-  return accounts.some(
-    ({ account }) => account.adapter === 'snaptrade' && account.adapterData.connectionId === connectionId
-  );
-}
+const alpacaFor = (deps: ServerDeps, user: AuthUser): AlpacaHttpClient | null => {
+  if (deps.alpaca === null) return null;
+  const owner = deps.alpaca.ownerEmail;
+  if (owner !== null && user.email?.toLowerCase() !== owner.toLowerCase()) return null;
+  return deps.alpaca.client;
+};
 
 /** The direct Robinhood account of the selected account's owner; every user is created with one. */
 async function directRobinhoodAccount(
@@ -984,7 +951,7 @@ interface ConnectionOfRecord {
  * do. Upgrade path: a per-account existence query.
  */
 async function readConnection(deps: ServerDeps, account: AccountRow): Promise<ConnectionOfRecord> {
-  if (account.adapter === 'snaptrade') {
+  if (account.adapter === 'snaptrade' || account.adapter === 'alpaca') {
     const listed = (await deps.db.listConnectedAccounts()).find((candidate) => candidate.id === account.id);
     return listed === undefined ? { state: 'missing', account } : { state: 'valid', account: listed };
   }
@@ -1200,11 +1167,26 @@ async function collectPerformance(
   // broker offers no order history or the call fails.
   const orders = await broker.getOrders().catch(() => null);
 
-  const rows = positions
-    .filter((position) => position.quantity > 0)
-    .map(async (position): Promise<PerformanceRow> => {
+  const open = positions.filter((position) => position.quantity > 0);
+  const equityMarks = await readEquityMarks(
+    broker,
+    open.filter((position) => position.instrument.kind === 'equity').map((position) => position.instrument.symbol)
+  ).catch((err: unknown): Map<string, number | null> => {
+    log.warn('performance: equity quotes unreadable', { error: (err as Error).message });
+    return new Map();
+  });
+
+  const rows = await Promise.all(
+    open.map(async (position): Promise<PerformanceRow> => {
       const { instrument, quantity } = position;
-      const mark = await broker.getMark(instrument);
+      let mark =
+        instrument.kind === 'equity'
+          ? (equityMarks.get(instrument.symbol.toUpperCase()) ?? null)
+          : null;
+      // SnapTrade options carry a price on the position row; Robinhood may not.
+      if (instrument.kind === 'option' && mark === null && position.lastKnownPrice === undefined) {
+        mark = await broker.getMark(instrument);
+      }
       const shown = shownPrice(mark, position);
       if (instrument.kind === 'equity') {
         const entryPrice = resolveEquityEntry(submitted, position);
@@ -1235,9 +1217,10 @@ async function collectPerformance(
         ...shown,
         pctChange: pctChange(entryPrice, shown.currentPrice),
       };
-    });
+    })
+  );
 
-  return Promise.all(rows);
+  return rows;
 }
 
 const pctChange = (entry: number | null, current: number | null): number | null =>

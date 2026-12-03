@@ -92,6 +92,11 @@ export interface Broker {
   getAccount(): Promise<BrokerAccount>;
   /** Current per-unit price. Null when this broker cannot price the instrument. */
   getMark(instrument: Instrument): Promise<number | null>;
+  /**
+   * When set, prices every ticker in one broker request. Used by the dashboard
+   * positions table so a SnapTrade account is not asked once per share.
+   */
+  getEquityMarks?(symbols: readonly string[]): Promise<ReadonlyMap<string, number | null>>;
   /** Rejects with SymbolNotFoundError when the broker cannot trade the instrument. */
   confirmInstrument(instrument: Instrument): Promise<void>;
   /**
@@ -111,7 +116,7 @@ export interface Broker {
 }
 
 /** How an account is reached: the adapter that opens it. */
-export type BrokerId = 'robinhood' | 'snaptrade';
+export type BrokerId = 'robinhood' | 'alpaca' | 'snaptrade';
 
 /** What reaching a SnapTrade account needs beyond the shared columns. */
 export interface SnapTradeAdapterData {
@@ -141,6 +146,7 @@ interface AccountIdentity {
  */
 export type AccountRow =
   | (AccountIdentity & { readonly adapter: 'robinhood'; readonly adapterData: Record<string, never> })
+  | (AccountIdentity & { readonly adapter: 'alpaca'; readonly adapterData: Record<string, never> })
   | (AccountIdentity & { readonly adapter: 'snaptrade'; readonly adapterData: SnapTradeAdapterData });
 
 /**

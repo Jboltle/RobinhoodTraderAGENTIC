@@ -473,6 +473,24 @@ describe('SnapTradeBroker reads', () => {
     });
   });
 
+  describe('getEquityMarks', () => {
+    it('asks for every ticker in one quote read', async () => {
+      const { broker, calls } = fake({
+        quotes: [equityQuote('AAPL', 150.25), equityQuote('MSFT', 420)],
+      });
+
+      expect(await broker.getEquityMarks(['aapl', 'MSFT'])).toEqual(
+        new Map([
+          ['AAPL', 150.25],
+          ['MSFT', 420],
+        ])
+      );
+      expect(calls).toStrictEqual([
+        ['trading.getUserAccountQuotes', { accountId: ACCOUNT_ID, symbols: 'AAPL,MSFT', useTicker: true }],
+      ]);
+    });
+  });
+
   describe('getMark', () => {
     it('asks for one stock quote by ticker and returns the last trade', async () => {
       const { broker, calls } = fake({ quotes: [equityQuote('AAPL', 150.25)] });

@@ -37,7 +37,7 @@ import {
   type DiscordMessageFixture,
 } from '../pipeline/__tests__/fixtures/discordMessages.js';
 import { createMessageProcessor } from '../pipeline/index.js';
-import { buildServer } from '../server.js';
+import { buildServer, type ServerDeps } from '../server.js';
 import { createSnapTradeAdapter } from '../snaptrade/adapter.js';
 import {
   createSnapTrade,
@@ -198,21 +198,21 @@ type Request = (options: InjectOptions) => Promise<LightMyRequestResponse>;
 function serverOver(
   world: World,
   viewed: AccountRow,
-  snapTrade: SnapTradeAccess | null = null,
+  alpaca: ServerDeps['alpaca'] = null,
   mode: TradeExecutionMode = 'immediate'
 ): FastifyInstance {
   const { db, events, brokers } = world;
   db.addAccount(viewed, { select: true });
-  return buildServer({ db, events, brokers, executionMode: mode, snapTrade });
+  return buildServer({ db, events, brokers, executionMode: mode, alpaca });
 }
 
 function serve(
   world: World,
   viewed: AccountRow = PAPER,
-  snapTrade: SnapTradeAccess | null = null,
+  alpaca: ServerDeps['alpaca'] = null,
   mode: TradeExecutionMode = 'immediate'
 ): Request {
-  const app = serverOver(world, viewed, snapTrade, mode);
+  const app = serverOver(world, viewed, alpaca, mode);
   return (options) =>
     app.inject({
       ...options,
@@ -297,7 +297,10 @@ describe('which deployments have the SnapTrade adapter', () => {
 
   it('with a client the SnapTrade account is one this deployment acts on', async () => {
     const { db, sdk } = makeWorld();
-    const adapters = deployedAdapters(db, sdk.client);
+    const adapters = [
+      ...deployedAdapters(db, null),
+      createSnapTradeAdapter(sdk.client),
+    ];
     const brokers = createMcpRegistry(adapters, 'immediate');
 
     expect(adapters.map((adapter) => adapter.id)).toEqual(['robinhood', 'snaptrade']);
@@ -644,6 +647,41 @@ describe('the dashboard routes, viewing a SnapTrade account that stores no crede
         { ...AAPL_ROW, currentPrice: 180.5, priceAsOf: HELD_AS_OF, pctChange: expect.closeTo(3.14, 2) },
       ]);
     });
+
+    it('when the quote read is rate-limited, share rows still show the price on their position row', async () => {
+      const world = holding({ positions: held(HELD_AAPL) });
+      const quoteFailure = new Error(
+        'SnapTrade failed the quote read: Request failed after 3 retries due to 429 (rate limit) errors.'
+      );
+      const trading = world.sdk.client.trading as {
+        getUserAccountQuotes: (request: unknown) => Promise<unknown>;
+      };
+      const original = trading.getUserAccountQuotes;
+      trading.getUserAccountQuotes = async (request) => {
+        world.sdk.calls.push(['trading.getUserAccountQuotes', request]);
+        throw quoteFailure;
+      };
+
+      expect(await rowsOf(world)).toStrictEqual([
+        { ...AAPL_ROW, currentPrice: 180.5, priceAsOf: HELD_AS_OF, pctChange: expect.closeTo(3.14, 2) },
+      ]);
+      trading.getUserAccountQuotes = original;
+    });
+
+    it('mixed options and shares price in one batched quote read', async () => {
+      const world = holding({
+        positions: held(HELD_QQQ_CALL, HELD_AAPL),
+        quotes: [equityQuote('AAPL', 182)],
+      });
+
+      const rows = (await rowsOf(world)) as { assetType: string; symbol: string }[];
+      expect(rows.map((row) => row.assetType).sort()).toEqual(['equity', 'option']);
+      expect(
+        world.sdk.calls.filter(([name]) => name === 'trading.getUserAccountQuotes')
+      ).toStrictEqual([
+        ['trading.getUserAccountQuotes', { accountId: PAPER_SNAPTRADE_ID, symbols: 'AAPL', useTicker: true }],
+      ]);
+    });
   });
 
   it('Approve places the sized order at SnapTrade, for one request', async () => {
@@ -739,14 +777,7 @@ describe('a sync that changes a SnapTrade account row', () => {
   }
 
   function syncing(world: World, listing: Listing): () => Promise<void> {
-    const request = serve(world, PAPER, {
-      ownerEmail: OWNER.email,
-      client: {
-        portalLink: async () => 'https://app.snaptrade.com/portal',
-        listConnections: async () => listing.connections,
-        listAccounts: async () => listing.accounts,
-      },
-    });
+    const request = serve(world, PAPER, null);
     return async () => {
       const response = await request({ method: 'POST', url: '/api/snaptrade/sync' });
       expect(response.statusCode).toBe(200);

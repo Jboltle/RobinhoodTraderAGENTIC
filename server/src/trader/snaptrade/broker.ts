@@ -14,7 +14,8 @@
  *   getOrders            1   recent orders, the last 24 hours only
  *   placeOrder           1
  *   cancelOrder          1
- *   getMark              1 for stock; 0 for an option, which is always null
+ *   getMark              1 quote read for stock (batched via getEquityMarks); 0 for options
+ *   getEquityMarks       1 quote read for every ticker named together
  *   confirmInstrument    1 for stock; 0 for an option, a format check only
  *
  * The SDK itself sleeps and resends on HTTP 429 (5, 10, then 20 seconds)
@@ -209,7 +210,27 @@ export class SnapTradeBroker implements Broker {
 
   /** SnapTrade prices no option contract; the shared quote source does (`quotesOptions` is false). */
   async getMark(instrument: Instrument): Promise<number | null> {
-    return instrument.kind === 'option' ? null : this.lastTradePrice(instrument.symbol);
+    if (instrument.kind === 'option') return null;
+    return (await this.getEquityMarks([instrument.symbol])).get(instrument.symbol.toUpperCase()) ?? null;
+  }
+
+  /** One quote read for every open share the dashboard names. */
+  async getEquityMarks(symbols: readonly string[]): Promise<ReadonlyMap<string, number | null>> {
+    const unique = [...new Set(symbols.map((symbol) => symbol.toUpperCase()).filter((symbol) => symbol.length > 0))];
+    const marks = new Map<string, number | null>();
+    if (unique.length === 0) return marks;
+    const quotes = await call('the quote read', () =>
+      this.client.trading.getUserAccountQuotes({
+        accountId: this.accountId,
+        symbols: unique.join(','),
+        useTicker: true,
+      })
+    );
+    for (const ticker of unique) {
+      const quote = quotes.find((candidate) => candidate.symbol?.symbol?.toUpperCase() === ticker);
+      marks.set(ticker, positiveNumber(quote?.last_trade_price));
+    }
+    return marks;
   }
 
   /**
@@ -222,7 +243,7 @@ export class SnapTradeBroker implements Broker {
       orderSymbol(instrument);
       return;
     }
-    if ((await this.lastTradePrice(instrument.symbol)) === null) {
+    if ((await this.getMark(instrument)) === null) {
       throw new SymbolNotFoundError(`SnapTrade has no quote for ${instrument.symbol}`);
     }
   }
@@ -327,19 +348,6 @@ export class SnapTradeBroker implements Broker {
    * unverified: that the quote call answers on a Personal key, and what it
    * answers for a ticker it does not know (taken here as no matching row).
    */
-  private async lastTradePrice(symbol: string): Promise<number | null> {
-    const ticker = symbol.toUpperCase();
-    const quotes = await call('the quote read', () =>
-      this.client.trading.getUserAccountQuotes({
-        accountId: this.accountId,
-        symbols: ticker,
-        useTicker: true,
-      })
-    );
-    // Matched on the full symbol, so a listing on another exchange (VAB.TO for VAB) is not taken for it.
-    const quote = quotes.find((candidate) => candidate.symbol?.symbol?.toUpperCase() === ticker);
-    return positiveNumber(quote?.last_trade_price);
-  }
 }
 
 // =============================================================================

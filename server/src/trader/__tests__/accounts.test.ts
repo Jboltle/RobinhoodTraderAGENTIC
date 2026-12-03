@@ -153,7 +153,7 @@ describe('GET /api/accounts', () => {
           },
         },
       ],
-      canConnectSnapTrade: false,
+      canConnectAlpacaPaper: false,
     });
   });
 

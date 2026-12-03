@@ -15,7 +15,7 @@ import { reparseStaleRecaps } from './recaps/sweep.js';
 import { createQuoteSource } from './broker/quotes.js';
 import { createMcpRegistry, restoreSessions } from './broker/registry.js';
 import { deployedAdapters } from './adapters.js';
-import { createSnapTrade } from './snaptrade/client.js';
+import { createAlpaca } from './alpaca/client.js';
 import { buildServer } from './server.js';
 
 const log = createLogger('trader');
@@ -25,18 +25,12 @@ async function main(): Promise<void> {
 
   const db = createTraderDb();
   const events = new TraderEvents();
-  // Other brokers, through SnapTrade: off unless all three SnapTrade variables
-  // are set. With them the owner can connect one (the dashboard's "Other
-  // broker") and its accounts trade through the SnapTrade adapter.
-  const snapTrade = createSnapTrade({
-    clientId: config.snaptradeClientId,
-    consumerKey: config.snaptradeConsumerKey,
-    ownerEmail: config.snaptradeOwnerEmail,
+  const alpacaClient = createAlpaca({
+    apiKey: config.alpacaApiKey,
+    apiSecret: config.alpacaApiSecret,
+    paper: config.alpacaPaper,
   });
-  const brokers = createMcpRegistry(
-    deployedAdapters(db, snapTrade?.brokerClient ?? null),
-    config.tradeExecutionMode
-  );
+  const brokers = createMcpRegistry(deployedAdapters(db, alpacaClient), config.tradeExecutionMode);
   const quotes = createQuoteSource({ db, brokers });
 
   // DECISION_ENGINE=parser rolls the trade path back to the LLM parser.
@@ -59,9 +53,18 @@ async function main(): Promise<void> {
     executionMode,
   });
 
-  log.info('snaptrade', { enabled: snapTrade !== null });
+  log.info('alpaca', { enabled: alpacaClient !== null, paper: config.alpacaPaper });
 
-  const fastify = buildServer({ db, events, brokers, executionMode, snapTrade: snapTrade?.access ?? null });
+  const fastify = buildServer({
+    db,
+    events,
+    brokers,
+    executionMode,
+    alpaca:
+      alpacaClient === null
+        ? null
+        : { client: alpacaClient, ownerEmail: config.alpacaOwnerEmail },
+  });
 
   // Listen before anything else: on a deployed box the OAuth flow can only
   // complete via the dashboard hitting /api/broker/*, so the port must be open

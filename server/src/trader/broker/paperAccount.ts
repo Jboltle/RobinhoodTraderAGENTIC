@@ -22,7 +22,9 @@ export type AccountExecutionMode = Exclude<TradeExecutionMode, 'paper_only'>;
  * under `paper_only` this is all that stands between staging and a real order.
  */
 export function isPaperAccount(account: AccountRow): boolean {
-  if (account.adapter !== 'snaptrade' || account.isPaper !== true) return false;
+  if (account.isPaper !== true) return false;
+  if (account.adapter === 'alpaca') return true;
+  if (account.adapter !== 'snaptrade') return false;
   // Read as untyped data: the row's type is a promise made where it was loaded.
   const slug: unknown = (account.adapterData as { institutionSlug?: unknown } | null | undefined)?.institutionSlug;
   return typeof slug === 'string' && PAPER_BROKERAGE_SLUGS.has(slug);

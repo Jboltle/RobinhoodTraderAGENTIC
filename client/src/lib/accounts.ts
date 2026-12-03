@@ -69,6 +69,11 @@ export function listAccounts(response: AccountsResponse | undefined): ListedAcco
           ...account,
           adapter: entry.adapter,
         }))
+      case 'alpaca':
+        return Object.values(entry.accounts).map((account) => ({
+          ...account,
+          adapter: entry.adapter,
+        }))
     }
   })
 }
@@ -95,9 +100,10 @@ export function connectsThroughRobinhood(account: ListedAccount | undefined): bo
  * The SnapTrade connection to repair for the viewed account: set when its
  * brokerage login broke and this sign-in may open the portal to fix it.
  */
+/** Legacy SnapTrade rows only; the portal is no longer offered on deployed builds. */
 export function connectionToRepair(response: AccountsResponse | undefined): string | undefined {
   const account = selectedAccount(response)
-  return response?.canConnectSnapTrade && account?.needsReconnect ? account.connectionId : undefined
+  return account?.adapter === 'snaptrade' && account.needsReconnect ? account.connectionId : undefined
 }
 
 /**
@@ -110,7 +116,7 @@ export type ConnectControl = 'repair' | 'chooser' | 'robinhood'
 
 export function connectControl(response: AccountsResponse | undefined): ConnectControl | null {
   if (connectionToRepair(response) !== undefined) return 'repair'
-  if (response?.canConnectSnapTrade) return 'chooser'
+  if (response?.canConnectAlpacaPaper) return 'chooser'
   return connectsThroughRobinhood(selectedAccount(response)) ? 'robinhood' : null
 }
 
@@ -139,7 +145,9 @@ export function viewedAccountConnected(
   status: BrokerStatus | undefined,
 ): boolean | undefined {
   const account = selectedAccount(response)
-  return account?.adapter === 'snaptrade' ? account.connected : status?.connected
+  return account?.adapter === 'snaptrade' || account?.adapter === 'alpaca'
+    ? account.connected
+    : status?.connected
 }
 
 /** What an account is doing with callouts right now, in the menu's words. */

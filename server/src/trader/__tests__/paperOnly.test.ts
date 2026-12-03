@@ -542,7 +542,6 @@ describe('paper_only: connecting', () => {
     harness = makeHarness({
       executionMode: PAPER_ONLY,
       adapters: ['robinhood', 'snaptrade'],
-      snapTrade: { client: snapTrade, ownerEmail: USER.email },
     });
     harness.db.addUser(USER, TOKEN, ROBINHOOD_ID);
   }
