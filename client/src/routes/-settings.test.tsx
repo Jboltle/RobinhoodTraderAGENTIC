@@ -60,6 +60,8 @@ const SETTINGS: TradeSettings = {
   followedCallerIds: null,
   maxLossPct: null,
   maxLossUsd: null,
+  maxDailyLossPct: null,
+  maxDailyLossUsd: null,
   exitMode: 'caller',
   trimLevels: [],
 }

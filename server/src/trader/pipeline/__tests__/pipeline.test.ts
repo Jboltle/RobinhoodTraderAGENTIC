@@ -677,6 +677,66 @@ describe('fan-out — approval mode', () => {
   });
 });
 
+describe('fan-out — daily loss limit', () => {
+  const lossyDay = (db: FakeDb, filledAt: string): void => {
+    const option = { optionType: 'put' as const, strike: 650, expiration: '2026-12-04' };
+    const base = { symbol: 'QQQ', assetType: 'option' as const, orderType: 'limit' as const, option, orderId: 'x' };
+    db.seedDecision(USER, {
+      at: filledAt,
+      messageId: 'loss-buy',
+      kind: 'submitted',
+      code: null,
+      reason: 'seeded',
+      ticker: 'QQQ',
+      action: 'buy',
+      order: { ...base, side: 'buy', quantity: 31, limitPrice: 1.3, status: 'filled', averageFillPrice: 1.3 },
+    });
+    db.seedDecision(USER, {
+      at: filledAt,
+      messageId: 'loss-sell',
+      kind: 'submitted',
+      code: null,
+      reason: 'seeded',
+      ticker: 'QQQ',
+      action: 'sell',
+      order: {
+        ...base,
+        side: 'sell',
+        quantity: 31,
+        limitPrice: null,
+        status: 'filled',
+        averageFillPrice: 0.55,
+        filledAt,
+        lots: [{ lotId: 'loss-buy', quantity: 31 }],
+      },
+    });
+  };
+
+  it('refuses a new entry once today\'s realized loss reaches the dollar limit', async () => {
+    const { db, deps, broker } = setup(BTO_QQQ_PUT.expectedCallout);
+    db.seedSettings(USER, { ...TRADING_SETTINGS, maxDailyLossUsd: 2_000 });
+    lossyDay(db, new Date().toISOString()); // -$2,325 realized today
+
+    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
+
+    const decision = (await db.listDecisions(USER, 10)).find((d) => d.messageId === envelopeFromFixture(BTO_QQQ_PUT).messageId)!;
+    expect(decision.kind).toBe('risk_rejected');
+    expect(decision.code).toBe('daily_loss_limit');
+    expect(decision.reason).toMatch(/down \$2325\.00 today \(limit \$2000\.00\)/);
+    expect(placedOrders(broker, 'option')).toHaveLength(0);
+  });
+
+  it('still enters while the loss is under the limit, and ignores earlier days', async () => {
+    const { db, deps, broker } = setup(BTO_QQQ_PUT.expectedCallout);
+    db.seedSettings(USER, { ...TRADING_SETTINGS, maxDailyLossUsd: 2_000 });
+    lossyDay(db, new Date(Date.now() - 3 * 86_400_000).toISOString());
+
+    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
+
+    expect(placedOrders(broker, 'option')).toHaveLength(1);
+  });
+});
+
 describe('fan-out — error paths', () => {
   it('records parser_error when the LLM throws', async () => {
     const { decision, db } = await runWith(

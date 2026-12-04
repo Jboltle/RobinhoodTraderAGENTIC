@@ -73,7 +73,8 @@ import {
   trades,
   users,
 } from './db/schema.js';
-import { openOptionLots, type OpenOptionLot } from './lots.js';
+import { realizedOptionPnl } from './dailyLoss.js';
+import { openOptionLots, type LotRow, type OpenOptionLot } from './lots.js';
 import { decryptTokens, encryptTokens } from './robinhood/tokenCrypto.js';
 import type { RecapParse, RecapParseStatus } from './recaps/parser.js';
 import type { PersistedState } from './robinhood/types.js';
@@ -256,6 +257,8 @@ export interface TraderDb {
   listDecisions(accountId: string, limit: number): Promise<Decision[]>;
   /** Filled option buys this account still holds, minus the sells that name them. */
   listOpenOptionLots(accountId: string): Promise<OpenOptionLot[]>;
+  /** Realized option P&L on sells filled since `since`, from the lot ledger. Negative is a loss. */
+  realizedOptionPnlSince(accountId: string, since: Date): Promise<number>;
   recordDecision(accountId: string, decision: Decision): Promise<void>;
   /**
    * Move a pending-approval row to its post-approval state, in place.
@@ -474,6 +477,14 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async listOpenOptionLots(accountId: string): Promise<ReturnType<typeof openOptionLots>> {
+    return openOptionLots(await this.lotRows(accountId));
+  }
+
+  async realizedOptionPnlSince(accountId: string, since: Date): Promise<number> {
+    return realizedOptionPnl(await this.lotRows(accountId), since);
+  }
+
+  private async lotRows(accountId: string): Promise<LotRow[]> {
     const rows = await this.db
       .select({
         id: trades.id,
@@ -486,16 +497,14 @@ class DrizzleTraderDb implements TraderDb {
       .from(trades)
       .leftJoin(messages, eq(messages.id, trades.messageId))
       .where(eq(trades.accountId, accountId));
-    return openOptionLots(
-      rows.map((row) => ({
-        id: row.id,
-        messageId: row.messageId,
-        action: row.action,
-        authorId: row.authorId,
-        at: row.at.toISOString(),
-        order: row.order,
-      }))
-    );
+    return rows.map((row) => ({
+      id: row.id,
+      messageId: row.messageId,
+      action: row.action,
+      authorId: row.authorId,
+      at: row.at.toISOString(),
+      order: row.order,
+    }));
   }
 
   async listDecisions(accountId: string, limit: number): Promise<Decision[]> {
@@ -1319,6 +1328,8 @@ function toSettings(row: AccountRecord): ResolvedTradeSettings {
     followedCallerIds: row.followedCallerIds,
     maxLossPct: row.maxLossPct,
     maxLossUsd: row.maxLossUsd,
+    maxDailyLossPct: row.maxDailyLossPct,
+    maxDailyLossUsd: row.maxDailyLossUsd,
     exitMode: row.exitMode,
     trimLevels: row.trimLevels,
   };
