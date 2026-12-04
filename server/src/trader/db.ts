@@ -74,6 +74,7 @@ import {
   users,
 } from './db/schema.js';
 import { realizedOptionPnl } from './dailyLoss.js';
+import { applyStartupSchema } from './db/startupSchema.js';
 import { openOptionLots, type LotRow, type OpenOptionLot } from './lots.js';
 import { decryptTokens, encryptTokens } from './robinhood/tokenCrypto.js';
 import type { RecapParse, RecapParseStatus } from './recaps/parser.js';
@@ -426,6 +427,31 @@ const MESSAGES_CHANNEL = 'messages_captured';
 /** How long the startup probe gets to come back before notifications are written off. */
 const LISTEN_PROBE_TIMEOUT_MS = 5000;
 
+function connect(options: { max?: number } = {}): postgres.Sql {
+  const { hostname } = new URL(config.supabaseDbUrl);
+  const plaintext =
+    /^(localhost|127\.0\.0\.1|host\.docker\.internal)$/i.test(hostname) ||
+    hostname.endsWith('.railway.internal');
+  return postgres(config.supabaseDbUrl, {
+    prepare: false,
+    ssl: plaintext ? false : 'require',
+    // Pooler startups can omit public; unqualified "accounts" then
+    // fails as relation-not-exist and Drizzle reports only the SQL.
+    connection: { options: '-c search_path=public' },
+    ...options,
+  });
+}
+
+/** Apply the additive schema changes in db/startupSchema.ts, on a short-lived connection. */
+export async function ensureTraderSchema(): Promise<void> {
+  const client = connect({ max: 1 });
+  try {
+    await applyStartupSchema(client);
+  } finally {
+    await client.end({ timeout: 5 });
+  }
+}
+
 export function createTraderDb(): TraderDb {
   // prepare: false keeps the connection usable behind a transaction-mode
   // pooler, should one ever sit in front of the database.
@@ -434,17 +460,7 @@ export function createTraderDb(): TraderDb {
   // TLS stays off for local Postgres, which has none, and on Railway's private
   // network, which WireGuard already encrypts. (The Bun-era leak that first
   // forced this is in docs/reports/2026-10-20-bun-tls-upgrade-leak.md.)
-  const { hostname } = new URL(config.supabaseDbUrl);
-  const plaintext =
-    /^(localhost|127\.0\.0\.1|host\.docker\.internal)$/i.test(hostname) ||
-    hostname.endsWith('.railway.internal');
-  const client = postgres(config.supabaseDbUrl, {
-    prepare: false,
-    ssl: plaintext ? false : 'require',
-    // Pooler startups can omit public; unqualified "accounts" then
-    // fails as relation-not-exist and Drizzle reports only the SQL.
-    connection: { options: '-c search_path=public' },
-  });
+  const client = connect();
   return new DrizzleTraderDb(drizzle(client), client);
 }
 
