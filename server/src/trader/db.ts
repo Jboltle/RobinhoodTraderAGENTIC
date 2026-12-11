@@ -36,8 +36,6 @@
 import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
-import { z } from 'zod';
-
 import { config } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
 import {
@@ -79,19 +77,8 @@ import { openOptionLots, type LotRow, type OpenOptionLot } from './lots.js';
 import { decryptTokens, encryptTokens } from './robinhood/tokenCrypto.js';
 import type { RecapParse, RecapParseStatus } from './recaps/parser.js';
 import type { PersistedState } from './robinhood/types.js';
-import type { SnapTradeAdapterData } from './broker/types.js';
 
 const log = createLogger('trader:db');
-
-/** Legacy SnapTrade sync rows; kept for SQL tests until old rows are migrated off `snaptrade`. */
-export interface SnapTradeAccountRow {
-  readonly externalAccountId: string;
-  readonly institution: string;
-  readonly label: string;
-  readonly isPaper: boolean;
-  readonly needsReconnect: boolean;
-  readonly adapterData: SnapTradeAdapterData;
-}
 
 /**
  * The trader's verdict on a captured Message. Null on the row means the poller
@@ -242,15 +229,6 @@ export interface AccountListings {
   /** Oldest first. */
   readonly accounts: AccountListing[];
   readonly unusable: UnusableAccount[];
-}
-
-/** What one SnapTrade sync did to a user's accounts. */
-export interface SnapTradeSyncCounts {
-  readonly added: number;
-  /** Accounts already here that SnapTrade still lists. */
-  readonly updated: number;
-  /** Accounts SnapTrade no longer lists, marked disconnected by this sync. */
-  readonly disconnected: number;
 }
 
 /** A placed order whose broker state is not yet terminal, with the account that placed it. */
@@ -404,22 +382,6 @@ export interface TraderDb {
    * theirs. Which accounts trade is unaffected: that is listConnectedAccounts.
    */
   selectAccount(userId: string, accountId: string): Promise<boolean>;
-  /**
-   * Make the user's SnapTrade accounts match `found`, what SnapTrade lists as
-   * able to take orders right now. Safe to repeat.
-   *
-   * A new account copies the settings and followed Callers of
-   * `settingsFromAccountId` (one of the user's own), except that it starts in
-   * approval mode whatever that account is in. An account already here keeps
-   * its settings; one that was disconnected and is listed again comes back in
-   * approval mode. One that is no longer listed is marked disconnected, never
-   * deleted: its trades point at it. Accounts of other adapters are untouched.
-   */
-  syncSnapTradeAccounts(
-    userId: string,
-    settingsFromAccountId: string,
-    found: readonly SnapTradeAccountRow[]
-  ): Promise<SnapTradeSyncCounts>;
   /**
    * Attach the deployment's Alpaca paper account to this user, copying settings
    * from `settingsFromAccountId`. Idempotent on the same external account id.
@@ -1132,76 +1094,6 @@ class DrizzleTraderDb implements TraderDb {
     return updated.length > 0;
   }
 
-  async syncSnapTradeAccounts(
-    userId: string,
-    settingsFromAccountId: string,
-    rows: readonly SnapTradeAccountRow[]
-  ): Promise<SnapTradeSyncCounts> {
-    return this.db.transaction(async (tx) => {
-      const [template] = await tx
-        .select()
-        .from(accounts)
-        .where(and(eq(accounts.id, settingsFromAccountId), eq(accounts.userId, userId)));
-      if (!template) {
-        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
-      }
-      // Everything that is not the row's identity or its connection is a
-      // setting, so a settings column added later is copied without a change here.
-      const {
-        id: _id,
-        credentials: _credentials,
-        disconnectedAt: _disconnectedAt,
-        createdAt: _createdAt,
-        updatedAt: _updatedAt,
-        ...settings
-      } = template;
-
-      let added = 0;
-      for (const found of rows) {
-        // A plain object: the jsonb column takes any record, not the interface.
-        const row = { ...found, adapterData: { ...found.adapterData } };
-        const executionMode = row.isPaper ? settings.executionMode : NEW_ACCOUNT_EXECUTION_MODE;
-        const [written] = await tx
-          .insert(accounts)
-          .values({ ...settings, ...row, adapter: SNAPTRADE_ADAPTER, executionMode })
-          .onConflictDoUpdate({
-            target: [accounts.userId, accounts.adapter, accounts.externalAccountId],
-            set: {
-              institution: row.institution,
-              label: row.label,
-              isPaper: row.isPaper,
-              needsReconnect: row.needsReconnect,
-              adapterData: row.adapterData,
-              // Each account keeps its own execution mode across sync and reconnect.
-              executionMode: accounts.executionMode,
-              disconnectedAt: null,
-            },
-          })
-          // xmax is 0 on a row this statement inserted, and set on one it updated.
-          .returning({ inserted: sql<boolean>`xmax = 0` });
-        if (written?.inserted) added += 1;
-      }
-
-      const listed = rows.map((row) => row.externalAccountId);
-      const disconnected = await tx
-        .update(accounts)
-        .set({ disconnectedAt: new Date() })
-        .where(
-          and(
-            eq(accounts.userId, userId),
-            eq(accounts.adapter, SNAPTRADE_ADAPTER),
-            isNull(accounts.disconnectedAt),
-            listed.length === 0
-              ? undefined
-              : or(isNull(accounts.externalAccountId), notInArray(accounts.externalAccountId, listed))
-          )
-        )
-        .returning({ id: accounts.id });
-
-      return { added, updated: rows.length - added, disconnected: disconnected.length };
-    });
-  }
-
   async ensureAlpacaPaperAccount(
     userId: string,
     settingsFromAccountId: string,
@@ -1378,20 +1270,16 @@ const DIRECT_ROBINHOOD_ACCOUNT = {
   label: 'Robinhood',
 } as const;
 
-const SNAPTRADE_ADAPTER = 'snaptrade';
 const ALPACA_ADAPTER = 'alpaca';
-/** Every newly connected account waits for approval, a paper one included. */
-const NEW_ACCOUNT_EXECUTION_MODE: ExecutionMode = 'approval';
 
 /**
  * Whether an account has a connection of record: what the account list shows
- * and what the pipeline fans out over. A SnapTrade account stores no
- * credentials (the deployment's key reaches it), so it is connected until a
- * sync finds it gone (disconnected_at) or its brokerage login broken
- * (needs_reconnect). Every other account is connected while it has stored
- * credentials.
+ * and what the pipeline fans out over. An Alpaca account stores no
+ * credentials (the deployment's key reaches it), so it is connected until it
+ * is marked disconnected or needing reconnect. Every other account is
+ * connected while it has stored credentials.
  */
-const CONNECTED = sql<boolean>`case when ${accounts.adapter} = ${SNAPTRADE_ADAPTER} or ${accounts.adapter} = ${ALPACA_ADAPTER} then ${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} else ${accounts.credentials} is not null end`;
+const CONNECTED = sql<boolean>`case when ${accounts.adapter} = ${ALPACA_ADAPTER} then ${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} else ${accounts.credentials} is not null end`;
 
 /**
  * Every accounts column except the credentials: what a settings read and an
@@ -1407,12 +1295,6 @@ const SELECTED_ACCOUNT_FIRST = [
   asc(accounts.createdAt),
   asc(accounts.id),
 ];
-
-const SnapTradeAdapterDataSchema = z.object({
-  connectionId: z.string(),
-  institutionSlug: z.string(),
-  maskedAccountNumber: z.string().nullable(),
-});
 
 /** The columns an AccountRow is read from. */
 export type AccountIdentityRecord = Pick<
@@ -1475,12 +1357,6 @@ function toAccount(row: AccountIdentityRecord): AccountRow {
       return { ...identity, adapter: 'robinhood', adapterData: {} };
     case 'alpaca':
       return { ...identity, adapter: 'alpaca', adapterData: {} };
-    case 'snaptrade':
-      return {
-        ...identity,
-        adapter: 'snaptrade',
-        adapterData: SnapTradeAdapterDataSchema.parse(row.adapterData),
-      };
     default: {
       const unknown: never = row.adapter;
       throw new Error(`unknown adapter ${String(unknown)} on account ${row.id}`);

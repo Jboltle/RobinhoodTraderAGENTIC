@@ -19,13 +19,13 @@ const ROBINHOOD = fakeAccount('account-robinhood', OWNER.id);
 const PAPER: AccountRow = {
   id: 'account-paper',
   userId: OWNER.id,
-  adapter: 'snaptrade',
+  adapter: 'alpaca',
   institution: 'alpaca-paper',
-  externalAccountId: 'snaptrade-account-1',
+  externalAccountId: 'alpaca-account-1',
   label: 'Alpaca Paper',
   isPaper: true,
   needsReconnect: false,
-  adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
+  adapterData: {},
   expansion: 'options',
 };
 
@@ -98,7 +98,7 @@ const orderIds = async (): Promise<Array<string | null | undefined>> =>
 
 beforeEach(() => {
   // A deployment that has an adapter for each of the owner's accounts.
-  harness = makeHarness({ adapters: ['robinhood', 'snaptrade'] });
+  harness = makeHarness({ adapters: ['robinhood', 'alpaca'] });
   harness.db.addUser(OWNER, TOKEN_OWNER, ROBINHOOD.id);
   harness.db.addAccount(PAPER);
   harness.db.addUser(STRANGER, TOKEN_STRANGER, STRANGER_ROBINHOOD.id);
@@ -136,20 +136,19 @@ describe('GET /api/accounts', () => {
           },
         },
         {
-          adapter: 'snaptrade',
+          adapter: 'alpaca',
           accounts: {
             [PAPER.id]: {
               id: PAPER.id,
               label: 'Alpaca Paper',
               institution: 'alpaca-paper',
               isPaper: true,
-              // A SnapTrade account stores no credentials: connected until a sync says otherwise.
+              // An Alpaca account stores no credentials: connected until marked otherwise.
               connected: true,
               needsReconnect: false,
               executionMode: 'approval',
               followedCallerCount: 0,
-              externalAccountId: 'snaptrade-account-1',
-              connectionId: 'connection-1',
+              externalAccountId: 'alpaca-account-1',
             },
           },
         },
@@ -158,7 +157,7 @@ describe('GET /api/accounts', () => {
     });
   });
 
-  it('has no SnapTrade entry for a user with only their Robinhood account', async () => {
+  it('has no Alpaca entry for a user with only their Robinhood account', async () => {
     const response = await harness.as(TOKEN_STRANGER, { method: 'GET', url: '/api/accounts' });
 
     const body = response.json() as AccountsResponse;
@@ -171,7 +170,6 @@ describe('GET /api/accounts', () => {
 
     expect(response.body).not.toContain(ROBINHOOD.id);
     expect(response.body).not.toContain(PAPER.id);
-    expect(response.body).not.toContain('connection-1');
   });
 
   it('counts the whole roster for an account that follows every Caller', async () => {
@@ -186,7 +184,7 @@ describe('GET /api/accounts', () => {
     }
 
     const paper = (await accounts()).brokers.flatMap((entry) =>
-      entry.adapter === 'snaptrade' ? Object.values(entry.accounts) : []
+      entry.adapter === 'alpaca' ? Object.values(entry.accounts) : []
     );
     expect(paper.map((account) => account.followedCallerCount)).toEqual([3]);
   });
@@ -194,7 +192,7 @@ describe('GET /api/accounts', () => {
   it('carries the reconnect flag', async () => {
     harness.db.addAccount({ ...PAPER, needsReconnect: true });
 
-    const [entry] = (await accounts()).brokers.filter((candidate) => candidate.adapter === 'snaptrade');
+    const [entry] = (await accounts()).brokers.filter((candidate) => candidate.adapter === 'alpaca');
     expect(entry).toMatchObject({ accounts: { [PAPER.id]: { needsReconnect: true } } });
   });
 

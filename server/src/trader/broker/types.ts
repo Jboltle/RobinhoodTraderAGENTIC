@@ -57,7 +57,7 @@ export interface BrokerOrder {
    */
   readonly fillPrice: number | null;
   /**
-   * Set by an adapter whose fill price is always per share (SnapTrade). Such a
+   * Set by an adapter whose fill price is always per share (Alpaca). Such a
    * price is stored as it stands: the scale fix would take a 25.00 premium for
    * 0.25 reported per contract.
    */
@@ -102,7 +102,7 @@ export interface Broker {
   getMark(instrument: Instrument): Promise<number | null>;
   /**
    * When set, prices every ticker in one broker request. Used by the dashboard
-   * positions table so a SnapTrade account is not asked once per share.
+   * positions table so an account is not asked once per share.
    */
   getEquityMarks?(symbols: readonly string[]): Promise<ReadonlyMap<string, number | null>>;
   /** Rejects with SymbolNotFoundError when the broker cannot trade the instrument. */
@@ -124,17 +124,7 @@ export interface Broker {
 }
 
 /** How an account is reached: the adapter that opens it. */
-export type BrokerId = 'robinhood' | 'alpaca' | 'snaptrade';
-
-/** What reaching a SnapTrade account needs beyond the shared columns. */
-export interface SnapTradeAdapterData {
-  /** The brokerage connection the account came from (`connection_id`). */
-  readonly connectionId: string;
-  /** The connection's `brokerage.slug`. */
-  readonly institutionSlug: string;
-  /** Last four digits only; SnapTrade gives no full number. */
-  readonly maskedAccountNumber: string | null;
-}
+export type BrokerId = 'robinhood' | 'alpaca';
 
 interface AccountIdentity {
   readonly id: string;
@@ -156,8 +146,7 @@ interface AccountIdentity {
  */
 export type AccountRow =
   | (AccountIdentity & { readonly adapter: 'robinhood'; readonly adapterData: Record<string, never> })
-  | (AccountIdentity & { readonly adapter: 'alpaca'; readonly adapterData: Record<string, never> })
-  | (AccountIdentity & { readonly adapter: 'snaptrade'; readonly adapterData: SnapTradeAdapterData });
+  | (AccountIdentity & { readonly adapter: 'alpaca'; readonly adapterData: Record<string, never> });
 
 /**
  * One account's connection to its broker: exactly what the callers outside an

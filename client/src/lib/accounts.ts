@@ -20,8 +20,6 @@ export const ACCOUNTS_QUERY_KEY = ['accounts'] as const
 /** An account together with the adapter it is reached through. */
 export interface ListedAccount extends AccountSummary {
   adapter: BrokerEntry['adapter']
-  /** The SnapTrade connection the account came from; absent on a Robinhood account. */
-  connectionId?: string
 }
 
 interface AccountsQueryOptions {
@@ -64,11 +62,6 @@ export function listAccounts(response: AccountsResponse | undefined): ListedAcco
     switch (entry.adapter) {
       case 'robinhood':
         return [{ ...entry.account, adapter: entry.adapter }]
-      case 'snaptrade':
-        return Object.values(entry.accounts).map((account) => ({
-          ...account,
-          adapter: entry.adapter,
-        }))
       case 'alpaca':
         return Object.values(entry.accounts).map((account) => ({
           ...account,
@@ -97,25 +90,13 @@ export function connectsThroughRobinhood(account: ListedAccount | undefined): bo
 }
 
 /**
- * The SnapTrade connection to repair for the viewed account: set when its
- * brokerage login broke and this sign-in may open the portal to fix it.
- */
-/** Legacy SnapTrade rows only; the portal is no longer offered on deployed builds. */
-export function connectionToRepair(response: AccountsResponse | undefined): string | undefined {
-  const account = selectedAccount(response)
-  return account?.adapter === 'snaptrade' && account.needsReconnect ? account.connectionId : undefined
-}
-
-/**
  * What the banner and the Settings card offer for the viewed account:
- *   repair    open the portal for its broken SnapTrade connection
  *   chooser   open the dialog on its first step, Robinhood or another broker
  *   robinhood open the Robinhood login, the only thing this sign-in can connect
  */
-export type ConnectControl = 'repair' | 'chooser' | 'robinhood'
+export type ConnectControl = 'chooser' | 'robinhood'
 
 export function connectControl(response: AccountsResponse | undefined): ConnectControl | null {
-  if (connectionToRepair(response) !== undefined) return 'repair'
   if (response?.canConnectAlpacaPaper) return 'chooser'
   return connectsThroughRobinhood(selectedAccount(response)) ? 'robinhood' : null
 }
@@ -124,28 +105,17 @@ export function connectControl(response: AccountsResponse | undefined): ConnectC
 export const CONNECT_A_BROKER_LABEL = 'Connect a broker'
 
 /**
- * A SnapTrade account whose connection a sync no longer found at SnapTrade.
- * There is nothing to repair; the way back is to connect the broker again.
- */
-export function connectionGone(account: ListedAccount | undefined): boolean {
-  return account?.adapter === 'snaptrade' && !account.connected && !account.needsReconnect
-}
-
-export const CONNECTION_GONE_NOTICE = 'This connection no longer exists at the broker.'
-
-/**
  * Whether the viewed account is connected; undefined while unknown. The
- * account list answers for a SnapTrade account: it stores no credentials,
- * which is all the status route looks at, and its state only moves on a sync,
- * which reads the list again. Robinhood keeps the status poll, which notices
- * a disconnect made elsewhere.
+ * account list answers for an Alpaca account: it stores no Robinhood
+ * credentials, which is all the status route looks at. Robinhood keeps the
+ * status poll, which notices a disconnect made elsewhere.
  */
 export function viewedAccountConnected(
   response: AccountsResponse | undefined,
   status: BrokerStatus | undefined,
 ): boolean | undefined {
   const account = selectedAccount(response)
-  return account?.adapter === 'snaptrade' || account?.adapter === 'alpaca'
+  return account?.adapter === 'alpaca'
     ? account.connected
     : status?.connected
 }

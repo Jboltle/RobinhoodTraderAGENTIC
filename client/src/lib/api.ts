@@ -465,11 +465,6 @@ export interface AccountSummary {
   followedCallerCount: number
 }
 
-export interface SnapTradeAccountSummary extends AccountSummary {
-  externalAccountId: string
-  connectionId: string
-}
-
 export interface AlpacaAccountSummary extends AccountSummary {
   externalAccountId: string
 }
@@ -477,7 +472,6 @@ export interface AlpacaAccountSummary extends AccountSummary {
 /** How an account is reached. A later adapter adds one variant. */
 export type BrokerEntry =
   | { adapter: 'robinhood'; account: AccountSummary }
-  | { adapter: 'snaptrade'; accounts: Record<string, SnapTradeAccountSummary> }
   | { adapter: 'alpaca'; accounts: Record<string, AlpacaAccountSummary> }
 
 /** An account whose saved details the server cannot read: listed, never selectable. */

@@ -1,6 +1,6 @@
 /**
- * An account whose adapter this deployment does not have: a SnapTrade row on
- * a deployment without the SnapTrade keys. It is left out of the callout
+ * An account whose adapter this deployment does not have: an Alpaca row on
+ * a deployment without the Alpaca keys. It is left out of the callout
  * fan-out and of every monitor, named once at boot, and never in the way of
  * the accounts this deployment can trade.
  */
@@ -24,7 +24,7 @@ import { BTO_QQQ_PUT, envelopeFromFixture } from '../pipeline/__tests__/fixtures
 import { createMessageProcessor } from '../pipeline/index.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import type { AccountsResponse } from '../server.js';
-import { createFakeDb, fakeAccount, fakeSnapTradeAccount, fakeTokens, type FakeDb } from './fakeDb.js';
+import { createFakeDb, fakeAccount, fakeAlpacaPaperAccount, fakeTokens, type FakeDb } from './fakeDb.js';
 import {
   makeFakeBroker,
   makeFakeRegistry,
@@ -37,8 +37,8 @@ import {
 
 const OWNER = 'user-owner';
 const ROBINHOOD = fakeAccount('account-robinhood', OWNER);
-/** Connected like any other account, but this deployment's registry holds no SnapTrade adapter. */
-const UNSUPPORTED = fakeSnapTradeAccount('account-paper', OWNER);
+/** Connected like any other account, but this deployment's registry holds no Alpaca adapter. */
+const UNSUPPORTED = fakeAlpacaPaperAccount('account-paper', OWNER);
 
 /** Tuesday 2026-09-08 10:30 ET: inside regular US hours, when Max Loss sweeps. */
 const REGULAR_HOURS = new Date('2026-09-08T14:30:00.000Z');
@@ -216,7 +216,7 @@ describe('boot warm-up, with a connected account whose adapter is not deployed',
 
     expect(restored).toEqual([ROBINHOOD.id]);
     expect(ensureConnected).toHaveBeenCalledOnce();
-    expect(warnings(stderr)).toMatchObject([{ accountId: UNSUPPORTED.id, adapter: 'snaptrade' }]);
+    expect(warnings(stderr)).toMatchObject([{ accountId: UNSUPPORTED.id, adapter: 'alpaca' }]);
   });
 
   it('an account whose session cannot be opened does not stop the ones after it', async () => {
@@ -357,7 +357,7 @@ describe('the routes, when the selected account is one whose adapter is not depl
     const { brokers } = (await get('/api/accounts')).json() as AccountsResponse;
     expect(brokers).toMatchObject([
       { adapter: 'robinhood', account: { id: ROBINHOOD.id, connected: true } },
-      { adapter: 'snaptrade', accounts: { [UNSUPPORTED.id]: { connected: true } } },
+      { adapter: 'alpaca', accounts: { [UNSUPPORTED.id]: { connected: true } } },
     ]);
   });
 

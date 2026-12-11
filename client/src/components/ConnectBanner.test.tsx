@@ -8,9 +8,9 @@ import { ConnectDialog } from './ConnectDialog'
 import type {
   AccountSummary,
   AccountsResponse,
+  AlpacaAccountSummary,
   BrokerConnectResult,
   BrokerStatus,
-  SnapTradeAccountSummary,
 } from '../lib/api'
 
 const { fetchBrokerStatus, connectBroker, submitBrokerRedirect, fetchAccounts } = vi.hoisted(() => ({
@@ -38,28 +38,27 @@ const robinhood: AccountSummary = {
   executionMode: 'immediate',
   followedCallerCount: 1,
 }
-const paper: SnapTradeAccountSummary = {
+const paper: AlpacaAccountSummary = {
   ...robinhood,
   id: 'account-paper',
   label: 'Alpaca Paper',
   institution: 'alpaca-paper',
   isPaper: true,
-  externalAccountId: 'snaptrade-account-1',
-  connectionId: 'connection-1',
+  externalAccountId: 'alpaca-account-1',
 }
 /** The user's accounts with the Robinhood one viewed: the only case before account switching. */
 const viewingRobinhood: AccountsResponse = {
   selectedAccountId: robinhood.id,
   brokers: [{ adapter: 'robinhood', account: robinhood }],
-  canConnectSnapTrade: false,
+  canConnectAlpacaPaper: false,
 }
 const viewingPaper = (robinhoodConnected: boolean): AccountsResponse => ({
   selectedAccountId: paper.id,
   brokers: [
     { adapter: 'robinhood', account: { ...robinhood, connected: robinhoodConnected } },
-    { adapter: 'snaptrade', accounts: { [paper.id]: paper } },
+    { adapter: 'alpaca', accounts: { [paper.id]: paper } },
   ],
-  canConnectSnapTrade: false,
+  canConnectAlpacaPaper: false,
 })
 
 /** TanStack Query passes a context object after the variables; ignore it. */

@@ -7,9 +7,9 @@ import { ViewedAccountContext } from '../lib/accounts'
 import type {
   AccountSummary,
   AccountsResponse,
+  AlpacaAccountSummary,
   BrokerConnectResult,
   BrokerStatus,
-  SnapTradeAccountSummary,
   TradeSettings,
 } from '../lib/api'
 import { Route } from './settings'
@@ -23,8 +23,6 @@ const api = vi.hoisted(() => ({
   connectBroker: vi.fn<(options: { force: boolean }) => Promise<BrokerConnectResult>>(),
   submitBrokerRedirect: vi.fn(),
   disconnectBroker: vi.fn(),
-  fetchSnapTradeLink: vi.fn<(accountId: string, reconnect?: string) => Promise<string>>(),
-  syncSnapTrade: vi.fn(),
 }))
 vi.mock('../lib/api', () => api)
 // Reached through AccountMenu (the page borrows its AccountBadge); it reads
@@ -32,12 +30,6 @@ vi.mock('../lib/api', () => api)
 vi.mock('../lib/auth', () => ({
   signOut: vi.fn(),
   useAuth: () => ({ email: 'owner@example.com', isLoading: false, session: null }),
-}))
-// The portal's own modal is covered by SnapTradePortal.test.tsx.
-vi.mock('snaptrade-react', () => ({
-  SnapTradeReact: (props: { loginLink: string }) => (
-    <div data-testid="snaptrade-modal" data-link={props.loginLink} />
-  ),
 }))
 
 const SETTINGS: TradeSettings = {
@@ -76,32 +68,30 @@ const robinhood: AccountSummary = {
   executionMode: 'approval',
   followedCallerCount: 1,
 }
-const paper: SnapTradeAccountSummary = {
+const paper: AlpacaAccountSummary = {
   ...robinhood,
   id: 'account-paper',
   label: 'Alpaca Paper',
   institution: 'alpaca-paper',
   isPaper: true,
-  externalAccountId: 'snaptrade-account-1',
-  connectionId: 'connection-1',
+  externalAccountId: 'alpaca-account-1',
 }
 
 interface Viewing {
-  canConnectSnapTrade: boolean
-  /** The SnapTrade account's state when it is the one viewed; Robinhood is viewed otherwise. */
+  canConnectAlpacaPaper: boolean
+  /** The Alpaca account's state when it is the one viewed; Robinhood is viewed otherwise. */
   paper?: Pick<AccountSummary, 'connected' | 'needsReconnect'>
 }
-const list = ({ canConnectSnapTrade, paper: paperState }: Viewing): AccountsResponse => ({
+const list = ({ canConnectAlpacaPaper, paper: paperState }: Viewing): AccountsResponse => ({
   selectedAccountId: paperState ? paper.id : robinhood.id,
   brokers: [
     { adapter: 'robinhood', account: robinhood },
-    { adapter: 'snaptrade', accounts: { [paper.id]: { ...paper, ...paperState } } },
+    { adapter: 'alpaca', accounts: { [paper.id]: { ...paper, ...paperState } } },
   ],
-  canConnectSnapTrade,
+  canConnectAlpacaPaper,
 })
 
-const GONE = { connected: false, needsReconnect: false }
-const BROKEN = { connected: false, needsReconnect: true }
+const DISCONNECTED = { connected: false, needsReconnect: false }
 const CONNECTED = { connected: true, needsReconnect: false }
 
 /** What the status route says of any account without stored credentials. */
@@ -147,7 +137,6 @@ beforeEach(() => {
   vi.clearAllMocks()
   api.fetchSettings.mockResolvedValue(SETTINGS)
   api.connectBroker.mockResolvedValue({ connected: false, authUrl: null })
-  api.fetchSnapTradeLink.mockResolvedValue('https://app.snaptrade.com/snapTrade/redeemToken?token=one-time')
   const proto = HTMLDialogElement.prototype
   proto.showModal = function showModal() {
     this.setAttribute('open', '')
@@ -162,7 +151,7 @@ afterEach(() => {
 })
 
 test('a sign-in that cannot connect other brokers sees the Robinhood card as it always was', async () => {
-  const disconnected = await renderSettings({ canConnectSnapTrade: false })
+  const disconnected = await renderSettings({ canConnectAlpacaPaper: false })
   expect(disconnected.card.textContent).toContain('Not connected')
   expect(disconnected.controls()).toEqual(['Connect'])
   fireEvent.click(disconnected.getByRole('button', { name: 'Connect' }))
@@ -170,7 +159,7 @@ test('a sign-in that cannot connect other brokers sees the Robinhood card as it 
   cleanup()
 
   const connected = await renderSettings(
-    { canConnectSnapTrade: false },
+    { canConnectAlpacaPaper: false },
     { ...noCredentials, connected: true, tokenState: 'valid' },
   )
   expect(connected.card.textContent).toContain('Connected')
@@ -178,7 +167,7 @@ test('a sign-in that cannot connect other brokers sees the Robinhood card as it 
 })
 
 test('one that can is offered the choice from a Robinhood account that is not connected', async () => {
-  const utils = await renderSettings({ canConnectSnapTrade: true })
+  const utils = await renderSettings({ canConnectAlpacaPaper: true })
   expect(utils.controls()).toEqual(['Connect a broker'])
 
   fireEvent.click(utils.getByRole('button', { name: 'Connect a broker' }))
@@ -187,36 +176,25 @@ test('one that can is offered the choice from a Robinhood account that is not co
   expect(api.connectBroker).not.toHaveBeenCalled()
 })
 
-test('a SnapTrade account whose connection is gone says so and offers the choice, not a repair', async () => {
-  const utils = await renderSettings({ canConnectSnapTrade: true, paper: GONE })
-  expect(utils.card.textContent).toContain('Not connected. This connection no longer exists at the broker.')
+test('a disconnected Alpaca account offers the choice', async () => {
+  const utils = await renderSettings({ canConnectAlpacaPaper: true, paper: DISCONNECTED })
+  expect(utils.card.textContent).toContain('Not connected')
   expect(utils.controls()).toEqual(['Connect a broker'])
 
   fireEvent.click(utils.getByRole('button', { name: 'Connect a broker' }))
 
   await utils.findByRole('group', { name: 'What to connect' })
-  expect(api.fetchSnapTradeLink).not.toHaveBeenCalled()
+  expect(api.connectBroker).not.toHaveBeenCalled()
 })
 
-test('the same account, for a sign-in that may not use SnapTrade: said, with nothing to press', async () => {
-  const utils = await renderSettings({ canConnectSnapTrade: false, paper: GONE })
-  expect(utils.card.textContent).toContain('This connection no longer exists at the broker.')
+test('the same account, for a sign-in that may not add Alpaca paper: said, with nothing to press', async () => {
+  const utils = await renderSettings({ canConnectAlpacaPaper: false, paper: DISCONNECTED })
+  expect(utils.card.textContent).toContain('Not connected')
   expect(utils.controls()).toEqual([])
 })
 
-test('a SnapTrade account whose brokerage login broke gets Reconnect, straight to its portal', async () => {
-  const utils = await renderSettings({ canConnectSnapTrade: true, paper: BROKEN })
-  expect(utils.card.textContent).not.toContain('no longer exists')
-  expect(utils.controls()).toEqual(['Reconnect'])
-
-  fireEvent.click(utils.getByRole('button', { name: 'Reconnect' }))
-
-  await utils.findByTestId('snaptrade-modal')
-  expect(api.fetchSnapTradeLink).toHaveBeenCalledExactlyOnceWith(paper.id, paper.connectionId)
-})
-
-test('a connected SnapTrade account reads Connected and can disconnect', async () => {
-  const utils = await renderSettings({ canConnectSnapTrade: true, paper: CONNECTED })
+test('a connected Alpaca account reads Connected and can disconnect', async () => {
+  const utils = await renderSettings({ canConnectAlpacaPaper: true, paper: CONNECTED })
   expect(utils.card.textContent).toContain('Connected')
   expect(utils.card.textContent).not.toContain('Not connected')
   expect(utils.controls()).toEqual(['Disconnect'])

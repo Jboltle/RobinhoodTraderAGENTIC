@@ -342,13 +342,13 @@ const ROBINHOOD = fakeAccount('account-robinhood', OWNER.id);
 const PAPER: AccountRow = {
   id: 'account-paper',
   userId: OWNER.id,
-  adapter: 'snaptrade',
+  adapter: 'alpaca',
   institution: 'alpaca-paper',
-  externalAccountId: 'snaptrade-account-1',
+  externalAccountId: 'alpaca-account-1',
   label: 'Alpaca Paper',
   isPaper: true,
   needsReconnect: false,
-  adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
+  adapterData: {},
   expansion: 'options',
 };
 
@@ -432,7 +432,7 @@ describe('two accounts of one user', () => {
         return { session: READY_SESSION, broker: fakes.get(account.id)! };
       },
     });
-    const brokers = createMcpRegistry([adapter('robinhood', true), adapter('snaptrade', false)], 'immediate');
+    const brokers = createMcpRegistry([adapter('robinhood', true), adapter('alpaca', true)], 'immediate');
 
     const parser: CalloutParser = {
       parse: vi.fn(async (envelope) =>
@@ -481,7 +481,7 @@ describe('two accounts of one user', () => {
     expect(opened).toEqual(
       expect.arrayContaining([
         { adapter: 'robinhood', accountId: ROBINHOOD.id },
-        { adapter: 'snaptrade', accountId: PAPER.id },
+        { adapter: 'alpaca', accountId: PAPER.id },
       ])
     );
     expect(opened).toHaveLength(2);

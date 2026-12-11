@@ -20,11 +20,8 @@ import { TrimLadder } from '../components/book/TrimLadder'
 import { ConnectDialog } from '../components/ConnectDialog'
 import {
   ACCOUNTS_QUERY_KEY,
-  CONNECTION_GONE_NOTICE,
   CONNECT_A_BROKER_LABEL,
   connectControl,
-  connectionGone,
-  connectionToRepair,
   connectsThroughRobinhood,
   selectedAccount,
   useAccounts,
@@ -95,13 +92,11 @@ const UNNAMED_ACCOUNT = 'Account'
  * authorize-and-paste dialog only appears when Robinhood no longer accepts it.
  *
  * Connect and Reconnect are the Robinhood login, so they show while the
- * Robinhood account is the one being viewed. Another broker's account shows
- * Reconnect when its brokerage login broke: that opens SnapTrade's portal for
- * its connection. A sign-in that may connect other brokers gets "Connect a
- * broker" (the chooser) from whichever account is not connected.
+ * Robinhood account is the one being viewed. A sign-in that may connect
+ * other brokers gets "Connect a broker" (the chooser) from whichever account
+ * is not connected.
  *
- * Disconnect ends trading for whichever account is being viewed: Robinhood
- * credentials are cleared, or a SnapTrade row is marked disconnected.
+ * Disconnect ends trading for whichever account is being viewed.
  */
 function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   const queryClient = useQueryClient()
@@ -109,7 +104,6 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   const label = account?.label ?? UNNAMED_ACCOUNT
   const isRobinhood = connectsThroughRobinhood(account)
   const accounts = useAccounts()
-  const repairConnectionId = connectionToRepair(accounts.data)
   // Kept fresh by ConnectBanner's poll (mounted on every page); this query
   // just subscribes to the same cache entry.
   const status = useQuery<BrokerStatus>({
@@ -142,9 +136,7 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
             ? 'Checking…'
             : connected
               ? 'Connected'
-              : connectionGone(account)
-                ? `Not connected. ${CONNECTION_GONE_NOTICE}`
-                : 'Not connected'}
+              : 'Not connected'}
         </span>
       </div>
 
@@ -162,15 +154,6 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
             className="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-ink-900 transition-colors hover:bg-brand/80"
           >
             {connected ? 'Reconnect' : opensChooser ? CONNECT_A_BROKER_LABEL : 'Connect'}
-          </button>
-        )}
-        {repairConnectionId !== undefined && (
-          <button
-            type="button"
-            onClick={() => setDialogOpen(true)}
-            className="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-ink-900 transition-colors hover:bg-brand/80"
-          >
-            Reconnect
           </button>
         )}
         {connected && (
@@ -201,7 +184,6 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
         open={dialogOpen}
         force
         onClose={() => setDialogOpen(false)}
-        repairConnectionId={repairConnectionId}
       />
     </FormSection>
   )

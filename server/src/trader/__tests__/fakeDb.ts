@@ -107,20 +107,6 @@ export const fakeAccount = (id: string, userId: string = `owner-of-${id}`): Acco
   adapterData: {},
 });
 
-/** A SnapTrade paper account row of the given owner. */
-export const fakeSnapTradeAccount = (id: string, userId: string): AccountRow => ({
-  id,
-  userId,
-  expansion: 'options',
-  adapter: 'snaptrade',
-  institution: 'alpaca-paper',
-  externalAccountId: `external-${id}`,
-  label: 'Alpaca Paper',
-  isPaper: true,
-  needsReconnect: false,
-  adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
-});
-
 export const fakeAlpacaPaperAccount = (id: string, userId: string): AccountRow => ({
   id,
   userId,
@@ -236,9 +222,9 @@ export function createFakeDb(): FakeDb {
     if (!selectedAccounts.has(created.userId)) selectedAccounts.set(created.userId, accountId);
     return created;
   };
-  // Mirrors CONNECTED in db.ts: a SnapTrade account stores no credentials.
+  // Mirrors CONNECTED in db.ts: an Alpaca account stores no credentials.
   const isConnected = (account: AccountRow): boolean =>
-    account.adapter === 'snaptrade' || account.adapter === 'alpaca'
+    account.adapter === 'alpaca'
       ? !disconnected.has(account.id) && !account.needsReconnect
       : brokerTokens.has(account.id);
   const feedRows = (limit: number): FakeMessageRow[] =>
@@ -664,41 +650,6 @@ export function createFakeDb(): FakeDb {
           .filter((account) => unreadable.has(account.id))
           .map(({ id, label, institution, isPaper }) => ({ id, label, institution, isPaper })),
       };
-    },
-    async syncSnapTradeAccounts(userId, settingsFromAccountId, rows) {
-      if (accounts.get(settingsFromAccountId)?.userId !== userId) {
-        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
-      }
-      const settingsOf = (accountId: string): ResolvedTradeSettings =>
-        settings.get(accountId) ?? TradeSettingsSchema.parse({});
-      const owned = (): AccountRow[] =>
-        [...accounts.values()].filter((account) => account.userId === userId && account.adapter === 'snaptrade');
-
-      let added = 0;
-      for (const row of rows) {
-        const existing = owned().find((account) => account.externalAccountId === row.externalAccountId);
-        const id = existing?.id ?? randomUUID();
-        accounts.set(id, { ...row, id, userId, adapter: 'snaptrade', expansion: 'options' });
-        if (existing === undefined) {
-          added += 1;
-          const template = settingsOf(settingsFromAccountId);
-          settings.set(id, {
-            ...template,
-            executionMode: row.isPaper ? template.executionMode : 'approval',
-          });
-        } else {
-          disconnected.delete(id);
-        }
-      }
-
-      const listed = new Set(rows.map((row) => row.externalAccountId));
-      const vanished = owned().filter(
-        (account) =>
-          !disconnected.has(account.id) &&
-          (account.externalAccountId === null || !listed.has(account.externalAccountId))
-      );
-      for (const account of vanished) disconnected.add(account.id);
-      return { added, updated: rows.length - added, disconnected: vanished.length };
     },
     async ensureAlpacaPaperAccount(userId, settingsFromAccountId, ids) {
       if (accounts.get(settingsFromAccountId)?.userId !== userId) {

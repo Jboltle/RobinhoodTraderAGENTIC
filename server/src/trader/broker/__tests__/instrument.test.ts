@@ -6,7 +6,7 @@ const OCC_LENGTH = 21;
 const SPY_CALL: OptionContractFields = { symbol: 'spy', expiration: '2026-11-20', strike: 600, optionType: 'call' };
 
 describe('occSymbol', () => {
-  it("builds SnapTrade's own example from the SDK's MlegTradingInstrument doc", () => {
+  it('builds the OCC example for an AAPL call', () => {
     expect(occSymbol({ symbol: 'AAPL', expiration: '2025-11-14', strike: 240, optionType: 'call' })).toBe(
       'AAPL  251114C00240000'
     );

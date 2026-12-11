@@ -6,12 +6,7 @@
  * the same Caller and holding the same lot, so every path has the same work on
  * both. The account that is not paper must see no write call on its adapter.
  *
- * A paper account is a SnapTrade account, and a SnapTrade account meters its
- * requests (broker/requestBudget.ts): the stop rest leaves it out whatever the
- * mode, so under paper_only no stop is rested for anyone. Max Loss and the
- * own-target ladder do act on it, from its ledger lots.
- * The fakes here price options, which SnapTrade does not; the real adapter
- * under paper_only, priced by the shared quote source, is in snaptradeWiring.test.ts.
+ * A paper account is a direct Alpaca account flagged paper.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -28,7 +23,6 @@ import { BrokerWritesDisabledError } from '../broker/errors.js';
 import { brokerStops } from '../brokerStops.js';
 import { createQuoteSource, type QuoteSource } from '../broker/quotes.js';
 import { createMcpRegistry, type McpRegistry } from '../broker/registry.js';
-import { isRequestMetered } from '../broker/requestBudget.js';
 import type { AccountRow, BrokerOrder, OrderRequest } from '../broker/types.js';
 import { TraderEvents } from '../events.js';
 import { sweepFills } from '../fills.js';
@@ -39,28 +33,20 @@ import { submitOrder } from '../pipeline/execute.js';
 import { createMessageProcessor } from '../pipeline/index.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import { cancelStops, restMissingStops } from '../stops.js';
-import { createFakeDb, fakeAccount, fakeSnapTradeAccount, fakeTokens, type FakeDb } from './fakeDb.js';
+import { createFakeDb, fakeAccount, fakeAlpacaPaperAccount, fakeTokens, type FakeDb } from './fakeDb.js';
 import { makeFakeBroker, makeHarness, optionPosition, placedOrders, type FakeBroker, type Harness } from './harness.js';
 
 const PAPER_ONLY: TradeExecutionMode = 'paper_only';
 const OWNER = 'user-owner';
 const OTHER_ID = 'account-other';
 
-/** Alpaca paper, reached through SnapTrade: the one kind of account staging may trade. */
-const PAPER = fakeSnapTradeAccount('account-paper', OWNER);
-const LIVE_SLUG = 'SCHWAB';
-const snapTradeOther = (isPaper: boolean, institutionSlug: string): AccountRow => {
-  const row = fakeSnapTradeAccount(OTHER_ID, OWNER);
-  if (row.adapter !== 'snaptrade') throw new Error('fakeSnapTradeAccount no longer makes a SnapTrade row');
-  return { ...row, isPaper, institution: institutionSlug.toLowerCase(), adapterData: { ...row.adapterData, institutionSlug } };
-};
+/** Alpaca paper: the one kind of account staging may trade. */
+const PAPER = fakeAlpacaPaperAccount('account-paper', OWNER);
 
 /** Every kind of account that is not paper; each must be held like the others. */
 const NOT_PAPER: ReadonlyArray<readonly [string, AccountRow]> = [
   ['a Robinhood account', fakeAccount(OTHER_ID, OWNER)],
-  ['a SnapTrade account at a live broker', snapTradeOther(false, LIVE_SLUG)],
-  ['a SnapTrade account flagged paper at a brokerage not on the allowlist', snapTradeOther(true, LIVE_SLUG)],
-  ['a SnapTrade account at the paper brokerage that is not flagged paper', snapTradeOther(false, 'ALPACA-PAPER')],
+  ['an Alpaca account that is not flagged paper', { ...fakeAlpacaPaperAccount(OTHER_ID, OWNER), isPaper: false }],
 ];
 
 /** Tuesday 2026-09-08 10:30 ET: inside regular US hours, when Max Loss sweeps. */
@@ -154,7 +140,7 @@ interface WorldOptions {
   readonly orders?: readonly BrokerOrder[];
 }
 
-/** Only a Robinhood account stores credentials; a SnapTrade one is connected by its row alone. */
+/** Only a Robinhood account stores credentials; an Alpaca one is connected by its row alone. */
 const seedCredentials = (db: FakeDb, account: AccountRow): void => {
   if (account.adapter === 'robinhood') db.seedBrokerTokens(account.id, fakeTokens(`token-${account.id}`));
 };
@@ -183,7 +169,7 @@ function makeWorld(other: AccountRow, options: WorldOptions = {}): World {
     return fake;
   };
   const brokers = createMcpRegistry(
-    (['robinhood', 'snaptrade'] as const).map((id) => ({
+    (['robinhood', 'alpaca'] as const).map((id) => ({
       id,
       quotesOptions: true,
       open: (account: AccountRow) => ({ session: SESSION, broker: fakeOf(account.id) }),
@@ -287,7 +273,7 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
     };
 
     async function start(otherSettings: TradeSettings): Promise<void> {
-      harness = makeHarness({ executionMode: PAPER_ONLY, adapters: ['robinhood', 'snaptrade'] });
+      harness = makeHarness({ executionMode: PAPER_ONLY, adapters: ['robinhood', 'alpaca'] });
       harness.db.addUser(USER, TOKEN);
       for (const account of [other, PAPER]) {
         harness.db.addAccount(account);
@@ -362,7 +348,7 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
       expect(scopedCalls(db, other)).toEqual([]);
     });
 
-    it('the fill sweep reads both fills back and rests a stop on neither: the paper account meters requests, the other is held', async () => {
+    it('the fill sweep reads both fills back and, with broker-side stops off, rests a stop on neither', async () => {
       const { db, events, brokers, behind } = worldWithOpenLots(other, MAX_LOSS, {
         status: 'unconfirmed',
         orders: [FILLED_AT_BROKER],
@@ -448,7 +434,7 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
       expect(await decisionsOf(db, other)).toHaveLength(1);
     });
 
-    it('the fill sweep, with broker-side stops on: no stop is rested for the other account, and none is attempted on the paper one', async () => {
+    it('the fill sweep, with broker-side stops on: the paper account rests its stop, the other account none', async () => {
       brokerStops.enabled = true;
       const { db, events, brokers, behind } = worldWithOpenLots(other, MAX_LOSS, {
         status: 'unconfirmed',
@@ -459,10 +445,10 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
       // On the contract's last day: an expired contract is rested no stop at all.
       await sweepFills({ db, events, brokers, executionMode: 'immediate', now: () => ON_EXPIRATION_DAY });
 
-      // A Robinhood account's stop gets as far as the guard; a SnapTrade one's is never sent (metered).
-      expect(reachedGuard).toHaveBeenCalledTimes(isRequestMetered(other) ? 0 : 1);
+      // The other account's stop gets as far as the guard, whichever adapter it is behind, and no further.
+      expect(reachedGuard).toHaveBeenCalledTimes(1);
       expect(writes(behind(other))).toBe(0);
-      expect(writes(behind(PAPER))).toBe(0);
+      expect(placedOrders(behind(PAPER), 'option')).toMatchObject([{ side: 'sell', type: 'stop' }]);
     });
   });
 });
@@ -527,7 +513,7 @@ describe('paper_only: connecting', () => {
   function start(): void {
     harness = makeHarness({
       executionMode: PAPER_ONLY,
-      adapters: ['robinhood', 'snaptrade'],
+      adapters: ['robinhood', 'alpaca'],
     });
     harness.db.addUser(USER, TOKEN, ROBINHOOD_ID);
   }

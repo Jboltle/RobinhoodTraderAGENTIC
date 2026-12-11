@@ -31,13 +31,10 @@ export function ConnectDialog({
   open,
   force,
   onClose,
-  repairConnectionId: _repairConnectionId,
 }: {
   open: boolean
   force: boolean
   onClose: () => void
-  /** Legacy SnapTrade repair id; ignored once Alpaca replaced the portal flow. */
-  repairConnectionId?: string
 }) {
   const queryClient = useQueryClient()
   const accounts = useAccounts({ refetchInterval: open ? STATUS_POLL_MS : false })

@@ -4,7 +4,7 @@ import type { AccountRow } from '../../broker/types.js';
 import type { ExpansionModule } from '../types.js';
 import type { ParseStatus } from '../parseStatus.js';
 
-/** Default product line: Robinhood / SnapTrade / Alpaca options and equity. */
+/** Default product line: Robinhood / Alpaca options and equity. */
 export function createOptionsExpansion(ownsFuturesCaller: (authorId: string) => boolean): ExpansionModule {
   return {
     id: 'options' satisfies TradingExpansionId,

@@ -48,7 +48,6 @@ import { readTokenStatus } from './robinhood/mcpClient.js';
 import { executionModeFor } from './broker/paperAccount.js';
 import type { McpRegistry } from './broker/registry.js';
 import { readEquityMarks } from './broker/equityMarks.js';
-import { createSpacedRead, METERED_DASHBOARD_READ_INTERVAL_MS } from './broker/requestBudget.js';
 import type { AccountRow, Broker, BrokerPosition, UserBroker } from './broker/types.js';
 import type { TokenState } from './robinhood/types.js';
 import type { AlpacaHttpClient } from './alpaca/client.js';
@@ -125,10 +124,6 @@ export interface AlpacaAccountSummary extends AccountSummary {
 export type BrokerEntry =
   | { readonly adapter: 'robinhood'; readonly account: AccountSummary }
   | {
-      readonly adapter: 'snaptrade';
-      readonly accounts: Record<string, AccountSummary & { externalAccountId: string; connectionId: string }>;
-    }
-  | {
       readonly adapter: 'alpaca';
       /** Keyed by our own account id. */
       readonly accounts: Record<string, AlpacaAccountSummary>;
@@ -182,12 +177,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   registerAuth(fastify, deps.db);
 
   const connections = createConnectionCache(deps);
-  // The dashboard polls: the stream every 10 s per open tab, the header every
-  // minute. A request-metered account (SnapTrade) is read from its broker at
-  // most once per METERED_DASHBOARD_READ_INTERVAL_MS for each of the two, and
-  // every tab and route shares that answer. Other accounts are read each time.
-  const portfolios = createSpacedRead<PortfolioSnapshot>(METERED_DASHBOARD_READ_INTERVAL_MS);
-  const performances = createSpacedRead<PerformanceRow[]>(METERED_DASHBOARD_READ_INTERVAL_MS);
 
   // ---- Public -----------------------------------------------------------------
 
@@ -241,7 +230,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // when the credentials are gone the warm session no longer represents a
     // connection, so it is evicted and status reports
     // disconnected instead of pretending off in-memory state.
-    // A SnapTrade account stores no credentials: its row is its connection
+    // An Alpaca account stores no credentials: its row is its connection
     // (readConnection), and it never has a login URL to offer.
     const tokenState = await connections.state(account);
     return reply.send({
@@ -362,8 +351,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     });
     deps.brokers.drop(added.id);
     connections.invalidate(added.id);
-    portfolios.forget(added.id);
-    performances.forget(added.id);
     const { accounts: listings } = await deps.db.listAccounts(account.userId);
     const listing = listings.find(({ account: row }) => row.id === added.id);
     const summary: AlpacaAccountSummary = {
@@ -595,7 +582,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return reply.status(409).send({ error: notConnectedError(deps, account) });
     }
     try {
-      return reply.send(await portfolios.read(account, () => readPortfolio(broker)));
+      return reply.send(await readPortfolio(broker));
     } catch (err) {
       return reply
         .status(503)
@@ -613,7 +600,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const history = deps.db.listDecisions(account.id, PERFORMANCE_HISTORY_LIMIT);
       const lots = deps.db.listOpenOptionLots(account.id);
       return reply.send({
-        positions: await performances.read(account, () => collectPerformance(tools, history, lots)),
+        positions: await collectPerformance(tools, history, lots),
       });
     } catch (err) {
       return reply
@@ -714,9 +701,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         });
         const read = { tools, history, lots };
         sendPerformance({
-          positions: await performances.read(account, () =>
-            collectPerformance(read.tools, read.history, read.lots)
-          ),
+          positions: await collectPerformance(read.tools, read.history, read.lots),
           error: null,
         });
       } catch (err) {
@@ -792,10 +777,6 @@ async function listAccounts(deps: ServerDeps, user: AuthUser, selected: AccountR
   const rosterSize = followsEveryone ? (await deps.db.listCallers()).length : 0;
 
   const brokers: BrokerEntry[] = [];
-  const snapTradeAccounts: Record<
-    string,
-    AccountSummary & { externalAccountId: string; connectionId: string }
-  > = {};
   const alpacaAccounts: Record<string, AlpacaAccountSummary> = {};
   for (const { account, connected, executionMode, followedCallerIds } of listings) {
     const summary: AccountSummary = {
@@ -814,13 +795,6 @@ async function listAccounts(deps: ServerDeps, user: AuthUser, selected: AccountR
       case 'robinhood':
         brokers.push({ adapter: 'robinhood', account: summary });
         break;
-      case 'snaptrade':
-        snapTradeAccounts[account.id] = {
-          ...summary,
-          externalAccountId: account.externalAccountId ?? '',
-          connectionId: account.adapterData.connectionId,
-        };
-        break;
       case 'alpaca':
         alpacaAccounts[account.id] = {
           ...summary,
@@ -828,9 +802,6 @@ async function listAccounts(deps: ServerDeps, user: AuthUser, selected: AccountR
         };
         break;
     }
-  }
-  if (Object.keys(snapTradeAccounts).length > 0) {
-    brokers.push({ adapter: 'snaptrade', accounts: snapTradeAccounts });
   }
   if (Object.keys(alpacaAccounts).length > 0) {
     brokers.push({ adapter: 'alpaca', accounts: alpacaAccounts });
@@ -946,15 +917,14 @@ interface ConnectionOfRecord {
 /**
  * An account's connection of record, by its adapter's own rule.
  *
- * A Robinhood account is its stored tokens. A SnapTrade account stores none:
- * it is connected exactly when the account list says so (not disconnected,
- * its brokerage login not broken), which reads as `valid`, and its broker is
- * opened from the row as it is now rather than one held since before a sync.
+ * A Robinhood account is its stored tokens. An Alpaca account stores none (the
+ * deployment's key reaches it): it is connected exactly when the account list
+ * says so (not disconnected, not needing reconnect), which reads as `valid`.
  * ponytail: lists every connected account to test one, as the checks below
  * do. Upgrade path: a per-account existence query.
  */
 async function readConnection(deps: ServerDeps, account: AccountRow): Promise<ConnectionOfRecord> {
-  if (account.adapter === 'snaptrade' || account.adapter === 'alpaca') {
+  if (account.adapter === 'alpaca') {
     const listed = (await deps.db.listConnectedAccounts()).find((candidate) => candidate.id === account.id);
     return listed === undefined ? { state: 'missing', account } : { state: 'valid', account: listed };
   }
@@ -1186,7 +1156,7 @@ async function collectPerformance(
         instrument.kind === 'equity'
           ? (equityMarks.get(instrument.symbol.toUpperCase()) ?? null)
           : null;
-      // SnapTrade options carry a price on the position row; Robinhood may not.
+      // A broker may carry a price on the position row; Robinhood may not.
       if (instrument.kind === 'option' && mark === null && position.lastKnownPrice === undefined) {
         mark = await broker.getMark(instrument);
       }

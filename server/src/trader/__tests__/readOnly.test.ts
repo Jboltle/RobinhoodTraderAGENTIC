@@ -218,11 +218,11 @@ describe('a registry over several adapters', () => {
     behind: Record<BrokerAdapter['id'], FakeBroker>;
     opened: AccountRow[];
   } {
-    const behind = { robinhood: makeFakeBroker(), alpaca: makeFakeBroker(), snaptrade: makeFakeBroker() };
+    const behind = { robinhood: makeFakeBroker(), alpaca: makeFakeBroker() };
     const opened: AccountRow[] = [];
     const adapter = (id: BrokerAdapter['id']): BrokerAdapter => ({
       id,
-      quotesOptions: id !== 'snaptrade',
+      quotesOptions: true,
       open(account) {
         opened.push(account);
         return { session: SESSION, broker: behind[id] };

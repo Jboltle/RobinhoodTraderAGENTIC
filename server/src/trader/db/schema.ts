@@ -50,8 +50,8 @@ export const users = pgTable('users', {
 
 /**
  * One real brokerage account with its resolved trade settings. Every user has
- * a direct Robinhood row from their first sign-in; a SnapTrade connection adds
- * one row per account it holds. Setting defaults mirror TradeSettingsSchema
+ * a direct Robinhood row from their first sign-in; connecting Alpaca paper adds
+ * one more. Setting defaults mirror TradeSettingsSchema
  * (shared/types.ts).
  */
 export const accounts = pgTable('accounts', {

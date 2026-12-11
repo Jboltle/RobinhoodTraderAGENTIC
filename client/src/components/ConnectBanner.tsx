@@ -2,11 +2,8 @@ import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import {
-  CONNECTION_GONE_NOTICE,
   CONNECT_A_BROKER_LABEL,
   connectControl,
-  connectionGone,
-  connectionToRepair,
   selectedAccount,
   useAccounts,
   viewedAccountConnected,
@@ -24,8 +21,6 @@ function controlLabel(control: ConnectControl, account: ListedAccount | undefine
   switch (control) {
     case 'chooser':
       return CONNECT_A_BROKER_LABEL
-    case 'repair':
-      return `Reconnect ${account?.label}`
     case 'robinhood':
       return `Connect ${account?.label ?? ROBINHOOD_LABEL}`
   }
@@ -44,8 +39,7 @@ const STATUS_POLL_MS = 30_000
  * submit, and the pipeline only fans out to accounts with a stored connection.
  *
  * Its one button depends on the sign-in (connectControl). One that may connect
- * other brokers gets the chooser from whichever account is not connected, or
- * the portal straight away when the viewed account's brokerage login broke.
+ * other brokers gets the chooser from whichever account is not connected.
  * Any other gets the Robinhood login while the Robinhood account is the one
  * being viewed, and the notice alone otherwise.
  *
@@ -68,7 +62,6 @@ export function ConnectBanner() {
   // Undefined when the account list could not be read: the notice then names
   // no account, and the button still says what it does.
   const account = selectedAccount(accounts.data)
-  const repairConnectionId = connectionToRepair(accounts.data)
   const control = connectControl(accounts.data)
 
   const connected = viewedAccountConnected(accounts.data, status.data)
@@ -95,7 +88,6 @@ export function ConnectBanner() {
           <span className="size-2 animate-pulse rounded-full bg-warn" />
           <span className="text-sm font-medium text-white">
             {account?.label ?? UNKNOWN_ACCOUNT_LABEL} not connected
-            {connectionGone(account) && `. ${CONNECTION_GONE_NOTICE}`}
           </span>
           {control !== null && (
             <button
@@ -113,7 +105,6 @@ export function ConnectBanner() {
         open={dialogOpen}
         force={false}
         onClose={() => setDialogOpen(false)}
-        repairConnectionId={repairConnectionId}
       />
     </>
   )

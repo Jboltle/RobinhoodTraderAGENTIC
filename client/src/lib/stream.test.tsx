@@ -120,10 +120,10 @@ test('a failed positions read keeps the last positions and says why; the next go
     `event: performance\ndata: ${JSON.stringify(event)}\n\n`
 
   opened[0].push(performanceFrame({ positions: [{ symbol: 'AAPL' }], error: null }))
-  opened[0].push(performanceFrame({ positions: null, error: 'SnapTrade failed the positions read (HTTP 429)' }))
+  opened[0].push(performanceFrame({ positions: null, error: 'Alpaca failed the positions read (HTTP 429)' }))
   await waitFor(() =>
     expect(queryClient.getQueryData(['performance-error'])).toBe(
-      'SnapTrade failed the positions read (HTTP 429)',
+      'Alpaca failed the positions read (HTTP 429)',
     ),
   )
   expect(queryClient.getQueryData(['performance'])).toEqual([{ symbol: 'AAPL' }])

@@ -1,6 +1,6 @@
 /**
- * An account row that cannot be read: a SnapTrade row whose adapter_data is
- * not what the adapter needs. It must never lock its owner out. The session
+ * An account row that cannot be read: a legacy SnapTrade row, whose adapter
+ * this code no longer has. It must never lock its owner out. The session
  * falls back to another of their accounts, the bad one is listed as unusable,
  * and they can select a different account.
  */
@@ -9,7 +9,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { ACCOUNT_CHANGED_CODE, VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { readAccountRows, type AccountIdentityRecord } from '../db.js';
 import type { AccountsResponse } from '../server.js';
-import { fakeAccount, fakeSnapTradeAccount } from './fakeDb.js';
+import { fakeAccount, fakeAlpacaPaperAccount } from './fakeDb.js';
 import { makeHarness, type Harness } from './harness.js';
 
 const OWNER = { id: 'user-owner', email: 'owner@example.com' };
@@ -31,17 +31,22 @@ describe('reading account rows', () => {
   const PAPER_ROW: AccountIdentityRecord = {
     id: 'account-paper',
     userId: OWNER.id,
-    adapter: 'snaptrade',
+    adapter: 'alpaca',
     institution: 'alpaca-paper',
-    externalAccountId: 'snaptrade-account-1',
+    externalAccountId: 'alpaca-account-1',
     label: 'Alpaca Paper',
     isPaper: true,
     needsReconnect: false,
-    adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
+    adapterData: {},
     expansion: 'options',
   };
-  /** adapter_data without the connection id the SnapTrade adapter needs. */
-  const BROKEN_PAPER_ROW: AccountIdentityRecord = { ...PAPER_ROW, id: 'account-broken', adapterData: {} };
+  /** Production still holds one: SnapTrade was removed, its row was kept for its trades. */
+  const BROKEN_PAPER_ROW: AccountIdentityRecord = {
+    ...PAPER_ROW,
+    id: 'account-broken',
+    adapter: 'snaptrade' as AccountIdentityRecord['adapter'],
+    adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
+  };
 
   it('a selected row that cannot be read falls back to the next readable one', () => {
     // Ordered as the session query orders them: the selected account first.
@@ -56,7 +61,7 @@ describe('reading account rows', () => {
     const { readable, unreadable } = readAccountRows([PAPER_ROW, ROBINHOOD_ROW]);
 
     expect(readable.map(({ row }) => row)).toEqual([PAPER_ROW, ROBINHOOD_ROW]);
-    expect(readable[0]?.account).toMatchObject({ adapter: 'snaptrade', adapterData: PAPER_ROW.adapterData });
+    expect(readable[0]?.account).toMatchObject({ adapter: 'alpaca', adapterData: PAPER_ROW.adapterData });
     expect(unreadable).toEqual([]);
   });
 
@@ -67,8 +72,8 @@ describe('reading account rows', () => {
 
 describe('a selected account whose row cannot be read', () => {
   const ROBINHOOD = fakeAccount('account-robinhood', OWNER.id);
-  const BROKEN = fakeSnapTradeAccount('account-broken', OWNER.id);
-  const PAPER = fakeSnapTradeAccount('account-paper', OWNER.id);
+  const BROKEN = fakeAlpacaPaperAccount('account-broken', OWNER.id);
+  const PAPER = fakeAlpacaPaperAccount('account-paper', OWNER.id);
   const ROBINHOOD_MAX_TRADES = 3;
   const PAPER_MAX_TRADES = 7;
 
@@ -119,7 +124,7 @@ describe('a selected account whose row cannot be read', () => {
     expect(JSON.stringify(listed.brokers)).not.toContain(BROKEN.id);
     expect(listed.brokers).toMatchObject([
       { adapter: 'robinhood', account: { id: ROBINHOOD.id } },
-      { adapter: 'snaptrade', accounts: { [PAPER.id]: { id: PAPER.id } } },
+      { adapter: 'alpaca', accounts: { [PAPER.id]: { id: PAPER.id } } },
     ]);
   });
 

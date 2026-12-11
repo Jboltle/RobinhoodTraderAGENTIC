@@ -75,7 +75,7 @@ type ConnectedAccounts = Pick<TraderDb, 'listConnectedAccounts'>;
 /**
  * The connected accounts this deployment can act on: who a callout fans out
  * to and who each monitor sweeps. An account whose adapter is not deployed
- * here (a SnapTrade row where the SnapTrade keys are absent) is left out, so
+ * here (an Alpaca row where the Alpaca keys are absent) is left out, so
  * it costs the others nothing and writes no row per callout; restoreSessions
  * names it once at boot.
  */

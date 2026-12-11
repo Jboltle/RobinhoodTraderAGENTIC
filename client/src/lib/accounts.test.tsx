@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import {
   accountState,
   connectControl,
-  connectionGone,
   connectsThroughRobinhood,
   institutionName,
   listAccounts,
@@ -15,12 +14,11 @@ import {
   useResetOnAccountSwitch,
   viewedAccountConnected,
 } from './accounts'
-import type { ListedAccount } from './accounts'
 import type {
   AccountSummary,
   AccountsResponse,
+  AlpacaAccountSummary,
   BrokerStatus,
-  SnapTradeAccountSummary,
 } from './api'
 
 const { fetchAccounts, setAccountChangedHandler } = vi.hoisted(() => ({
@@ -39,29 +37,28 @@ const robinhood: AccountSummary = {
   executionMode: 'immediate',
   followedCallerCount: 2,
 }
-const paper: SnapTradeAccountSummary = {
+const paper: AlpacaAccountSummary = {
   ...robinhood,
   id: 'account-paper',
   label: 'Alpaca Paper',
   institution: 'alpaca-paper',
   isPaper: true,
-  externalAccountId: 'snaptrade-account-1',
-  connectionId: 'connection-1',
+  externalAccountId: 'alpaca-account-1',
 }
 const accounts = (selectedAccountId: string): AccountsResponse => ({
   selectedAccountId,
   brokers: [
     { adapter: 'robinhood', account: robinhood },
-    { adapter: 'snaptrade', accounts: { [paper.id]: paper } },
+    { adapter: 'alpaca', accounts: { [paper.id]: paper } },
   ],
-  canConnectSnapTrade: false,
+  canConnectAlpacaPaper: false,
 })
 
 describe('reading the account list', () => {
   test('flattens the brokers in the server order, each account with its adapter', () => {
     expect(listAccounts(accounts(robinhood.id)).map(({ id, adapter }) => ({ id, adapter }))).toEqual([
       { id: robinhood.id, adapter: 'robinhood' },
-      { id: paper.id, adapter: 'snaptrade' },
+      { id: paper.id, adapter: 'alpaca' },
     ])
     expect(listAccounts(undefined)).toEqual([])
   })
@@ -83,35 +80,21 @@ describe('reading the account list', () => {
       ...accounts(selectedAccountId),
       brokers: [
         { adapter: 'robinhood', account: robinhood },
-        { adapter: 'snaptrade', accounts: { [paper.id]: { ...paper, ...paperState } } },
+        { adapter: 'alpaca', accounts: { [paper.id]: { ...paper, ...paperState } } },
       ],
-      canConnectSnapTrade: true,
+      canConnectAlpacaPaper: true,
     })
-    const broken = { connected: false, needsReconnect: true }
 
-    // A sign-in that may connect other brokers: the choice from any account,
-    // except the portal for a viewed account whose brokerage login broke.
+    // A sign-in that may connect other brokers: the choice from any account.
     expect(connectControl(owner(robinhood.id))).toBe('chooser')
     expect(connectControl(owner(paper.id, { connected: false }))).toBe('chooser')
-    expect(connectControl(owner(paper.id, broken))).toBe('repair')
-    expect(connectControl(owner(robinhood.id, broken))).toBe('chooser')
     // Everyone else: the Robinhood login for Robinhood, nothing for another broker.
     expect(connectControl(accounts(robinhood.id))).toBe('robinhood')
     expect(connectControl(accounts(paper.id))).toBeNull()
-    expect(connectControl({ ...owner(paper.id, broken), canConnectSnapTrade: false })).toBeNull()
     expect(connectControl(undefined)).toBe('robinhood')
   })
 
-  test('a SnapTrade account that is neither connected nor repairable has lost its connection', () => {
-    const viewed = (state: Partial<AccountSummary>): ListedAccount => ({ ...paper, ...state, adapter: 'snaptrade' })
-    expect(connectionGone(viewed({ connected: false }))).toBe(true)
-    expect(connectionGone(viewed({ connected: true }))).toBe(false)
-    expect(connectionGone(viewed({ connected: false, needsReconnect: true }))).toBe(false)
-    expect(connectionGone({ ...robinhood, connected: false, adapter: 'robinhood' })).toBe(false)
-    expect(connectionGone(undefined)).toBe(false)
-  })
-
-  test('the account list says whether a SnapTrade account is connected; the status poll says it for Robinhood', () => {
+  test('the account list says whether an Alpaca account is connected; the status poll says it for Robinhood', () => {
     const status = (connected: boolean): BrokerStatus => ({
       connected,
       authUrl: null,

@@ -1,7 +1,7 @@
 import type { Broker } from './types.js';
 
 /**
- * Per-ticker marks for open equities. SnapTrade implements this as one quote
+ * Per-ticker marks for open equities. Alpaca implements this as one quote
  * read; other brokers fall back to one getMark per symbol.
  */
 export async function readEquityMarks(
