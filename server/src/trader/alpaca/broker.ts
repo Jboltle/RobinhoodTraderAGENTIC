@@ -4,7 +4,7 @@
 import { createLogger } from '../../shared/logger.js';
 import type { OrderSide } from '../../shared/types.js';
 import { BrokerUnavailableError, SymbolNotFoundError } from '../broker/errors.js';
-import { occSymbol, occSymbolForOrder, parseOccSymbol, roundPremiumToTick } from '../broker/instrument.js';
+import { occSymbol, occSymbolForOrder, optionOnly, parseOccSymbol, roundPremiumToTick } from '../broker/instrument.js';
 import type {
   Broker,
   BrokerAccount,
@@ -100,7 +100,7 @@ export class AlpacaBroker implements Broker {
     if (instrument.kind === 'equity') {
       return (await this.getEquityMarks([instrument.symbol])).get(instrument.symbol.toUpperCase()) ?? null;
     }
-    const symbol = compactOcc(instrument);
+    const symbol = compactOcc(optionOnly(instrument));
     try {
       const params = new URLSearchParams({ symbols: symbol, feed: 'indicative' });
       const body = await this.client.dataGet<{ snapshots?: Record<string, unknown> }>(

@@ -12,6 +12,7 @@ import type {
   OrderRequest,
   PlacedOrder,
 } from '../broker/types.js';
+import { optionOnly } from '../broker/instrument.js';
 import type { RobinhoodTools } from './tools.js';
 import type { OptionOrder, OptionPosition, Position } from './types.js';
 
@@ -33,11 +34,12 @@ export class RobinhoodBroker implements Broker {
     if (instrument.kind === 'equity') {
       return (await this.tools.getQuote(instrument.symbol)).price;
     }
+    const option = optionOnly(instrument);
     const quote = await this.tools.getOptionsMarkPrice(
-      instrument.symbol,
-      instrument.optionType,
-      instrument.strike,
-      instrument.expiration
+      option.symbol,
+      option.optionType,
+      option.strike,
+      option.expiration
     );
     return quote?.markPrice ?? null;
   }
@@ -48,12 +50,8 @@ export class RobinhoodBroker implements Broker {
       await this.tools.getQuote(instrument.symbol);
       return;
     }
-    await this.tools.confirmOption(
-      instrument.symbol,
-      instrument.optionType,
-      instrument.strike,
-      instrument.expiration
-    );
+    const option = optionOnly(instrument);
+    await this.tools.confirmOption(option.symbol, option.optionType, option.strike, option.expiration);
   }
 
   async getPositions(kind?: Instrument['kind']): Promise<readonly BrokerPosition[]> {
@@ -90,11 +88,12 @@ export class RobinhoodBroker implements Broker {
       });
       return { orderId: placed.orderId, status: placed.status };
     }
+    const option = optionOnly(instrument);
     const placed = await this.tools.placeOptionsOrder({
-      symbol: instrument.symbol,
-      optionType: instrument.optionType,
-      strike: instrument.strike,
-      expiration: instrument.expiration,
+      symbol: option.symbol,
+      optionType: option.optionType,
+      strike: option.strike,
+      expiration: option.expiration,
       contracts: order.quantity,
       side: order.side,
       orderType: order.type === 'stop' ? 'stop_market' : order.type,

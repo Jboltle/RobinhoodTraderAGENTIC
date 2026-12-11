@@ -349,6 +349,7 @@ const PAPER: AccountRow = {
   isPaper: true,
   needsReconnect: false,
   adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
+  expansion: 'options',
 };
 
 /** Auto-executing and following everyone, with the calendar guards relaxed. */

@@ -678,7 +678,7 @@ export function createFakeDb(): FakeDb {
       for (const row of rows) {
         const existing = owned().find((account) => account.externalAccountId === row.externalAccountId);
         const id = existing?.id ?? randomUUID();
-        accounts.set(id, { ...row, id, userId, adapter: 'snaptrade' });
+        accounts.set(id, { ...row, id, userId, adapter: 'snaptrade', expansion: 'options' });
         if (existing === undefined) {
           added += 1;
           const template = settingsOf(settingsFromAccountId);
@@ -722,6 +722,36 @@ export function createFakeDb(): FakeDb {
         isPaper: true,
         needsReconnect: false,
         adapterData: {},
+        expansion: 'options',
+      };
+      accounts.set(id, row);
+      if (!settings.has(id)) settings.set(id, template);
+      disconnected.delete(id);
+      return row;
+    },
+    async ensureFuturesTradingAccount(userId, settingsFromAccountId, ids) {
+      if (accounts.get(settingsFromAccountId)?.userId !== userId) {
+        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
+      }
+      const template = settings.get(settingsFromAccountId) ?? TradeSettingsSchema.parse({});
+      const externalAccountId = `${ids.externalAccountId}:futures`;
+      const existing = [...accounts.values()].find(
+        (account) =>
+          account.userId === userId && account.adapter === 'alpaca' && account.externalAccountId === externalAccountId
+      );
+      const id = existing?.id ?? randomUUID();
+      const labelBase = ids.isPaper ? 'Futures Paper' : 'Futures';
+      const row: AccountRow = {
+        id,
+        userId,
+        adapter: 'alpaca',
+        institution: ids.isPaper ? 'alpaca-futures-paper' : 'alpaca-futures',
+        externalAccountId,
+        label: ids.accountNumber === '' ? labelBase : `${labelBase} · ${ids.accountNumber}`,
+        isPaper: ids.isPaper,
+        needsReconnect: false,
+        adapterData: {},
+        expansion: 'futures',
       };
       accounts.set(id, row);
       if (!settings.has(id)) settings.set(id, template);

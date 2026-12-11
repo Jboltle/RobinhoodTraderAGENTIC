@@ -26,6 +26,7 @@ describe('reading account rows', () => {
     isPaper: false,
     needsReconnect: false,
     adapterData: {},
+    expansion: 'options',
   };
   const PAPER_ROW: AccountIdentityRecord = {
     id: 'account-paper',
@@ -37,6 +38,7 @@ describe('reading account rows', () => {
     isPaper: true,
     needsReconnect: false,
     adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
+    expansion: 'options',
   };
   /** adapter_data without the connection id the SnapTrade adapter needs. */
   const BROKEN_PAPER_ROW: AccountIdentityRecord = { ...PAPER_ROW, id: 'account-broken', adapterData: {} };

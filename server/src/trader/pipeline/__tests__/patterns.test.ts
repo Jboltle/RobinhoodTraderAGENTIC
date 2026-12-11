@@ -39,7 +39,7 @@ describe('readPatterns — caller formats', () => {
     ['🏁 SOLD ALL +38% — SPY 772P · 0DTE', ['SELL', 'swift_sold_all_card', 'SPY 772P 0DTE']],
     ['➕ AVERAGING DOWN — SPY 772P · 0DTE', ['AVERAGE', 'swift_averaging_card', 'SPY 772P 0DTE']],
     [' RENENTERED NVDA 227.5C', ['BUY', 'reentered', 'NVDA 227.5C']],
-    ['spy 761 P - .5 ', ['BUY', 'ticker_strike_dash_price', 'spy 761P']],
+    ['spy 761 P - .5 ', ['BUY', 'ticker_strike_dash_price', 'SPY 761P']],
     ['Lotto 767P @ 20 ', ['BUY', 'contract_at_price', '767P']],
     ['Opened one more swing trade $INTC 140c 10/16 @4.30', ['BUY', 'contract_at_price', 'INTC 140C 10/16']],
   ])('%j', (content, expected) => {

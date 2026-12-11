@@ -14,8 +14,30 @@ import { createLogger } from '../../shared/logger.js';
 
 const log = createLogger('trader:schema');
 
-/** supabase/migrations/20261204190000_daily_loss_limit.sql */
+/** supabase/migrations/20261203191500_trading_expansion.sql, 20261204190000_daily_loss_limit.sql */
 const STATEMENTS: readonly { readonly name: string; readonly sql: string }[] = [
+  {
+    name: '20261203191500_trading_expansion',
+    sql: `do $expand$
+begin
+  set local lock_timeout = '5s';
+  lock table public.accounts in access exclusive mode;
+
+  alter table public.accounts
+    add column if not exists expansion text not null default 'options';
+
+  alter table public.accounts drop constraint if exists accounts_expansion_check;
+  alter table public.accounts
+    add constraint accounts_expansion_check
+    check (expansion in ('options', 'futures'));
+
+  alter table public.accounts drop constraint if exists accounts_adapter_check;
+  alter table public.accounts
+    add constraint accounts_adapter_check
+    check (adapter in ('robinhood', 'snaptrade', 'alpaca'));
+end
+$expand$`,
+  },
   {
     name: '20261204190000_daily_loss_limit',
     sql: `alter table public.accounts

@@ -230,6 +230,8 @@ async function scanAccount(
 
   for (const position of positions) {
     const { instrument } = position;
+    // ponytail: Max Loss watches stocks and options only; no adapter reports futures yet.
+    if (instrument.kind === 'future') continue;
     const key = instrumentKey(instrument);
     if (position.quantity > 0) openKeys.add(`${accountId}:${key}`);
     // An unreadable ledger is not an empty one. Pricing an option from broker

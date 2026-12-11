@@ -27,11 +27,10 @@ export function createExpansionRegistry(): ExpansionRegistry {
   const options = createOptionsExpansion((authorId) => futures.ownsCaller(authorId));
   const modules = [options, futures] as const;
 
-  const expansionOf = (account: AccountWithExpansion): ExpansionModule => {
-    const found = modules.find((module) => module.ownsAccount(account));
-    if (!found) throw new Error(`account ${account.id} has unknown expansion ${account.expansion}`);
-    return found;
-  };
+  // A row read before the expansion column existed has none: it is an options
+  // account, the column's default. Throwing would drop the message for every account.
+  const expansionOf = (account: AccountWithExpansion): ExpansionModule =>
+    modules.find((module) => module.ownsAccount(account)) ?? options;
 
   return {
     modules,

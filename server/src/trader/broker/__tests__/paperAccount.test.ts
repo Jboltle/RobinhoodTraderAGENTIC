@@ -18,6 +18,7 @@ const ALPACA_PAPER: AccountRow = {
   isPaper: true,
   needsReconnect: false,
   adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
+  expansion: 'options',
 };
 
 const ROBINHOOD: AccountRow = {
@@ -30,6 +31,7 @@ const ROBINHOOD: AccountRow = {
   isPaper: false,
   needsReconnect: false,
   adapterData: {},
+  expansion: 'options',
 };
 
 /** A row as the database could hand it over if its shape check were ever bypassed. */
@@ -51,9 +53,14 @@ describe('isPaperAccount', () => {
     ['flagged paper, at a brokerage that is not on the allowlist', withSlug('ALPACA')],
     ['a live broker', row({ isPaper: false, adapterData: { ...ALPACA_PAPER.adapterData, institutionSlug: 'SCHWAB' } })],
     ['not reached through SnapTrade', row({ adapter: 'robinhood' })],
-    ['reached through an adapter this code has never heard of', row({ adapter: 'alpaca' })],
+    ['reached through an adapter this code has never heard of', row({ adapter: 'schwab' })],
   ])('each of the three conditions is required: %s', (_name, account) => {
     expect(isPaperAccount(account)).toBe(false);
+  });
+
+  it('a direct Alpaca account is paper only when flagged paper', () => {
+    expect(isPaperAccount(row({ adapter: 'alpaca', adapterData: {} }))).toBe(true);
+    expect(isPaperAccount(row({ adapter: 'alpaca', adapterData: {}, isPaper: false }))).toBe(false);
   });
 
   it.each([

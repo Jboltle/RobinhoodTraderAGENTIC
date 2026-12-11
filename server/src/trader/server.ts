@@ -23,6 +23,7 @@ import {
   type TradeExecutionMode,
 } from '../shared/types.js';
 import { registerAuth, requireAccount, requireUser } from './auth.js';
+import { optionOnly } from './broker/instrument.js';
 import { cancelStops } from './stops.js';
 import {
   BOOK_PERIODS,
@@ -844,6 +845,8 @@ async function listAccounts(deps: ServerDeps, user: AuthUser, selected: AccountR
 
 const alpacaFor = (deps: ServerDeps, user: AuthUser): AlpacaHttpClient | null => {
   if (deps.alpaca === null) return null;
+  // The account this adds is stored as paper, which paper_only lets trade: a live key must never add one.
+  if (!deps.alpaca.client.paper) return null;
   const owner = deps.alpaca.ownerEmail;
   if (owner !== null && user.email?.toLowerCase() !== owner.toLowerCase()) return null;
   return deps.alpaca.client;
@@ -1203,16 +1206,17 @@ async function collectPerformance(
       // resolves it. A contract neither the ledger nor the order history
       // prices was bought outside the system: the broker's own average cost
       // is shown for it.
+      const option = optionOnly(instrument);
       const entryPrice =
-        resolveOptionEntry(openLots, submitted, instrument, quantity, orders, mark) ??
+        resolveOptionEntry(openLots, submitted, option, quantity, orders, mark) ??
         position.averageEntryPrice;
       return {
         assetType: 'option',
-        symbol: instrument.symbol,
+        symbol: option.symbol,
         quantity,
-        optionType: instrument.optionType,
-        strike: instrument.strike,
-        expiration: instrument.expiration,
+        optionType: option.optionType,
+        strike: option.strike,
+        expiration: option.expiration,
         entryPrice,
         ...shown,
         pctChange: pctChange(entryPrice, shown.currentPrice),

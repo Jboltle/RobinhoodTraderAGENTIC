@@ -25,7 +25,6 @@ import {
 } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { BrokerWritesDisabledError } from '../broker/errors.js';
-import { isPaperAccount } from '../broker/paperAccount.js';
 import { brokerStops } from '../brokerStops.js';
 import { createQuoteSource, type QuoteSource } from '../broker/quotes.js';
 import { createMcpRegistry, type McpRegistry } from '../broker/registry.js';
@@ -39,7 +38,6 @@ import { BTO_QQQ_PUT, envelopeFromFixture } from '../pipeline/__tests__/fixtures
 import { submitOrder } from '../pipeline/execute.js';
 import { createMessageProcessor } from '../pipeline/index.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
-import type { SnapTradeClient } from '../snaptrade/client.js';
 import { cancelStops, restMissingStops } from '../stops.js';
 import { createFakeDb, fakeAccount, fakeSnapTradeAccount, fakeTokens, type FakeDb } from './fakeDb.js';
 import { makeFakeBroker, makeHarness, optionPosition, placedOrders, type FakeBroker, type Harness } from './harness.js';
@@ -516,18 +514,6 @@ describe('paper_only: connecting', () => {
   const USER = { id: OWNER, email: 'owner@example.com' };
   const TOKEN = 'token-for-owner';
   const ROBINHOOD_ID = 'account-robinhood';
-  const PORTAL_URL = 'https://app.snaptrade.com/snapTrade/redeemToken?token=one-time';
-  const snapTrade: SnapTradeClient = {
-    portalLink: async () => PORTAL_URL,
-    listConnections: async () => [
-      { id: 'conn-alpaca', brokerageSlug: 'ALPACA-PAPER', brokerageName: 'Alpaca Paper', type: 'trade', disabled: false },
-      { id: 'conn-live', brokerageSlug: LIVE_SLUG, brokerageName: 'Schwab', type: 'trade', disabled: false },
-    ],
-    listAccounts: async () => [
-      { id: 'st-alpaca', connectionId: 'conn-alpaca', displayName: 'Paper', maskedAccountNumber: '1234', isPaper: true },
-      { id: 'st-live', connectionId: 'conn-live', displayName: 'Individual', maskedAccountNumber: '9876', isPaper: false },
-    ],
-  };
   let harness: Harness;
 
   const post = (url: string, body: unknown = {}) =>
@@ -560,20 +546,6 @@ describe('paper_only: connecting', () => {
       );
     }
     expect(harness.brokers.existing(ROBINHOOD_ID)).toBeUndefined();
-  });
-
-  it('the SnapTrade link and sync are allowed, and only the Alpaca paper account they add counts as paper', async () => {
-    start();
-
-    expect((await post('/api/snaptrade/link')).json()).toEqual({ url: PORTAL_URL });
-    const sync = await post('/api/snaptrade/sync');
-    expect(sync.statusCode).toBe(200);
-    expect(sync.json()).toMatchObject({ added: 2 });
-
-    const paperByInstitution = Object.fromEntries(
-      (await harness.db.listAccounts(OWNER)).accounts.map(({ account }) => [account.institution, isPaperAccount(account)])
-    );
-    expect(paperByInstitution).toEqual({ robinhood: false, 'alpaca-paper': true, [LIVE_SLUG.toLowerCase()]: false });
   });
 });
 

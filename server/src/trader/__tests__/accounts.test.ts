@@ -26,6 +26,7 @@ const PAPER: AccountRow = {
   isPaper: true,
   needsReconnect: false,
   adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
+  expansion: 'options',
 };
 
 const STRANGER = { id: 'user-stranger', email: 'stranger@example.com' };

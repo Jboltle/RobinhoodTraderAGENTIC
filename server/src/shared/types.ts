@@ -315,6 +315,7 @@ export type RejectionCode =
   | 'daily_loss_limit'      // today's realized loss reached the daily loss limit
   | 'cooldown_active'       // per-ticker cooldown still running
   | 'insufficient_capital'  // buying power zero or trade unviable at current balance
+  | 'futures_not_enabled'   // futures callout on an account whose futures expansion cannot execute yet
   | 'execution_error';      // broker/quote/order call failed
 
 // =============================================================================

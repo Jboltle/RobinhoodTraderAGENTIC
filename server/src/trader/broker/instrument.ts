@@ -25,7 +25,20 @@ export function instrumentOf(order: {
 export function instrumentKey(instrument: Instrument): string {
   const symbol = instrument.symbol.toUpperCase();
   if (instrument.kind === 'equity') return `eq:${symbol}`;
+  if (instrument.kind === 'future') return `fut:${symbol}:${instrument.expiration ?? 'continuous'}`;
   return `opt:${symbol}:${instrument.optionType}:${instrument.strike}:${instrument.expiration}`;
+}
+
+/**
+ * The option a non-equity instrument must be wherever a broker prices, confirms
+ * or places it. ponytail: no adapter trades futures yet, so one is refused here
+ * rather than sent as an option. Upgrade path: a futures branch per adapter.
+ */
+export function optionOnly(instrument: Exclude<Instrument, { kind: 'equity' }>): OptionInstrument {
+  if (instrument.kind === 'future') {
+    throw new Error(`futures are not tradable through this broker yet (${instrument.symbol})`);
+  }
+  return instrument;
 }
 
 // =============================================================================

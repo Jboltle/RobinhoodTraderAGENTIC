@@ -222,7 +222,7 @@ describe('a registry over several adapters', () => {
     const opened: AccountRow[] = [];
     const adapter = (id: BrokerAdapter['id']): BrokerAdapter => ({
       id,
-      quotesOptions: id === 'robinhood',
+      quotesOptions: id !== 'snaptrade',
       open(account) {
         opened.push(account);
         return { session: SESSION, broker: behind[id] };
