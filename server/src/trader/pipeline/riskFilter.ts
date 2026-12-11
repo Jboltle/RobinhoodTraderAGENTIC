@@ -80,20 +80,20 @@ function resolveSize(
 
 /** One user's trading history, reduced to what the guards below need. */
 export interface DerivedRiskState {
-  /** Orders this user has submitted since the start of the local day. */
-  readonly submittedToday: number;
+  /** Entries (buys) this account has submitted since the start of the local day; exits never count. */
+  readonly entriesToday: number;
   /** When this user last submitted an order for the callout's ticker. */
   readonly lastSubmittedForTicker: Date | null;
 }
 
 export const NO_TRADES_YET: DerivedRiskState = {
-  submittedToday: 0,
+  entriesToday: 0,
   lastSubmittedForTicker: null,
 };
 
 /** Source of the two count queries behind DerivedRiskState. */
 export interface RiskHistory {
-  countSubmittedSince(accountId: string, since: Date): Promise<number>;
+  countEntriesSince(accountId: string, since: Date): Promise<number>;
   lastSubmittedAt(accountId: string, ticker: string): Promise<Date | null>;
 }
 
@@ -110,11 +110,11 @@ export async function deriveRiskState(
   ticker: string | null,
   now: Date = new Date()
 ): Promise<DerivedRiskState> {
-  const [submittedToday, lastSubmittedForTicker] = await Promise.all([
-    history.countSubmittedSince(accountId, startOfDay(now)),
+  const [entriesToday, lastSubmittedForTicker] = await Promise.all([
+    history.countEntriesSince(accountId, startOfDay(now)),
     ticker ? history.lastSubmittedAt(accountId, ticker) : Promise.resolve(null),
   ]);
-  return { submittedToday, lastSubmittedForTicker };
+  return { entriesToday, lastSubmittedForTicker };
 }
 
 // =============================================================================
@@ -179,7 +179,8 @@ export function checkRisk(
   if (settings.regularHoursOnly && !isRegularUsTradingHours(now)) {
     return { allow: false, code: 'outside_market_hours', reason: 'outside regular US trading hours' };
   }
-  if (state.submittedToday >= settings.maxTradesPerDay) {
+  // Entries only: an exit must never be stranded by the cap.
+  if (callout.action === 'buy' && state.entriesToday >= settings.maxTradesPerDay) {
     return { allow: false, code: 'daily_cap_reached', reason: `daily trade cap reached (${settings.maxTradesPerDay})` };
   }
 

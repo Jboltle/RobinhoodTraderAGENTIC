@@ -223,8 +223,8 @@ describe('ladder — a level whose sells keep dying', () => {
 
     expect(place).toHaveBeenCalledTimes(MAX_LADDER_PLACEMENTS_PER_DAY);
     expect(await ladderRows(db)).toHaveLength(MAX_LADDER_PLACEMENTS_PER_DAY);
-    // The buy and the placements, nothing more: the daily trade cap is not used up.
-    expect(await db.countSubmittedSince(USER, startOfDay())).toBe(1 + MAX_LADDER_PLACEMENTS_PER_DAY);
+    // Only the buy: ladder sells never count against the daily trade cap.
+    expect(await db.countEntriesSince(USER, startOfDay())).toBe(1);
     expect(boundLines(lines, 'lot-rejected')).toHaveLength(1);
     expect(boundLines(lines, 'lot-rejected')[0]).toMatchObject({ level: 'warn', gainPct: 25 });
   });
@@ -247,7 +247,7 @@ describe('ladder — a level whose sells keep dying', () => {
       expect(row).toMatchObject({ kind: 'execution_failed', action: 'sell', order: { status: 'failed' } });
       expect(row.reason).toContain('fetch failed');
     }
-    expect(await db.countSubmittedSince(USER, startOfDay())).toBe(1);
+    expect(await db.countEntriesSince(USER, startOfDay())).toBe(1);
     expect((await db.listOpenOptionLots(USER))[0]).toMatchObject({ openQty: 4, soldAtGain: {} });
     // A level that is left alone costs no positions read either.
     expect(positions).toHaveBeenCalledTimes(MAX_LADDER_PLACEMENTS_PER_DAY);

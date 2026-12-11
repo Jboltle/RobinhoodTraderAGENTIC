@@ -208,14 +208,18 @@ export function applyBrokerState(order: SubmittedOrder, live: BrokerOrder, now: 
   const status = live.status?.toLowerCase() ?? order.status;
   const filled = status === 'filled';
   const partial = status === 'partially_filled';
+  // Kept on a cancelled or expired order too: what filled before it ended is still held.
+  const reportedFill = live.filledQuantity != null && live.filledQuantity > 0 ? live.filledQuantity : null;
 
   const filledQuantity = filled
     ? order.quantity
-    : partial && live.quantity > 0
-      ? live.quantity
-      : (order.filledQuantity ?? null);
+    : reportedFill !== null
+      ? reportedFill
+      : partial && live.quantity > 0
+        ? live.quantity
+        : (order.filledQuantity ?? null);
   const averageFillPrice =
-    (filled || partial) && live.fillPrice !== null
+    (filled || partial || reportedFill !== null) && live.fillPrice !== null
       ? (live.fillPricePerShare ? live.fillPrice : normalizeOptionPremium(live.fillPrice, order.limitPrice))
       : (order.averageFillPrice ?? null);
   const filledAt = filled ? (order.filledAt ?? now.toISOString()) : (order.filledAt ?? null);

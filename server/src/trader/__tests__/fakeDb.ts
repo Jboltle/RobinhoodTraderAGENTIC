@@ -379,11 +379,11 @@ export function createFakeDb(): FakeDb {
         .digest('hex');
       return record('feedVersion', accountId, version);
     },
-    async countSubmittedSince(accountId, since) {
+    async countEntriesSince(accountId, since) {
       const count = decisionsFor(accountId).filter(
-        (d) => d.kind === 'submitted' && Date.parse(d.at) >= since.getTime()
+        (d) => d.kind === 'submitted' && d.action === 'buy' && Date.parse(d.at) >= since.getTime()
       ).length;
-      return record('countSubmittedSince', accountId, count);
+      return record('countEntriesSince', accountId, count);
     },
     async lastSubmittedAt(accountId, ticker) {
       const times = decisionsFor(accountId)

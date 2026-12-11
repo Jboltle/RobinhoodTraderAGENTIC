@@ -277,7 +277,7 @@ export interface TraderDb {
   feedVersion(accountId: string, limit: number): Promise<string>;
 
   /** Submitted orders since `since` — the daily cap counter. */
-  countSubmittedSince(accountId: string, since: Date): Promise<number>;
+  countEntriesSince(accountId: string, since: Date): Promise<number>;
   /** When this account last submitted an order for `ticker`; null if never. */
   lastSubmittedAt(accountId: string, ticker: string): Promise<Date | null>;
 
@@ -631,12 +631,17 @@ class DrizzleTraderDb implements TraderDb {
     return row!.version;
   }
 
-  async countSubmittedSince(accountId: string, since: Date): Promise<number> {
+  async countEntriesSince(accountId: string, since: Date): Promise<number> {
     const [row] = await this.db
       .select({ value: count() })
       .from(trades)
       .where(
-        and(eq(trades.accountId, accountId), eq(trades.kind, 'submitted'), gte(trades.timestamp, since))
+        and(
+          eq(trades.accountId, accountId),
+          eq(trades.kind, 'submitted'),
+          eq(trades.action, 'buy'),
+          gte(trades.timestamp, since)
+        )
       );
     return row?.value ?? 0;
   }

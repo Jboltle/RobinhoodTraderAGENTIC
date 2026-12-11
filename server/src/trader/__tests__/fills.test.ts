@@ -370,4 +370,13 @@ describe('applyBrokerState', () => {
     const next = applyBrokerState(placed({ quantity: 10 }), liveOrder({ status: 'partially_filled', quantity: 4, fillPrice: 0.85 }), NOW);
     expect(next).toMatchObject({ status: 'partially_filled', filledQuantity: 4, averageFillPrice: 0.85, filledAt: null });
   });
+
+  it('a cancel after a partial fill keeps what filled', () => {
+    const next = applyBrokerState(
+      placed({ quantity: 10 }),
+      liveOrder({ status: 'cancelled', quantity: 10, filledQuantity: 4, fillPrice: 0.85 }),
+      NOW
+    );
+    expect(next).toMatchObject({ status: 'cancelled', filledQuantity: 4, averageFillPrice: 0.85 });
+  });
 });

@@ -20,6 +20,7 @@ import {
   type Decision,
   type ExecutionMode,
   type OptionType,
+  type SubmittedOrder,
   type TradeExecutionMode,
 } from '../shared/types.js';
 import { registerAuth, requireAccount, requireUser } from './auth.js';
@@ -34,7 +35,7 @@ import {
 } from './book/ladder.js';
 import type { ApprovalOutcome, AuthUser, StoredCallout, TraderDb, UnusableAccount } from './db.js';
 import type { TraderEvents } from './events.js';
-import type { OpenOptionLot } from './lots.js';
+import { stillHeld, type OpenOptionLot } from './lots.js';
 import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
 import { submitOrder } from './pipeline/execute.js';
 import { summarize } from './pipeline/summarize.js';
@@ -433,14 +434,26 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
 
     const approvedAt = new Date().toISOString();
+    const toSubmit = await parkedOrderStillHeld(deps, account.id, pending.order);
+    if (toSubmit === null) {
+      return reply.send(
+        await applyApproval(deps, account.id, messageId, pending, {
+          kind: 'rejected',
+          code: null,
+          reason: 'Nothing left to sell: these contracts were already closed. No order submitted.',
+          order: pending.order,
+          approvedAt,
+        })
+      );
+    }
     let outcome: ApprovalOutcome;
     try {
-      if (pending.order.assetType === 'option' && pending.order.side === 'sell') {
-        await cancelStops(deps.db, account.id, broker, pending.order.symbol, pending.order.option);
+      if (toSubmit.assetType === 'option' && toSubmit.side === 'sell') {
+        await cancelStops(deps.db, account.id, broker, toSubmit.symbol, toSubmit.option);
       }
-      const placed = await submitOrder(pending.order, broker);
+      const placed = await submitOrder(toSubmit, broker);
       const order = {
-        ...pending.order,
+        ...toSubmit,
         orderId: placed.orderId,
         status: placed.status ?? 'submitted',
       };
@@ -855,6 +868,22 @@ async function findPendingApproval(
   const decisions = await deps.db.decisionsByMessageId(accountId, [messageId]);
   const decision = decisions.get(messageId);
   return decision?.kind === 'pending_approval' ? decision : null;
+}
+
+/**
+ * A parked sell does not hold its contracts back, so Max Loss or another exit
+ * may have closed some while it waited. Cut it to what its lots still hold;
+ * null when nothing is left. Any other order is submitted as parked.
+ */
+async function parkedOrderStillHeld(
+  deps: ServerDeps,
+  accountId: string,
+  order: SubmittedOrder
+): Promise<SubmittedOrder | null> {
+  if (order.side !== 'sell' || !order.lots || order.lots.length === 0) return order;
+  const lots = stillHeld(order.lots, await deps.db.listOpenOptionLots(accountId));
+  const quantity = lots.reduce((sum, link) => sum + link.quantity, 0);
+  return quantity < 1 ? null : { ...order, quantity, lots };
 }
 
 /**

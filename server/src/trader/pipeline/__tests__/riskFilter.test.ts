@@ -189,11 +189,19 @@ describe('riskFilter — rejection codes', () => {
     expect(await codeOf(BASE_EQUITY, { ...SETTINGS, maxTradesPerDay: 0 })).toBe('daily_cap_reached');
   });
 
+  it('lets an exit through when the daily cap is reached', () => {
+    const exit = checkRiskWithSettings({ ...BASE_EQUITY, action: 'sell' }, { ...SETTINGS, maxTradesPerDay: 0 }, {
+      entriesToday: 5,
+      lastSubmittedForTicker: null,
+    });
+    expect(exit.allow).toBe(true);
+  });
+
   it('cooldown_active right after a submitted order for the same ticker', async () => {
     const now = new Date('2026-06-15T14:00:00Z');
     expect(
       await codeOf(BASE_EQUITY, SETTINGS, now, {
-        submittedToday: 1,
+        entriesToday: 1,
         lastSubmittedForTicker: new Date(now.getTime() - 30_000),
       })
     ).toBe('cooldown_active');
@@ -202,7 +210,7 @@ describe('riskFilter — rejection codes', () => {
   it('lets an exit through right after an entry on the same ticker', () => {
     const now = new Date('2026-06-15T14:00:00Z');
     const exit = checkRiskWithSettings({ ...BASE_EQUITY, action: 'sell' }, SETTINGS, {
-      submittedToday: 1,
+      entriesToday: 1,
       lastSubmittedForTicker: new Date(now.getTime() - 30_000),
     }, now);
     expect(exit.allow).toBe(true);

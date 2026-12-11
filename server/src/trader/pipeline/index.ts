@@ -556,12 +556,12 @@ export async function runForAccount(
   const side = callout.action!;
   const { broker } = deps.brokers.for(account);
 
+  // Never parked: approving a contract the broker does not list can only fail.
   if (callout.reviewReason?.includes('no such contract')) {
-    const kind = needsApproval ? 'pending_approval' : 'risk_rejected';
     return finalize(accountId, deps, {
       ...base,
       ...identity,
-      kind,
+      kind: 'risk_rejected',
       code: 'price_mismatch',
       reason: callout.reviewReason,
     });
@@ -678,6 +678,9 @@ export async function runForAccount(
   // trade that cannot say how many shares it is worth is not something anyone
   // can meaningfully approve.
   try {
+    if (risk.assetType === 'option' && side === 'sell' && callout.option && !needsApproval) {
+      await cancelUnfilledEntries(deps, accountId, broker, symbol, callout.option);
+    }
     const sellLots =
       risk.assetType === 'option' && side === 'sell' && callout.option
         ? await lotsForExit(deps, accountId, envelope.authorId, symbol, callout.option)
@@ -789,6 +792,54 @@ function distinctContracts(lots: readonly OpenOptionLot[]): OpenOptionLot[] {
     out.push(lot);
   }
   return out;
+}
+
+const UNFILLED_ENTRY_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The Caller is out of a contract our entry order has not finished buying:
+ * cancel that entry, so it cannot fill later with no exit left to sell it.
+ * What already filled stays a lot and this exit sells it. A failed cancel is
+ * logged and the exit carries on as before.
+ * ponytail: cancels this account's working entries in the contract whoever
+ * called them. Upgrade path: match the entry's Caller as lotsForExit does.
+ */
+async function cancelUnfilledEntries(
+  deps: PipelineDeps,
+  accountId: string,
+  broker: Broker,
+  symbol: string,
+  option: OptionContract
+): Promise<void> {
+  const working = await deps.db.listOpenOrders(new Date(Date.now() - UNFILLED_ENTRY_LOOKBACK_MS));
+  for (const row of working) {
+    const order = row.decision.order;
+    if (row.accountId !== accountId || order?.side !== 'buy' || !order.option || !order.orderId) continue;
+    if (order.symbol.toUpperCase() !== symbol.toUpperCase()) continue;
+    if (
+      order.option.optionType !== option.optionType ||
+      order.option.strike !== option.strike ||
+      order.option.expiration !== option.expiration
+    ) {
+      continue;
+    }
+    try {
+      await broker.cancelOrder(order.orderId);
+      log.info('cancelled an unfilled entry: the caller exited first', {
+        accountId,
+        symbol,
+        orderId: order.orderId,
+        messageId: row.decision.messageId,
+      });
+    } catch (err) {
+      log.warn('could not cancel an unfilled entry the caller exited', {
+        accountId,
+        symbol,
+        orderId: order.orderId,
+        error: errMsg(err),
+      });
+    }
+  }
 }
 
 async function lotsForExit(

@@ -341,6 +341,52 @@ describe('fan-out — TRIM exit', () => {
     expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
+  describe('an entry still working when the caller exits', () => {
+    const seedWorkingEntry = (db: FakeDb) => {
+      db.seedMessage({ messageId: 'buy-working', sentAt: new Date().toISOString(), authorId: 'test-author' });
+      db.seedDecision(USER, {
+        at: new Date().toISOString(),
+        messageId: 'buy-working',
+        kind: 'submitted',
+        code: null,
+        reason: 'working',
+        ticker: 'QQQ',
+        action: 'buy',
+        order: {
+          symbol: 'QQQ',
+          side: 'buy',
+          assetType: 'option',
+          quantity: 5,
+          orderType: 'limit',
+          limitPrice: 1,
+          option: { optionType: 'call', strike: 707, expiration: '2026-06-11' },
+          orderId: 'entry-working',
+          status: 'accepted',
+        },
+      });
+    };
+
+    it('is cancelled, so it cannot fill after the caller is out', async () => {
+      const { db, deps, broker } = setup(TRIM_QQQ_FIRST.expectedCallout, { positions: [] });
+      seedWorkingEntry(db);
+
+      await createMessageProcessor(deps).process(envelopeFromFixture(TRIM_QQQ_FIRST));
+
+      expect(broker.cancelOrder).toHaveBeenCalledExactlyOnceWith('entry-working');
+      expect(placedOrders(broker, 'option')).toHaveLength(0);
+    });
+
+    it('is left alone on an account that approves its trades', async () => {
+      const { db, deps, broker } = setup(TRIM_QQQ_FIRST.expectedCallout, { positions: [] });
+      db.seedSettings(USER, { ...TRADING_SETTINGS, executionMode: 'approval' });
+      seedWorkingEntry(db);
+
+      await createMessageProcessor(deps).process(envelopeFromFixture(TRIM_QQQ_FIRST));
+
+      expect(broker.cancelOrder).not.toHaveBeenCalled();
+    });
+  });
+
   it("with broker-side stops on, cancels a stop resting on the caller's lot, then places the sell", async () => {
     brokerStops.enabled = true;
     const { db, deps, broker } = setup(TRIM_QQQ_FIRST.expectedCallout);
@@ -793,6 +839,23 @@ describe('fan-out — error paths', () => {
     expect(placedOrders(broker, 'option')).toHaveLength(0);
     expect(markReads(broker, 'option')).toHaveLength(0);
     expect(broker.getAccount).not.toHaveBeenCalled();
+  });
+
+  it('rejects a contract not on the chain even in approval mode, rather than asking for an approval that can only fail', async () => {
+    const callout: Callout = { ...BTO_QQQ_PUT.expectedCallout, ticker: 'MAMD' };
+    const { db, deps, broker } = setup(callout, {
+      overrides: {
+        confirmInstrument: vi.fn().mockRejectedValue(new SymbolNotFoundError('no option instrument matched MAMD')),
+      },
+    });
+    db.seedSettings(USER, { ...TRADING_SETTINGS, executionMode: 'approval' });
+
+    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
+
+    const [decision] = await db.listDecisions(USER, 10);
+    expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'price_mismatch' });
+    expect(decision!.reason).toMatch(/no such contract/);
+    expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
   // The entry check borrows whichever connected session is ready, so one

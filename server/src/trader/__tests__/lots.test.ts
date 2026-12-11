@@ -73,6 +73,36 @@ describe('open lots', () => {
     ]);
   });
 
+  it('a buy cancelled after a partial fill is a lot of what filled', () => {
+    const cancelled = buy('partial', 'swift', 10, '2026-10-21T14:00:00.000Z');
+    const [lot] = openOptionLots([{ ...cancelled, order: { ...cancelled.order!, status: 'cancelled', filledQuantity: 4 } }]);
+    expect(lot?.openQty).toBe(4);
+  });
+
+  it('a sell parked for approval leaves the lot whole', () => {
+    const parked: LotRow = {
+      id: 'parked',
+      messageId: 'parked',
+      action: 'sell',
+      authorId: 'swift',
+      at: '2026-10-21T15:00:00.000Z',
+      order: {
+        symbol: 'QQQ',
+        side: 'sell',
+        assetType: 'option',
+        quantity: 2,
+        orderType: 'market',
+        limitPrice: null,
+        option: OPTION,
+        orderId: null,
+        status: null,
+        lots: [{ lotId: 'swift', quantity: 2 }],
+      },
+    };
+    const [lot] = openOptionLots([buy('swift', 'swift', 3, '2026-10-21T14:00:00.000Z'), parked]);
+    expect(lot?.openQty).toBe(3);
+  });
+
   it('allocates oldest first inside one caller', () => {
     const lots = openOptionLots([
       buy('second', 'swift', 1, '2026-10-21T15:00:00.000Z'),

@@ -129,6 +129,21 @@ describe('readPatterns — the tradable contract', () => {
     expect(read('Taking SPY 700C 10/16 and QQQ 600P 10/16').option).toBeNull();
   });
 
+  describe('a date written without a year', () => {
+    const DEC_11 = '2026-12-11T15:00:00.000Z';
+    const expirationOf = (content: string) => readPatterns(envelope(content, DEC_11)).option?.expiration;
+
+    it('well behind the message means next year', () => {
+      expect(expirationOf("I'm Entering **Option:** SPCX 155 C 1/15 **Entry:** 5.10")).toBe('2027-01-15');
+      expect(expirationOf('KO 100 C Jan 15 entry 1.43')).toBe('2027-01-15');
+    });
+
+    it('only days behind stays in the past, so the contract check refuses it', () => {
+      expect(expirationOf('BTO $SPY 700p 12/10 @1.50')).toBe('2026-12-10');
+      expect(expirationOf('SPY 700p Dec 10 @1.50')).toBe('2026-12-10');
+    });
+  });
+
   // Harvey's free-form entries, verbatim from #harvey-alerts. Every one of
   // them was `not_callout` in production for want of three grammar rules: a
   // dollar sign on the strike, a sub-dollar price written "$.25", and a

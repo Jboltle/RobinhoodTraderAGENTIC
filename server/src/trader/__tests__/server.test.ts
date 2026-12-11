@@ -276,8 +276,8 @@ describe('/api/trades/:messageId/approve|reject', () => {
         },
       })
     );
-    // A trim: the pending row's own links already count as sold, so only a
-    // lot it leaves partly open is still there for the stop cancel to find.
+    // A trim: a parked sell holds nothing back, so the lot is still open for
+    // the stop cancel to find.
     harness.db.seedDecision(
       ACCOUNT_ID,
       decisionFixture('msg-exit', {
@@ -324,6 +324,97 @@ describe('/api/trades/:messageId/approve|reject', () => {
     expect(harness.fakeBroker(ACCOUNT_ID).cancelOrder).toHaveBeenCalledExactlyOnceWith('stop-1');
     const rows = await harness.db.listDecisions(ACCOUNT_ID, 10);
     expect(rows.find((row) => row.messageId === 'buy-lot')?.order?.stopOrderId).toBeNull();
+  });
+
+  describe('a parked sell whose lot was closed while it waited', () => {
+    const option = { optionType: 'call' as const, strike: 707, expiration: '2026-06-11' };
+    const optionOrder = { symbol: 'QQQ', assetType: 'option' as const, option, orderType: 'market' as const, limitPrice: null };
+    const LOT_CONTRACTS = 3;
+    const PARKED_CONTRACTS = 3;
+
+    const seed = (closedByMaxLoss: number) => {
+      harness.db.seedMessage({ messageId: 'buy-lot', sentAt: '2026-06-11T13:00:00.000Z', authorId: 'caller-1' });
+      harness.db.seedDecision(
+        ACCOUNT_ID,
+        decisionFixture('buy-lot', {
+          at: '2026-06-11T13:00:00.000Z',
+          ticker: 'QQQ',
+          order: {
+            ...optionOrder,
+            side: 'buy',
+            quantity: LOT_CONTRACTS,
+            orderId: 'buy-1',
+            status: 'filled',
+            filledQuantity: LOT_CONTRACTS,
+            averageFillPrice: 1,
+          },
+        })
+      );
+      harness.db.seedDecision(
+        ACCOUNT_ID,
+        decisionFixture('msg-exit', {
+          at: '2026-06-11T13:30:00.000Z',
+          kind: 'pending_approval',
+          ticker: 'QQQ',
+          action: 'sell',
+          order: {
+            ...optionOrder,
+            side: 'sell',
+            quantity: PARKED_CONTRACTS,
+            orderId: null,
+            status: null,
+            lots: [{ lotId: 'buy-lot', quantity: PARKED_CONTRACTS }],
+          },
+        })
+      );
+      harness.db.seedDecision(
+        ACCOUNT_ID,
+        decisionFixture('max-loss', {
+          at: '2026-06-11T14:00:00.000Z',
+          kind: 'max_loss_exit',
+          ticker: 'QQQ',
+          action: 'sell',
+          order: {
+            ...optionOrder,
+            side: 'sell',
+            quantity: closedByMaxLoss,
+            orderId: 'max-loss-1',
+            status: 'filled',
+            filledQuantity: closedByMaxLoss,
+            lots: [{ lotId: 'buy-lot', quantity: closedByMaxLoss }],
+          },
+        })
+      );
+    };
+
+    it('still counts as open until it is placed, so Max Loss sees every contract', async () => {
+      seed(0);
+      const [lot] = await harness.db.listOpenOptionLots(ACCOUNT_ID);
+      expect(lot?.openQty).toBe(LOT_CONTRACTS);
+    });
+
+    it('approving it sells only what the lot still holds', async () => {
+      seed(2);
+
+      const response = await send('POST', '/api/trades/msg-exit/approve', {});
+
+      expect((response.json() as { decision: Decision }).decision).toMatchObject({
+        kind: 'submitted',
+        order: { quantity: 1, lots: [{ lotId: 'buy-lot', quantity: 1 }] },
+      });
+      expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ side: 'sell', quantity: 1 })
+      );
+    });
+
+    it('approving it once the lot is gone submits nothing', async () => {
+      seed(LOT_CONTRACTS);
+
+      const response = await send('POST', '/api/trades/msg-exit/approve', {});
+
+      expect((response.json() as { decision: Decision }).decision.kind).toBe('rejected');
+      expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).not.toHaveBeenCalled();
+    });
   });
 
   it('with broker-side stops off: approve sells with no cancel attempt and leaves the stored stop id', async () => {

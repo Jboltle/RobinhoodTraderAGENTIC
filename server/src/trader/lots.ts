@@ -60,16 +60,17 @@ const PREMIUM_BAND = 0.3;
 
 const DEAD_SELL = new Set(['cancelled', 'canceled', 'rejected', 'failed', 'expired']);
 
+/** A sell parked for approval (no order id yet) holds nothing back: Max Loss and later exits still see the contracts. */
 function countsAsSold(order: SubmittedOrder): boolean {
+  if (!order.orderId) return false;
   const status = order.status?.toLowerCase() ?? '';
   return !DEAD_SELL.has(status);
 }
 
+/** A buy cancelled or expired after a partial fill still holds what filled. */
 function buyFilledQty(order: SubmittedOrder): number {
-  const status = order.status?.toLowerCase() ?? '';
-  if (status !== 'filled' && status !== 'partially_filled') return 0;
   if (order.filledQuantity != null && order.filledQuantity > 0) return Math.floor(order.filledQuantity);
-  return status === 'filled' ? Math.floor(order.quantity) : 0;
+  return order.status?.toLowerCase() === 'filled' ? Math.floor(order.quantity) : 0;
 }
 
 /** Open option lots for one user, oldest first. */
@@ -136,6 +137,14 @@ export function allocateFifo(lots: readonly OpenOptionLot[], quantity: number): 
     left -= take;
   }
   return links;
+}
+
+/** A parked sell's links, each cut to what its lot still holds; lots already gone drop out. */
+export function stillHeld(links: readonly LotLink[], lots: readonly OpenOptionLot[]): LotLink[] {
+  return links.flatMap((link) => {
+    const quantity = Math.min(link.quantity, lots.find((lot) => lot.lotId === link.lotId)?.openQty ?? 0);
+    return quantity < 1 ? [] : [{ ...link, quantity }];
+  });
 }
 
 /**

@@ -654,6 +654,19 @@ function lastFridayOfDecember(year: number): Date {
   return date;
 }
 
+const YEAR_ROLL_MIN_DAYS_PAST = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * A yearless date well behind the message means next year ("1/15" posted in
+ * December). One only days behind is a stale or mistyped date: it stays in
+ * the past so the contract check refuses it, rather than becoming a real
+ * contract a year out.
+ */
+function meansNextYear(date: Date, reference: Date): boolean {
+  return utcDateOnly(reference).getTime() - date.getTime() > YEAR_ROLL_MIN_DAYS_PAST * DAY_MS;
+}
+
 /**
  * Resolve an expiration token to ISO YYYY-MM-DD against the message timestamp.
  * Understands the same aliases the old prompt taught the model: 0DTE/today,
@@ -722,7 +735,7 @@ function resolveDeterministicExpiration(raw: string, referenceTimestamp: string)
       : reference.getUTCFullYear();
     let date = new Date(Date.UTC(year, monthIndex, day));
     if (date.getUTCMonth() !== monthIndex || date.getUTCDate() !== day) return null;
-    if (!monthDay[3] && date.getTime() < utcDateOnly(reference).getTime()) {
+    if (!monthDay[3] && meansNextYear(date, reference)) {
       date = new Date(Date.UTC(year + 1, monthIndex, day));
     }
     return toIsoDate(date);
@@ -744,6 +757,9 @@ function resolveDeterministicExpiration(raw: string, referenceTimestamp: string)
     date.getUTCDate() !== day
   ) {
     return null;
+  }
+  if (!parts[3] && meansNextYear(date, reference)) {
+    return toIsoDate(new Date(Date.UTC(year + 1, month - 1, day)));
   }
 
   return toIsoDate(date);
