@@ -72,15 +72,23 @@ interface AlpacaOrder {
 export class AlpacaBroker implements Broker {
   constructor(private readonly client: AlpacaHttpClient) {}
 
+  /**
+   * What the account can spend without borrowing: the lowest of cash, options
+   * buying power and buying power, never below zero. A margin account's
+   * buying_power is up to 4x its cash, and sizing a percentage of it would
+   * multiply every entry past the account's settings.
+   */
   async getAccount(): Promise<BrokerAccount> {
     try {
       const account = await this.client.getAccount();
-      const buyingPower = positiveNumber(account.buying_power);
-      if (buyingPower === null) {
-        throw new Error('Alpaca reported no buying power for the account');
+      const limits = [account.cash, account.options_buying_power, account.buying_power]
+        .map((amount) => finiteNumber(amount))
+        .filter((amount): amount is number => amount !== null);
+      if (limits.length === 0) {
+        throw new Error('Alpaca reported no cash or buying power for the account');
       }
       return {
-        buyingPowerUsd: buyingPower,
+        buyingPowerUsd: Math.max(0, Math.min(...limits)),
         portfolioValueUsd: positiveNumber(account.portfolio_value),
       };
     } catch (err) {

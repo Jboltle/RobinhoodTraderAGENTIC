@@ -20,7 +20,10 @@ const log = createLogger('trader:decider');
 
 /** Jev probability at or above which a trade goes through without approval. */
 export const AUTO_TRADE_MIN = 0.8;
-/** Below this the message is ignored; from here up to AUTO_TRADE_MIN it waits for approval. */
+/**
+ * Below this a trade opens nothing in the shared caller book. It is not a
+ * trading floor: each account's minConfidence decides whether it trades.
+ */
 export const REVIEW_MIN = 0.6;
 /** A Buy whose act-now answer is below this is a plan or a recap, not a trade being called now. */
 export const ACT_NOW_MIN = 0.3;
@@ -74,7 +77,6 @@ export function decideCallout(patterns: PatternRead, verdict: JevVerdict): Callo
   if (choice === 'BUY' && patterns.read !== 'BUY' && actingNow < ACT_NOW_MIN) {
     return noTrade(`${said}, act-now ${actingNow.toFixed(2)} below ${ACT_NOW_MIN}: not called now`);
   }
-  if (probability < REVIEW_MIN) return noTrade(`${said} is below ${REVIEW_MIN}`);
 
   // A post naming several legs in one ticker is read as its first leg only;
   // the user decides whether half the pair is the trade they want.

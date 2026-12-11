@@ -14,6 +14,8 @@ export interface AlpacaAccount {
   readonly id: string;
   readonly account_number: string;
   readonly buying_power: string;
+  /** What Alpaca lets the account spend on options; absent on older accounts. */
+  readonly options_buying_power?: string;
   readonly portfolio_value: string | null;
   readonly cash: string;
 }
