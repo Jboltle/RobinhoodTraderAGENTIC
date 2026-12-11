@@ -1685,6 +1685,44 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
     expect(placedOrders(broker, 'option')).toHaveLength(1);
   });
 
+  it('ignores the caller’s expired lots when resolving a ticker-less trim', async () => {
+    const { db, deps, broker } = setupJev(verdict('TRIM', 0.95), holding(707, 2));
+    const buy = (messageId: string, strike: number, expiration: string) => {
+      db.seedMessage({ messageId, sentAt: '2026-06-01T13:00:00.000Z', authorId: CALLER });
+      db.seedDecision(USER, {
+        at: '2026-06-01T13:00:00.000Z',
+        messageId,
+        kind: 'submitted',
+        code: null,
+        reason: 'filled',
+        ticker: 'QQQ',
+        action: 'buy',
+        order: {
+          symbol: 'QQQ',
+          side: 'buy',
+          assetType: 'option',
+          quantity: 2,
+          orderType: 'limit',
+          limitPrice: 1,
+          option: { optionType: 'call', strike, expiration },
+          orderId: messageId,
+          status: 'filled',
+          filledQuantity: 2,
+          averageFillPrice: 1,
+        },
+      });
+    };
+    buy('buy-expired', 690, '2026-06-02');
+    buy('buy-1', 707, '2026-06-11');
+
+    await createMessageProcessor(deps).process(message('.96 - 1st trim'));
+
+    const sell = (await db.listDecisions(USER, 10)).find((row) => row.action === 'sell');
+    expect(sell?.kind).toBe('submitted');
+    expect(sell?.order).toMatchObject({ symbol: 'QQQ', option: { strike: 707 }, lots: [{ lotId: 'buy-1' }] });
+    expect(placedOrders(broker, 'option')).toHaveLength(1);
+  });
+
   it.each([
     [{ kind: 'all' } as const, 5, 5],
     [{ kind: 'all_but_one' } as const, 5, 4],

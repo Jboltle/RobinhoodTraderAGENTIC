@@ -25,6 +25,7 @@ import {
   allocateFifo,
   entryMismatch,
   isFullClose,
+  liveLots,
   sameOption,
   type OpenOptionLot,
 } from '../lots.js';
@@ -449,7 +450,9 @@ export async function runForAccount(
     }
   }
   if (callout.action === 'sell' && callout.option === null && callout.ticker === null) {
-    const lots = (await deps.db.listOpenOptionLots(accountId)).filter((lot) => lot.authorId === envelope.authorId);
+    const lots = liveLots(await deps.db.listOpenOptionLots(accountId), new Date(envelope.timestamp)).filter(
+      (lot) => lot.authorId === envelope.authorId
+    );
     const contracts = distinctContracts(lots);
     const only = contracts[0];
     if (contracts.length === 1 && only) {
