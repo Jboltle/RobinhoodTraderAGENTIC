@@ -153,6 +153,7 @@ export type RejectionCode =
   | 'daily_cap_reached'
   | 'cooldown_active'
   | 'insufficient_capital'
+  | 'daily_loss_limit'
   | 'execution_error'
 
 /** Live trade lifecycle event from the trader's `stage` SSE frames. */
@@ -262,6 +263,10 @@ export interface TradeSettings {
   maxLossPct: number | null
   /** Flatten that position at this dollar loss (options × 100). null = off. */
   maxLossUsd: number | null
+  /** Stop new entries once today's realized loss reaches this % of the day's starting buying power. null = off. */
+  maxDailyLossPct: number | null
+  /** Stop new entries once today's realized loss reaches this many dollars. null = off. */
+  maxDailyLossUsd: number | null
   /** caller copies the caller's trims; ladder sells trimLevels and ignores those trims. */
   exitMode: 'caller' | 'ladder'
   /** Own-target rungs. Portion is a percent of the original lot. */

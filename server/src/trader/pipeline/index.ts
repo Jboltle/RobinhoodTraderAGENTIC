@@ -1,4 +1,5 @@
 import { flattenEnvelope } from '../../shared/embedText.js';
+import { checkDailyLoss, dailyLossEnabled, dailyLossLimitUsd, DayStartBuyingPower } from '../dailyLoss.js';
 import { createLogger } from '../../shared/logger.js';
 import {
   optionLabel,
@@ -36,7 +37,7 @@ import {
   sizeOptionsOrder,
   submitOrder,
 } from './execute.js';
-import { checkRisk, deriveRiskState } from './riskFilter.js';
+import { checkRisk, deriveRiskState, startOfDay } from './riskFilter.js';
 import { summarize, summarizePendingApproval } from './summarize.js';
 
 const log = createLogger('trader:pipeline');
@@ -44,6 +45,9 @@ const log = createLogger('trader:pipeline');
 // Options language in message text: "call(s)"/"put(s)" words or strike+C/P
 // notation ("397.5c", "365 C"). Used to veto equity parses of option messages.
 const OPTION_CONTEXT = /\bcalls?\b|\bputs?\b|\b\d+(?:\.\d+)?\s?[cp]\b/i;
+
+/** First buying power each account showed today: the base of a percent daily loss limit. */
+const dayStartBuyingPower = new DayStartBuyingPower();
 
 export interface PipelineDeps {
   readonly parser: CalloutParser;
@@ -604,6 +608,36 @@ export async function runForAccount(
         kind: 'risk_rejected',
         code: 'insufficient_capital',
         reason: 'buying power is zero — no capital available',
+      });
+    }
+  }
+
+  // ---- 2b. Daily loss limit -------------------------------------------------
+  // Entries only: once today's realized loss reaches the limit, nothing new
+  // opens until tomorrow. Exits never stop, so open positions can still close.
+  if (side === 'buy' && dailyLossEnabled(settings)) {
+    const dayStart = startOfDay(new Date());
+    const startBuyingPower = dayStartBuyingPower.remember(accountId, dayStart, buyingPower);
+    let realized: number;
+    try {
+      realized = await deps.db.realizedOptionPnlSince(accountId, dayStart);
+    } catch (err) {
+      return finalize(accountId, deps, {
+        ...base,
+        ...identity,
+        kind: 'execution_failed',
+        code: 'execution_error',
+        reason: `daily loss check failed: ${errMsg(err)}`,
+      });
+    }
+    const verdict = checkDailyLoss(realized, dailyLossLimitUsd(settings, startBuyingPower));
+    if (verdict.blocked) {
+      return finalize(accountId, deps, {
+        ...base,
+        ...identity,
+        kind: 'risk_rejected',
+        code: 'daily_loss_limit',
+        reason: `daily loss limit reached: down $${verdict.lossUsd.toFixed(2)} today (limit $${verdict.limitUsd.toFixed(2)}); no new entries until tomorrow`,
       });
     }
   }

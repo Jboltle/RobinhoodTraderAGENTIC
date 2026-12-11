@@ -225,6 +225,13 @@ export const TradeSettingsSchema = z.object({
   maxLossPct: z.number().min(0).max(100).nullable().default(null),
   maxLossUsd: z.number().min(0).nullable().default(null),
   /**
+   * Daily loss limit: no new entries for the rest of the day once today's
+   * realized loss reaches either threshold. The percent is of the day's
+   * starting buying power. null / 0 = that side is off; both off = no limit.
+   */
+  maxDailyLossPct: z.number().min(0).max(100).nullable().default(null),
+  maxDailyLossUsd: z.number().min(0).nullable().default(null),
+  /**
    * caller: copy the Caller's trims. ladder: ignore those trims and sell
    * trimLevels instead. A Caller's full close still closes what remains.
    */
@@ -305,6 +312,7 @@ export type RejectionCode =
   | 'broker_unavailable'    // user's Robinhood session not connected / needs re-authorization
   | 'outside_market_hours'  // regular-hours gate active
   | 'daily_cap_reached'     // max trades per day hit
+  | 'daily_loss_limit'      // today's realized loss reached the daily loss limit
   | 'cooldown_active'       // per-ticker cooldown still running
   | 'insufficient_capital'  // buying power zero or trade unviable at current balance
   | 'execution_error';      // broker/quote/order call failed

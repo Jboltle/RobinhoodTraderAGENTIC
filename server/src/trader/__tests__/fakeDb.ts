@@ -20,6 +20,7 @@ import {
   assembleMessageText,
   truncateSafe,
 } from '../../shared/embedText.js';
+import { realizedOptionPnl } from '../dailyLoss.js';
 import { openOptionLots } from '../lots.js';
 import {
   TradeSettingsSchema,
@@ -200,6 +201,17 @@ export function createFakeDb(): FakeDb {
     calls.push({ method, scopeId });
     return value;
   };
+  const lotRows = (accountId: string) =>
+    trades
+      .filter((row) => row.accountId === accountId)
+      .map((row) => ({
+        id: row.decision.messageId,
+        messageId: row.decision.messageId,
+        action: row.decision.action,
+        authorId: messages.get(row.decision.messageId)?.authorId ?? null,
+        at: row.decision.at,
+        order: row.decision.order,
+      }));
   const decisionsFor = (accountId: string): Decision[] =>
     trades.filter((row) => row.accountId === accountId).map((row) => row.decision);
   // The selected account, or the user's oldest readable one when that
@@ -325,17 +337,10 @@ export function createFakeDb(): FakeDb {
       return record('listDecisions', accountId, newestFirst.slice(0, limit));
     },
     async listOpenOptionLots(accountId) {
-      const rows = trades
-        .filter((row) => row.accountId === accountId)
-        .map((row) => ({
-          id: row.decision.messageId,
-          messageId: row.decision.messageId,
-          action: row.decision.action,
-          authorId: messages.get(row.decision.messageId)?.authorId ?? null,
-          at: row.decision.at,
-          order: row.decision.order,
-        }));
-      return record('listOpenOptionLots', accountId, openOptionLots(rows));
+      return record('listOpenOptionLots', accountId, openOptionLots(lotRows(accountId)));
+    },
+    async realizedOptionPnlSince(accountId, since) {
+      return record('realizedOptionPnlSince', accountId, realizedOptionPnl(lotRows(accountId), since));
     },
     async recordDecision(accountId, decision) {
       // Mirrors trades_account_message_uidx + ON CONFLICT DO NOTHING.

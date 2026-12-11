@@ -458,7 +458,7 @@ describe('a paper_only deployment with the SnapTrade adapter', () => {
 
     await sweepMaxLossOf(world);
     await sweepFills({ ...monitorDeps(world), executionMode: PAPER_ONLY, now: () => NOW });
-    expect(await sweepLadders({ ...monitorDeps(world), executionMode: PAPER_ONLY })).toBe(0);
+    expect(await sweepLadders({ ...monitorDeps(world), now: () => new Date('2026-10-21T14:30:00.000Z'), executionMode: PAPER_ONLY })).toBe(0);
 
     expect(world.sdk.calls).toEqual([]);
     expectNoWriteButPaper(world);
@@ -483,7 +483,7 @@ describe('a paper_only deployment with the SnapTrade adapter', () => {
     const world = protectedWorld();
     robinhoodPricesOptionsAt(world, 2.5);
 
-    expect(await sweepLadders({ ...monitorDeps(world), executionMode: PAPER_ONLY })).toBe(1);
+    expect(await sweepLadders({ ...monitorDeps(world), now: () => new Date('2026-10-21T14:30:00.000Z'), executionMode: PAPER_ONLY })).toBe(1);
 
     expect(requestsFor(world, PAPER)).toEqual([POSITIONS_READ, OPTION_ORDER]);
     expect(requestsFor(world, LIVE)).toEqual([]);
@@ -1065,7 +1065,7 @@ describe('the request budget of a SnapTrade account', () => {
       const world = worldHoldingLot(LADDER);
       robinhoodPricesOptionsAt(world, WINNING_MARK);
 
-      expect(await sweepLadders({ ...monitorDeps(world), executionMode: 'immediate' })).toBe(1);
+      expect(await sweepLadders({ ...monitorDeps(world), now: () => new Date('2026-10-21T14:30:00.000Z'), executionMode: 'immediate' })).toBe(1);
 
       expect(callNames(world.sdk)).toEqual([POSITIONS_READ, OPTION_ORDER]);
       expect(world.sdk.calls[1]![1]).toMatchObject({
@@ -1075,7 +1075,7 @@ describe('the request budget of a SnapTrade account', () => {
         legs: [{ instrument: { symbol: 'SPY   261021C00772000' }, action: 'SELL_TO_CLOSE', units: 1 }],
       });
       // The level is sold: the next sweep places nothing more and asks SnapTrade nothing.
-      expect(await sweepLadders({ ...monitorDeps(world), executionMode: 'immediate' })).toBe(0);
+      expect(await sweepLadders({ ...monitorDeps(world), now: () => new Date('2026-10-21T14:30:00.000Z'), executionMode: 'immediate' })).toBe(0);
       expect(callNames(world.sdk)).toEqual([POSITIONS_READ, OPTION_ORDER]);
     });
 
@@ -1083,7 +1083,7 @@ describe('the request budget of a SnapTrade account', () => {
       const world = worldHoldingLot(LADDER);
       robinhoodPricesOptionsAt(world, 1.7);
 
-      expect(await sweepLadders({ ...monitorDeps(world), executionMode: 'immediate' })).toBe(0);
+      expect(await sweepLadders({ ...monitorDeps(world), now: () => new Date('2026-10-21T14:30:00.000Z'), executionMode: 'immediate' })).toBe(0);
 
       expect(world.sdk.calls).toEqual([]);
     });
@@ -1092,7 +1092,7 @@ describe('the request budget of a SnapTrade account', () => {
       const world = worldHoldingLot({ ...LADDER, maxLossPct: 50 });
 
       await sweepMaxLossOf(world);
-      expect(await sweepLadders({ ...monitorDeps(world), executionMode: 'immediate' })).toBe(0);
+      expect(await sweepLadders({ ...monitorDeps(world), now: () => new Date('2026-10-21T14:30:00.000Z'), executionMode: 'immediate' })).toBe(0);
 
       expect(world.sdk.calls).toEqual([]);
     });
@@ -1107,7 +1107,7 @@ describe('the request budget of a SnapTrade account', () => {
       for (const positions of [PAST_MAX_LOSS, PAST_THE_LADDER]) {
         world.sdk.answers.positions = positions;
         await sweepMaxLossOf(world);
-        expect(await sweepLadders({ ...monitorDeps(world), executionMode: 'immediate' })).toBe(0);
+        expect(await sweepLadders({ ...monitorDeps(world), now: () => new Date('2026-10-21T14:30:00.000Z'), executionMode: 'immediate' })).toBe(0);
       }
 
       expect(world.sdk.calls).toEqual([]);

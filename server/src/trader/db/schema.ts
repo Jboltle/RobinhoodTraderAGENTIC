@@ -92,6 +92,8 @@ export const accounts = pgTable('accounts', {
   followedCallerIds: text('followed_caller_ids').array().default([]),
   maxLossPct: numericAsNumber('max_loss_pct'),
   maxLossUsd: numericAsNumber('max_loss_usd'),
+  maxDailyLossPct: numericAsNumber('max_daily_loss_pct'),
+  maxDailyLossUsd: numericAsNumber('max_daily_loss_usd'),
   exitMode: text('exit_mode').$type<ResolvedTradeSettings['exitMode']>().notNull().default('caller'),
   trimLevels: jsonb('trim_levels').$type<ResolvedTradeSettings['trimLevels']>().notNull().default([
     { gainPct: 25, portionPct: 25 },
