@@ -25,12 +25,14 @@ import {
   allocateFifo,
   entryMismatch,
   isFullClose,
+  liveLots,
   sameOption,
   type OpenOptionLot,
 } from '../lots.js';
 import { stubFuturesDecisionReason } from '../expansion/futures/module.js';
 import { createExpansionRegistry, type ExpansionRegistry } from '../expansion/registry.js';
 import { cancelStops } from '../stops.js';
+import { REVIEW_MIN } from './decide.js';
 import {
   CapitalConstraintError,
   ParseInconsistencyError,
@@ -247,7 +249,8 @@ async function resolveCallout(
   // The shared book records the Caller's entry or exit once per message,
   // before the per-account fan-out: tracking never depends on anyone trading.
   // A buy whose contract failed the mismatch check is not tracked.
-  if (!mismatch) await trackCallout(deps, envelope, callout);
+  const belowBookFloor = callout.engine === 'jev' && callout.confidence < REVIEW_MIN;
+  if (!mismatch && !belowBookFloor) await trackCallout(deps, envelope, callout);
   return { status: 'callout', callout, parseError: null };
 }
 
@@ -475,7 +478,9 @@ export async function runForAccount(
     }
   }
   if (callout.action === 'sell' && callout.option === null && callout.ticker === null) {
-    const lots = (await deps.db.listOpenOptionLots(accountId)).filter((lot) => lot.authorId === envelope.authorId);
+    const lots = liveLots(await deps.db.listOpenOptionLots(accountId), new Date(envelope.timestamp)).filter(
+      (lot) => lot.authorId === envelope.authorId
+    );
     const contracts = distinctContracts(lots);
     const only = contracts[0];
     if (contracts.length === 1 && only) {

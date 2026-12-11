@@ -149,8 +149,8 @@ export function checkRisk(
   if (callout.assetType === 'equity' && callout.sizeHint?.kind === 'contracts') {
     return { allow: false, code: 'invalid_sizing', reason: 'contracts sizing is not valid for equity orders' };
   }
-  // Jev never surfaces below 0.6 (decide drops those). Above that, minConfidence
-  // in settings is the floor for both engines; approval mode is the only other hold.
+  // minConfidence in settings is the floor for both engines; approval mode is
+  // the only other hold.
   if (callout.confidence < settings.minConfidence) {
     return {
       allow: false,
