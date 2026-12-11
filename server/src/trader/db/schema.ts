@@ -24,6 +24,7 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 
+import type { TradingExpansionId } from '../../shared/expansion.js';
 import type { Callout, Decision, ExecutionMode, OptionType, ResolvedTradeSettings } from '../../shared/types.js';
 import type { ClosedBy, LadderLevel, TrackedFill, TrackedResult } from '../book/ladder.js';
 import type { BrokerId } from '../broker/types.js';
@@ -60,6 +61,8 @@ export const accounts = pgTable('accounts', {
     .references(() => users.id, { onDelete: 'cascade' }),
   /** How we reach the account. */
   adapter: text('adapter').$type<BrokerId>().notNull(),
+  /** Product line: options (Robinhood-style callouts) or futures (Stormzy / Mitro, …). */
+  expansion: text('expansion').$type<TradingExpansionId>().notNull().default('options'),
   /** Which broker holds it: 'robinhood', 'alpaca-paper', ... */
   institution: text('institution').notNull(),
   /** The broker's own account id; null on a direct Robinhood account. */

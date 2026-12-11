@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { occSymbol, parseOccSymbol, type OptionContractFields } from '../instrument.js';
+import { occSymbol, occSymbolForOrder, optionOccRoot, parseOccSymbol, type OptionContractFields } from '../instrument.js';
 
 const OCC_LENGTH = 21;
 const SPY_CALL: OptionContractFields = { symbol: 'spy', expiration: '2026-11-20', strike: 600, optionType: 'call' };
@@ -28,6 +28,20 @@ describe('occSymbol', () => {
     expect(() => occSymbol({ ...SPY_CALL, strike: 0 })).toThrow(/positive/);
     expect(() => occSymbol({ ...SPY_CALL, symbol: 'TOOLONG' })).toThrow(/option root/);
     expect(() => occSymbol({ ...SPY_CALL, symbol: 'BRK.B' })).toThrow(/option root/);
+  });
+});
+
+describe('optionOccRoot', () => {
+  it('maps SPX to the SPXW weekly root brokers list for 0DTE', () => {
+    expect(optionOccRoot('SPX')).toBe('SPXW');
+    expect(optionOccRoot('spy')).toBe('SPY');
+  });
+});
+
+describe('occSymbolForOrder', () => {
+  it('writes SPX contracts under the SPXW root', () => {
+    const spx: OptionContractFields = { symbol: 'SPX', expiration: '2026-12-03', strike: 7430, optionType: 'call' };
+    expect(occSymbolForOrder(spx)).toBe('SPXW  261203C07430000');
   });
 });
 

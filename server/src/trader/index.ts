@@ -16,6 +16,7 @@ import { createQuoteSource } from './broker/quotes.js';
 import { createMcpRegistry, restoreSessions } from './broker/registry.js';
 import { deployedAdapters } from './adapters.js';
 import { createAlpaca } from './alpaca/client.js';
+import { createExpansionRegistry } from './expansion/registry.js';
 import { buildServer } from './server.js';
 
 const log = createLogger('trader');
@@ -32,6 +33,7 @@ async function main(): Promise<void> {
   });
   const brokers = createMcpRegistry(deployedAdapters(db, alpacaClient), config.tradeExecutionMode);
   const quotes = createQuoteSource({ db, brokers });
+  const expansions = createExpansionRegistry();
 
   // DECISION_ENGINE=parser rolls the trade path back to the LLM parser.
   const parser =
@@ -51,9 +53,13 @@ async function main(): Promise<void> {
     brokers,
     quotes,
     executionMode,
+    expansions,
   });
 
   log.info('alpaca', { enabled: alpacaClient !== null, paper: config.alpacaPaper });
+  log.info('expansions', {
+    futuresCallers: expansions.futuresCallersConfigured(),
+  });
 
   const fastify = buildServer({
     db,

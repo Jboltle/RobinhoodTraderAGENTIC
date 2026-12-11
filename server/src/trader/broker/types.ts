@@ -1,3 +1,4 @@
+import type { TradingExpansionId } from '../../shared/expansion.js';
 import type { OptionType, OrderSide } from '../../shared/types.js';
 
 /** What an order, a position or a price refers to. */
@@ -9,6 +10,13 @@ export type Instrument =
       readonly optionType: OptionType;
       readonly strike: number;
       readonly expiration: string;
+    }
+  | {
+      readonly kind: 'future';
+      /** Root symbol, e.g. MES, ES, NQ. */
+      readonly symbol: string;
+      /** ISO YYYY-MM-DD contract expiry when the broker reports one; null for continuous. */
+      readonly expiration: string | null;
     };
 
 export type OptionInstrument = Extract<Instrument, { kind: 'option' }>;
@@ -131,6 +139,8 @@ export interface SnapTradeAdapterData {
 interface AccountIdentity {
   readonly id: string;
   readonly userId: string;
+  /** Product line this account trades: options (default) or futures. */
+  readonly expansion: TradingExpansionId;
   /** Which broker holds it: 'robinhood', 'alpaca-paper', … */
   readonly institution: string;
   /** The broker's own account id; null on a direct Robinhood account. */

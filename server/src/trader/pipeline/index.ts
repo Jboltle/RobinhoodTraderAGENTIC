@@ -27,6 +27,8 @@ import {
   sameOption,
   type OpenOptionLot,
 } from '../lots.js';
+import { stubFuturesDecisionReason } from '../expansion/futures/module.js';
+import { createExpansionRegistry, type ExpansionRegistry } from '../expansion/registry.js';
 import { cancelStops } from '../stops.js';
 import {
   CapitalConstraintError,
@@ -53,6 +55,8 @@ export interface PipelineDeps {
   readonly quotes: QuoteSource;
   /** The deployment's TRADE_EXECUTION_MODE; required so no wiring can forget the kill switch. */
   readonly executionMode: TradeExecutionMode;
+  /** Defaults to a registry with FUTURES_CALLER_IDS from config when omitted (tests). */
+  readonly expansions?: ExpansionRegistry;
 }
 
 export interface ProcessOptions {
@@ -84,6 +88,7 @@ export interface MessageProcessor {
  * each takes the callout under its own settings and against its own lots.
  */
 export function createMessageProcessor(deps: PipelineDeps): MessageProcessor {
+  const expansions = deps.expansions ?? createExpansionRegistry();
   // ponytail: unbounded map of settled promises, one entry per account seen
   // this process lifetime. Upgrade path is dropping the entry once its chain idles.
   const chains = new Map<string, Promise<unknown>>();
@@ -103,7 +108,8 @@ export function createMessageProcessor(deps: PipelineDeps): MessageProcessor {
       // flattened text; `embeds` stay raw for storage/display.
       const envelope = flattenEnvelope(rawEnvelope);
 
-      const accounts = await supportedAccounts(deps.db, deps.brokers);
+      const connected = await supportedAccounts(deps.db, deps.brokers);
+      const accounts = expansions.filterAccounts(connected, envelope);
       for (const account of accounts) {
         deps.events.emitStage(account.id, {
           messageId: envelope.messageId,
@@ -393,6 +399,28 @@ export async function runForAccount(
       stage: 'done',
     });
     return null;
+  }
+
+  const expansionRegistry = deps.expansions ?? createExpansionRegistry();
+  if (!expansionRegistry.shouldExecute(account, envelope, parsed.status, parsed.callout)) {
+    deps.events.emitStage(accountId, {
+      messageId: envelope.messageId,
+      ticker: null,
+      stage: 'done',
+    });
+    return null;
+  }
+
+  const futuresStub = stubFuturesDecisionReason(account, envelope);
+  if (futuresStub !== null && parsed.status === 'callout' && parsed.callout) {
+    return finalize(accountId, deps, {
+      ...base,
+      kind: needsApproval ? 'pending_approval' : 'risk_rejected',
+      code: 'futures_not_enabled',
+      reason: futuresStub,
+      ticker: parsed.callout.ticker,
+      action: parsed.callout.action,
+    });
   }
 
   if (parsed.status === 'missed') {

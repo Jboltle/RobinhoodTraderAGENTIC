@@ -142,6 +142,21 @@ export const config = {
   alpacaPaper: env.ALPACA_PAPER === undefined || env.ALPACA_PAPER === '' ? true : env.ALPACA_PAPER !== 'false',
   /** When set, only this dashboard sign-in may provision the shared Alpaca paper account. */
   alpacaOwnerEmail: env.ALPACA_OWNER_EMAIL?.trim() || null,
+  /**
+   * Discord author ids for futures-only callers (Stormzy, Mitro, …). Messages
+   * from these authors fan out only to accounts with expansion=futures.
+   */
+  futuresCallerIds: env.FUTURES_CALLER_IDS?.trim() ?? '',
+  /**
+   * Optional dedicated Alpaca key pair for the futures expansion; when absent,
+   * the main ALPACA_* keys are used (same brokerage login, separate account row).
+   */
+  alpacaFuturesApiKey: env.ALPACA_FUTURES_API_KEY?.trim() || null,
+  alpacaFuturesApiSecret: env.ALPACA_FUTURES_API_SECRET?.trim() || null,
+  alpacaFuturesPaper:
+    env.ALPACA_FUTURES_PAPER === undefined || env.ALPACA_FUTURES_PAPER === ''
+      ? true
+      : env.ALPACA_FUTURES_PAPER !== 'false',
 
   // ---- Fill read-back ----------------------------------------------------------
   /**

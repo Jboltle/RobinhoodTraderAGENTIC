@@ -96,6 +96,7 @@ export const firstAccountId = (userId: string): string => `account-of-${userId}`
 export const fakeAccount = (id: string, userId: string = `owner-of-${id}`): AccountRow => ({
   id,
   userId,
+  expansion: 'options',
   adapter: 'robinhood',
   institution: 'robinhood',
   externalAccountId: null,
@@ -109,6 +110,7 @@ export const fakeAccount = (id: string, userId: string = `owner-of-${id}`): Acco
 export const fakeSnapTradeAccount = (id: string, userId: string): AccountRow => ({
   id,
   userId,
+  expansion: 'options',
   adapter: 'snaptrade',
   institution: 'alpaca-paper',
   externalAccountId: `external-${id}`,
@@ -121,6 +123,7 @@ export const fakeSnapTradeAccount = (id: string, userId: string): AccountRow => 
 export const fakeAlpacaPaperAccount = (id: string, userId: string): AccountRow => ({
   id,
   userId,
+  expansion: 'options',
   adapter: 'alpaca',
   institution: 'alpaca-paper',
   externalAccountId: `alpaca-${id}`,

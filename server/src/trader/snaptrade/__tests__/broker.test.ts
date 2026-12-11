@@ -540,10 +540,7 @@ describe('SnapTradeBroker reads', () => {
       await expect(broker.confirmInstrument({ ...SPY_CALL, strike: 0 })).rejects.toBeInstanceOf(
         SymbolNotFoundError
       );
-      // SPX and SPXW share dates and strikes; the ticker alone does not say which.
-      await expect(broker.confirmInstrument({ ...SPY_CALL, symbol: 'SPX' })).rejects.toBeInstanceOf(
-        SymbolNotFoundError
-      );
+      await expect(broker.confirmInstrument({ ...SPY_CALL, symbol: 'SPX' })).resolves.toBeUndefined();
       expect(calls).toStrictEqual([]);
     });
   });
@@ -666,7 +663,7 @@ describe('SnapTradeBroker writes', () => {
       const { broker, calls } = fake({ optionOrder: optionOrderPlaced() });
 
       await expect(
-        broker.placeOrder(orderRequest({ instrument: { ...SPY_CALL, symbol: 'SPX' } }))
+        broker.placeOrder(orderRequest({ instrument: { ...SPY_CALL, symbol: 'NDX' } }))
       ).rejects.toBeInstanceOf(SymbolNotFoundError);
       await expect(
         broker.placeOrder(orderRequest({ instrument: { ...SPY_CALL, expiration: 'tomorrow' } }))

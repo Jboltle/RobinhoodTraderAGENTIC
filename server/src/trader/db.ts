@@ -425,6 +425,15 @@ export interface TraderDb {
     settingsFromAccountId: string,
     ids: { readonly externalAccountId: string; readonly accountNumber: string }
   ): Promise<AccountRow>;
+  /**
+   * Attach a futures expansion account (Alpaca paper or live keys), copying
+   * settings from `settingsFromAccountId`. Idempotent on the logical external id.
+   */
+  ensureFuturesTradingAccount(
+    userId: string,
+    settingsFromAccountId: string,
+    ids: { readonly externalAccountId: string; readonly accountNumber: string; readonly isPaper: boolean }
+  ): Promise<AccountRow>;
   /** Start a session for `token` (only its hash is stored), ending at `expiresAt`. */
   createSession(userId: string, token: string, expiresAt: Date): Promise<void>;
   /** End the session for `token`, if it exists. */
@@ -1225,6 +1234,69 @@ class DrizzleTraderDb implements TraderDb {
     });
   }
 
+  async ensureFuturesTradingAccount(
+    userId: string,
+    settingsFromAccountId: string,
+    ids: { readonly externalAccountId: string; readonly accountNumber: string; readonly isPaper: boolean }
+  ): Promise<AccountRow> {
+    return this.db.transaction(async (tx) => {
+      const [template] = await tx
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.id, settingsFromAccountId), eq(accounts.userId, userId)));
+      if (!template) {
+        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
+      }
+      const {
+        id: _id,
+        credentials: _credentials,
+        disconnectedAt: _disconnectedAt,
+        createdAt: _createdAt,
+        updatedAt: _updatedAt,
+        ...settings
+      } = template;
+
+      const logicalExternalId = `${ids.externalAccountId}:futures`;
+      const institution = ids.isPaper ? 'alpaca-futures-paper' : 'alpaca-futures';
+      const labelBase = ids.isPaper ? 'Futures Paper' : 'Futures';
+      const label =
+        ids.accountNumber === '' ? labelBase : `${labelBase} · ${ids.accountNumber}`;
+
+      const [written] = await tx
+        .insert(accounts)
+        .values({
+          ...settings,
+          userId,
+          adapter: ALPACA_ADAPTER,
+          expansion: 'futures',
+          institution,
+          externalAccountId: logicalExternalId,
+          label,
+          isPaper: ids.isPaper,
+          needsReconnect: false,
+          adapterData: { brokerageAccountId: ids.externalAccountId },
+          executionMode: settings.executionMode,
+          credentials: null,
+          disconnectedAt: null,
+        })
+        .onConflictDoUpdate({
+          target: [accounts.userId, accounts.adapter, accounts.externalAccountId],
+          set: {
+            expansion: 'futures',
+            institution,
+            label,
+            isPaper: ids.isPaper,
+            needsReconnect: false,
+            adapterData: { brokerageAccountId: ids.externalAccountId },
+            disconnectedAt: null,
+          },
+        })
+        .returning(accountColumns);
+      if (!written) throw new Error('futures account upsert returned no row');
+      return toAccount(written);
+    });
+  }
+
   async createSession(userId: string, token: string, expiresAt: Date): Promise<void> {
     // A new sign-in is also when the user's expired sessions are cleared out.
     await this.db
@@ -1320,7 +1392,16 @@ const SnapTradeAdapterDataSchema = z.object({
 /** The columns an AccountRow is read from. */
 export type AccountIdentityRecord = Pick<
   AccountRecord,
-  'id' | 'userId' | 'adapter' | 'institution' | 'externalAccountId' | 'label' | 'isPaper' | 'needsReconnect' | 'adapterData'
+  | 'id'
+  | 'userId'
+  | 'adapter'
+  | 'expansion'
+  | 'institution'
+  | 'externalAccountId'
+  | 'label'
+  | 'isPaper'
+  | 'needsReconnect'
+  | 'adapterData'
 >;
 
 /** Account ids already reported unreadable, so a row read on every request is logged once per process. */
@@ -1357,6 +1438,7 @@ function toAccount(row: AccountIdentityRecord): AccountRow {
   const identity = {
     id: row.id,
     userId: row.userId,
+    expansion: row.expansion ?? 'options',
     institution: row.institution,
     externalAccountId: row.externalAccountId,
     label: row.label,

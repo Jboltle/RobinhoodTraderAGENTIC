@@ -75,6 +75,16 @@ describe('readPatterns — caller formats', () => {
 });
 
 describe('readPatterns — the tradable contract', () => {
+  it('reads Shyamal-style lowercase SPX at-price entries', () => {
+    expect(read('spx 7430C 12/3 @ 3.0')).toMatchObject({
+      read: 'BUY',
+      pattern: 'contract_at_price',
+      ticker: 'SPX',
+      option: { optionType: 'call', strike: 7430, expiration: '2026-12-03' },
+      limitPrice: 3,
+    });
+  });
+
   it("takes Waxui's contract, date and Avg. entry price", () => {
     expect(read('**LOTTO** SPX here 10/02 7735C Avg. 5.00')).toMatchObject({
       ticker: 'SPX',

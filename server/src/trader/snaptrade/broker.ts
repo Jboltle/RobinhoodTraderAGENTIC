@@ -37,7 +37,7 @@ import type {
 import { createLogger } from '../../shared/logger.js';
 import { OPTION_TYPES, type OrderSide } from '../../shared/types.js';
 import { BrokerUnavailableError, SymbolNotFoundError } from '../broker/errors.js';
-import { occSymbol, parseOccSymbol, roundPremiumToTick } from '../broker/instrument.js';
+import { occSymbol, occSymbolForOrder, parseOccSymbol, roundPremiumToTick } from '../broker/instrument.js';
 import type {
   Broker,
   BrokerAccount,
@@ -464,13 +464,14 @@ function optionContract(occ: string | undefined, fields: ContractFields): Option
 /** The OCC symbol an order for the contract is sent under. */
 function orderSymbol(contract: OptionInstrument): string {
   const ticker = contract.symbol.toUpperCase();
-  if (MULTI_ROOT_UNDERLYINGS.has(ticker)) {
+  // ponytail: SPX 0DTE is sent under SPXW; monthlies on SPX need a disambiguation field later.
+  if (MULTI_ROOT_UNDERLYINGS.has(ticker) && ticker !== 'SPX') {
     throw new SymbolNotFoundError(
       `${ticker} options are listed under more than one OCC root; this adapter cannot tell which the order means`
     );
   }
   try {
-    return occSymbol(contract);
+    return occSymbolForOrder(contract);
   } catch (err) {
     throw new SymbolNotFoundError(err instanceof Error ? err.message : String(err));
   }
