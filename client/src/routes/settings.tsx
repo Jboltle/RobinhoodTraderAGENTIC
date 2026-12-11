@@ -325,6 +325,32 @@ function SettingsForm({
         <NumberField label="Per-ticker cooldown (seconds)" value={form.cooldownSeconds} onChange={(v) => set('cooldownSeconds', v)} placeholder={ph('cooldownSeconds')} min={0} step={1} />
       </FormSection>
 
+      <FormSection title="Daily loss limit">
+        <p className="-mt-2 text-xs leading-relaxed text-ink-400">
+          Once today&apos;s realized loss reaches either limit, this account opens no new
+          positions until tomorrow. Exits, targets and Max Loss keep running. The percent is
+          of the buying power the account had at its first entry of the day. Losses count
+          when a position is sold, not while it is open. Blank is off.
+        </p>
+        <NumberField
+          label="Daily loss limit (%)"
+          value={form.maxDailyLossPct ?? undefined}
+          onChange={(v) => set('maxDailyLossPct', v === 0 ? null : v ?? null)}
+          placeholder={defaults?.maxDailyLossPct == null ? 'off' : ph('maxDailyLossPct')}
+          min={0}
+          max={100}
+          step={0.5}
+        />
+        <NumberField
+          label="Daily loss limit ($)"
+          value={form.maxDailyLossUsd ?? undefined}
+          onChange={(v) => set('maxDailyLossUsd', v === 0 ? null : v ?? null)}
+          placeholder={defaults?.maxDailyLossUsd == null ? 'off' : ph('maxDailyLossUsd')}
+          min={0}
+          step={50}
+        />
+      </FormSection>
+
       <FormSection title="Exits">
         <p className="-mt-2 text-xs leading-relaxed text-ink-400">
           Copy the caller&apos;s trims, or sell your own targets. A caller&apos;s full close still

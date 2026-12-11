@@ -16,7 +16,7 @@ import {
 import { brokerStops } from './brokerStops.js';
 import type { TraderDb } from './db.js';
 import type { TraderEvents } from './events.js';
-import { allocateFifo, sameOption, type OpenOptionLot } from './lots.js';
+import { allocateFifo, liveLots, sameOption, type OpenOptionLot } from './lots.js';
 import { submitOrder } from './pipeline/execute.js';
 import { isRegularUsTradingHours } from './pipeline/riskFilter.js';
 import { BrokerUnavailableError, BrokerWritesDisabledError } from './broker/errors.js';
@@ -326,7 +326,8 @@ async function scanMeteredAccount(
   }
 
   const lotsByContract = new Map<string, OpenOptionLot[]>();
-  for (const lot of await deps.db.listOpenOptionLots(accountId)) {
+  // An expired lot is not a position any more: pricing it only burns quote calls.
+  for (const lot of liveLots(await deps.db.listOpenOptionLots(accountId), now)) {
     if (!(lot.entryPrice > 0)) continue;
     const key = instrumentKey(instrumentOf({ symbol: lot.symbol, assetType: 'option', option: lot.option }));
     lotsByContract.set(key, [...(lotsByContract.get(key) ?? []), lot]);
@@ -533,12 +534,50 @@ async function considerPosition(args: ConsiderArgs): Promise<void> {
       return;
     }
     flattening.delete(inflight);
-    log.warn('max-loss flatten failed', {
+    const error = err instanceof Error ? err.message : String(err);
+    // The reason goes in the message itself: the log viewer shows the message,
+    // and a stop that keeps failing has to be readable at a glance.
+    log.warn(`max-loss flatten failed: ${args.symbol} ${key}: ${error}`, {
       accountId,
       key,
-      error: err instanceof Error ? err.message : String(err),
+      error,
     });
+    await reportFlattenFailure(args, error).catch((reportErr: unknown) =>
+      log.warn('could not record the failed max-loss close', {
+        accountId,
+        key,
+        error: reportErr instanceof Error ? reportErr.message : String(reportErr),
+      })
+    );
   }
+}
+
+/**
+ * A failed close is retried every sweep, but it used to leave no trace outside
+ * the process log: the dashboard showed nothing while a losing position sat
+ * unprotected. The first failure, and then one every FLATTEN_RETRY_MS while it
+ * keeps failing, is recorded as an execution_failed row with the broker's
+ * reason, so it shows on the feed and in the trades table.
+ */
+async function reportFlattenFailure(args: ConsiderArgs, error: string): Promise<void> {
+  // Kept beside the in-flight closes, under a prefix the prune never matches.
+  const reportedKey = `failure-reported:${args.accountId}:${args.key}`;
+  const nowMs = args.now.getTime();
+  const last = args.flattening.get(reportedKey);
+  if (last !== undefined && nowMs - last < FLATTEN_RETRY_MS) return;
+  args.flattening.set(reportedKey, nowMs);
+  const decision: Decision = {
+    at: args.now.toISOString(),
+    messageId: `max-loss-failed:${args.ownerUserId}:${args.key}:${nowMs}`,
+    kind: 'execution_failed',
+    code: 'execution_error',
+    reason: `Max Loss could not close ${args.symbol}: ${error}. Retrying every sweep.`,
+    ticker: args.symbol,
+    action: 'sell',
+    order: null,
+  };
+  await args.deps.db.recordDecision(args.accountId, decision);
+  args.deps.events.emitDecision(args.accountId, decision);
 }
 
 export function lossEnabled(maxLossPct: number | null, maxLossUsd: number | null): boolean {

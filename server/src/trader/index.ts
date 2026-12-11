@@ -1,6 +1,6 @@
 import { assertConfigValid, config } from '../shared/config.js';
 import { createLogger, errorFields } from '../shared/logger.js';
-import { createTraderDb } from './db.js';
+import { createTraderDb, ensureTraderSchema } from './db.js';
 import { TraderEvents } from './events.js';
 import { JevCalloutDecider } from './pipeline/decide.js';
 import { JevClient } from './pipeline/jev.js';
@@ -24,6 +24,8 @@ const log = createLogger('trader');
 async function main(): Promise<void> {
   assertConfigValid();
 
+  // Additive columns this code reads (db/startupSchema.ts), before any read.
+  await ensureTraderSchema();
   const db = createTraderDb();
   const events = new TraderEvents();
   const alpacaClient = createAlpaca({

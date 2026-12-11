@@ -73,7 +73,9 @@ import {
   trades,
   users,
 } from './db/schema.js';
-import { openOptionLots, type OpenOptionLot } from './lots.js';
+import { realizedOptionPnl } from './dailyLoss.js';
+import { applyStartupSchema } from './db/startupSchema.js';
+import { openOptionLots, type LotRow, type OpenOptionLot } from './lots.js';
 import { decryptTokens, encryptTokens } from './robinhood/tokenCrypto.js';
 import type { RecapParse, RecapParseStatus } from './recaps/parser.js';
 import type { PersistedState } from './robinhood/types.js';
@@ -266,6 +268,8 @@ export interface TraderDb {
   listDecisions(accountId: string, limit: number): Promise<Decision[]>;
   /** Filled option buys this account still holds, minus the sells that name them. */
   listOpenOptionLots(accountId: string): Promise<OpenOptionLot[]>;
+  /** Realized option P&L on sells filled since `since`, from the lot ledger. Negative is a loss. */
+  realizedOptionPnlSince(accountId: string, since: Date): Promise<number>;
   recordDecision(accountId: string, decision: Decision): Promise<void>;
   /**
    * Move a pending-approval row to its post-approval state, in place.
@@ -451,6 +455,31 @@ const MESSAGES_CHANNEL = 'messages_captured';
 /** How long the startup probe gets to come back before notifications are written off. */
 const LISTEN_PROBE_TIMEOUT_MS = 5000;
 
+function connect(options: { max?: number } = {}): postgres.Sql {
+  const { hostname } = new URL(config.supabaseDbUrl);
+  const plaintext =
+    /^(localhost|127\.0\.0\.1|host\.docker\.internal)$/i.test(hostname) ||
+    hostname.endsWith('.railway.internal');
+  return postgres(config.supabaseDbUrl, {
+    prepare: false,
+    ssl: plaintext ? false : 'require',
+    // Pooler startups can omit public; unqualified "accounts" then
+    // fails as relation-not-exist and Drizzle reports only the SQL.
+    connection: { options: '-c search_path=public' },
+    ...options,
+  });
+}
+
+/** Apply the additive schema changes in db/startupSchema.ts, on a short-lived connection. */
+export async function ensureTraderSchema(): Promise<void> {
+  const client = connect({ max: 1 });
+  try {
+    await applyStartupSchema(client);
+  } finally {
+    await client.end({ timeout: 5 });
+  }
+}
+
 export function createTraderDb(): TraderDb {
   // prepare: false keeps the connection usable behind a transaction-mode
   // pooler, should one ever sit in front of the database.
@@ -459,17 +488,7 @@ export function createTraderDb(): TraderDb {
   // TLS stays off for local Postgres, which has none, and on Railway's private
   // network, which WireGuard already encrypts. (The Bun-era leak that first
   // forced this is in docs/reports/2026-10-20-bun-tls-upgrade-leak.md.)
-  const { hostname } = new URL(config.supabaseDbUrl);
-  const plaintext =
-    /^(localhost|127\.0\.0\.1|host\.docker\.internal)$/i.test(hostname) ||
-    hostname.endsWith('.railway.internal');
-  const client = postgres(config.supabaseDbUrl, {
-    prepare: false,
-    ssl: plaintext ? false : 'require',
-    // Pooler startups can omit public; unqualified "accounts" then
-    // fails as relation-not-exist and Drizzle reports only the SQL.
-    connection: { options: '-c search_path=public' },
-  });
+  const client = connect();
   return new DrizzleTraderDb(drizzle(client), client);
 }
 
@@ -502,6 +521,14 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async listOpenOptionLots(accountId: string): Promise<ReturnType<typeof openOptionLots>> {
+    return openOptionLots(await this.lotRows(accountId));
+  }
+
+  async realizedOptionPnlSince(accountId: string, since: Date): Promise<number> {
+    return realizedOptionPnl(await this.lotRows(accountId), since);
+  }
+
+  private async lotRows(accountId: string): Promise<LotRow[]> {
     const rows = await this.db
       .select({
         id: trades.id,
@@ -514,16 +541,14 @@ class DrizzleTraderDb implements TraderDb {
       .from(trades)
       .leftJoin(messages, eq(messages.id, trades.messageId))
       .where(eq(trades.accountId, accountId));
-    return openOptionLots(
-      rows.map((row) => ({
-        id: row.id,
-        messageId: row.messageId,
-        action: row.action,
-        authorId: row.authorId,
-        at: row.at.toISOString(),
-        order: row.order,
-      }))
-    );
+    return rows.map((row) => ({
+      id: row.id,
+      messageId: row.messageId,
+      action: row.action,
+      authorId: row.authorId,
+      at: row.at.toISOString(),
+      order: row.order,
+    }));
   }
 
   async listDecisions(accountId: string, limit: number): Promise<Decision[]> {
@@ -1484,6 +1509,8 @@ function toSettings(row: AccountRecord): ResolvedTradeSettings {
     followedCallerIds: row.followedCallerIds,
     maxLossPct: row.maxLossPct,
     maxLossUsd: row.maxLossUsd,
+    maxDailyLossPct: row.maxDailyLossPct,
+    maxDailyLossUsd: row.maxDailyLossUsd,
     exitMode: row.exitMode,
     trimLevels: row.trimLevels,
   };

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { allocateFifo, contractsAtLevel, entryMismatch, heldByLot, openOptionLots, stopTrigger, type LotRow } from '../lots.js';
+import { allocateFifo, contractsAtLevel, entryMismatch, heldByLot, liveLots, lotExpired, openOptionLots, stopTrigger, type LotRow } from '../lots.js';
 import type { SubmittedOrder } from '../../shared/types.js';
 import type { BrokerPosition } from '../broker/types.js';
 
@@ -132,5 +132,19 @@ describe('heldByLot', () => {
     expect(heldQty()).toEqual({ old: 0, new: 0 });
     expect(heldQty(position(5, 708))).toEqual({ old: 0, new: 0 });
     expect(heldQty(position(0))).toEqual({ old: 0, new: 0 });
+  });
+});
+
+describe('lotExpired', () => {
+  const lot = { option: { optionType: 'put' as const, strike: 737, expiration: '2026-12-01' } };
+
+  it('is live through its expiration day in New York', () => {
+    // 23:30 ET on the expiration day is already Dec 2 in UTC.
+    expect(lotExpired(lot, new Date('2026-12-02T04:30:00.000Z'))).toBe(false);
+  });
+
+  it('is expired from the next New York day', () => {
+    expect(lotExpired(lot, new Date('2026-12-02T14:30:00.000Z'))).toBe(true);
+    expect(liveLots([lot], new Date('2026-12-02T14:30:00.000Z'))).toEqual([]);
   });
 });

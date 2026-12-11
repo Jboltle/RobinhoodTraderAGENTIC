@@ -340,7 +340,7 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
       const reachedGuard = vi.spyOn(brokers.for(other).broker, 'placeOrder');
 
       await sweepMaxLoss(
-        { db, brokers, quotes, events, enqueue: (_accountId, run) => run(), now: () => REGULAR_HOURS },
+        { db, brokers, quotes, events, enqueue: (_accountId, run) => run(), now: () => ON_EXPIRATION_DAY },
         new Map()
       );
 
@@ -357,7 +357,7 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
     it('the own-target ladder sells the paper level and never reads the other', async () => {
       const { db, events, brokers, quotes, behind } = worldWithOpenLots(other, LADDER, { optionMark: WINNING_MARK });
 
-      expect(await sweepLadders({ db, brokers, quotes, events, executionMode: PAPER_ONLY })).toBe(1);
+      expect(await sweepLadders({ now: () => ON_EXPIRATION_DAY, db, brokers, quotes, events, executionMode: PAPER_ONLY })).toBe(1);
 
       expect(placedOrders(behind(PAPER), 'option')).toMatchObject([{ side: 'sell', type: 'limit' }]);
       expect(writes(behind(other))).toBe(0);
@@ -443,7 +443,7 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
     it('the own-target ladder: no sell is placed or recorded for the other account', async () => {
       const { db, events, brokers, quotes, behind } = worldWithOpenLots(other, LADDER, { optionMark: WINNING_MARK });
 
-      expect(await sweepLadders({ db, brokers, quotes, events, executionMode: 'immediate' })).toBe(1);
+      expect(await sweepLadders({ now: () => ON_EXPIRATION_DAY, db, brokers, quotes, events, executionMode: 'immediate' })).toBe(1);
 
       expect(placedOrders(behind(PAPER), 'option')).toHaveLength(1);
       expect(writes(behind(other))).toBe(0);
@@ -504,7 +504,7 @@ describe('the modes that hold every account alike', () => {
       const { db, events, brokers, quotes, behind } = worldWithOpenLots(other, LADDER, { optionMark: WINNING_MARK });
       const listed = vi.spyOn(db, 'listConnectedAccounts');
 
-      expect(await sweepLadders({ db, brokers, quotes, events, executionMode })).toBe(0);
+      expect(await sweepLadders({ now: () => ON_EXPIRATION_DAY, db, brokers, quotes, events, executionMode })).toBe(0);
 
       expect(listed).not.toHaveBeenCalled();
       expect(writes(behind(PAPER)) + writes(behind(other))).toBe(0);
