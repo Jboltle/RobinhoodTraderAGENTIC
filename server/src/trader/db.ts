@@ -290,6 +290,8 @@ export interface TraderDb {
 
   /** Accounts with a connection of record — the pipeline's fan-out set. */
   listConnectedAccounts(): Promise<AccountRow[]>;
+  /** The broker refused the account's login: out of trading until its credentials are saved again. */
+  markNeedsReconnect(accountId: string): Promise<void>;
   /**
    * Every account's placed orders since `since` whose broker state is not yet
    * terminal: the fill monitor's work list. Cross-account by design (one sweep
@@ -677,7 +679,7 @@ class DrizzleTraderDb implements TraderDb {
     const blob = encryptTokens(JSON.stringify(state), config.rhTokensVaultKey);
     const saved = await this.db
       .update(accounts)
-      .set({ credentials: blob.toString('base64'), disconnectedAt: null })
+      .set({ credentials: blob.toString('base64'), disconnectedAt: null, needsReconnect: false })
       .where(eq(accounts.id, accountId))
       .returning({ id: accounts.id });
     // A refreshed token that reaches no row is lost, and Robinhood has already
@@ -690,6 +692,10 @@ class DrizzleTraderDb implements TraderDb {
       .update(accounts)
       .set({ credentials: null, disconnectedAt: new Date() })
       .where(eq(accounts.id, accountId));
+  }
+
+  async markNeedsReconnect(accountId: string): Promise<void> {
+    await this.db.update(accounts).set({ needsReconnect: true }).where(eq(accounts.id, accountId));
   }
 
   async listConnectedAccounts(): Promise<AccountRow[]> {
@@ -1277,14 +1283,16 @@ const DIRECT_ROBINHOOD_ACCOUNT = {
 
 const ALPACA_ADAPTER = 'alpaca';
 
+/** Adapters reached by the deployment's own key, so their accounts store no credentials. */
+const ADAPTERS_WITHOUT_STORED_CREDENTIALS: AccountRecord['adapter'][] = [ALPACA_ADAPTER];
+
 /**
  * Whether an account has a connection of record: what the account list shows
- * and what the pipeline fans out over. An Alpaca account stores no
- * credentials (the deployment's key reaches it), so it is connected until it
- * is marked disconnected or needing reconnect. Every other account is
- * connected while it has stored credentials.
+ * and what the pipeline fans out over. One rule for every adapter: not
+ * disconnected, not refused by its broker (needs reconnect), and holding
+ * credentials unless its adapter stores none.
  */
-const CONNECTED = sql<boolean>`case when ${accounts.adapter} = ${ALPACA_ADAPTER} then ${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} else ${accounts.credentials} is not null end`;
+const CONNECTED = sql<boolean>`(${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} and (${accounts.credentials} is not null or ${inArray(accounts.adapter, ADAPTERS_WITHOUT_STORED_CREDENTIALS)}))`;
 
 /**
  * Every accounts column except the credentials: what a settings read and an

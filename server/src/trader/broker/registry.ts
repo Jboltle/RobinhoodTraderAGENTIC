@@ -9,9 +9,9 @@
 import { createLogger } from '../../shared/logger.js';
 import type { TradeExecutionMode } from '../../shared/types.js';
 import type { TraderDb } from '../db.js';
-import { BrokerUnavailableError } from './errors.js';
+import { BrokerAuthRefusedError, BrokerUnavailableError } from './errors.js';
 import { executionModeFor, type AccountExecutionMode } from './paperAccount.js';
-import type { AccountRow, BrokerAdapter, UserBroker } from './types.js';
+import type { AccountRow, Broker, BrokerAdapter, UserBroker } from './types.js';
 import { guardWrites } from './writeGuard.js';
 
 const log = createLogger('trader:brokers');
@@ -26,9 +26,13 @@ export interface McpRegistry {
   drop(accountId: string): void;
 }
 
+/** Persists that an account's login was refused, so it stops being traded until reconnected. */
+export type MarkNeedsReconnect = (account: AccountRow) => Promise<void>;
+
 export function createMcpRegistry(
   adapters: readonly BrokerAdapter[],
-  executionMode: TradeExecutionMode
+  executionMode: TradeExecutionMode,
+  markNeedsReconnect?: MarkNeedsReconnect
 ): McpRegistry {
   // ponytail: unbounded — one entry per account that has ever traded this
   // process lifetime, each holding an open MCP transport. Fine at invite-only
@@ -54,9 +58,12 @@ export function createMcpRegistry(
         // it: everything downstream holds the guarded Broker, and its identity
         // stays stable per session.
         const opened = adapter.open(account);
+        const watched = markNeedsReconnect
+          ? flagRefusedLogin(opened.broker, account, markNeedsReconnect)
+          : opened.broker;
         broker = {
           session: opened.session,
-          broker: guardWrites(opened.broker, mode),
+          broker: guardWrites(watched, mode),
           quotesOptions: adapter.quotesOptions,
         };
         brokers.set(account.id, broker);
@@ -67,6 +74,40 @@ export function createMcpRegistry(
     supports: (account: AccountRow) => adapters.some((candidate) => candidate.id === account.adapter),
     existing: (accountId: string) => brokers.get(accountId),
     drop: (accountId: string) => void brokers.delete(accountId),
+  };
+}
+
+/**
+ * Whichever adapter refused the login, the account is marked once per call
+ * that finds it refused, then the error goes on to the caller unchanged.
+ * Spelled out like guardWrites: a method added to the port fails to compile
+ * here until it is watched too.
+ */
+function flagRefusedLogin(broker: Broker, account: AccountRow, mark: MarkNeedsReconnect): Broker {
+  const watch = <T>(call: () => Promise<T>): Promise<T> =>
+    call().catch((err: unknown) => {
+      if (err instanceof BrokerAuthRefusedError) {
+        log.warn('broker refused the login: account marked needing reconnect', {
+          accountId: account.id,
+          adapter: account.adapter,
+        });
+        mark(account).catch((markErr: unknown) =>
+          log.error('could not mark account needing reconnect', {
+            accountId: account.id,
+            error: (markErr as Error).message,
+          })
+        );
+      }
+      throw err;
+    });
+  return {
+    getAccount: () => watch(() => broker.getAccount()),
+    getMark: (instrument) => watch(() => broker.getMark(instrument)),
+    confirmInstrument: (instrument) => watch(() => broker.confirmInstrument(instrument)),
+    getPositions: (kind) => watch(() => broker.getPositions(kind)),
+    getOrders: (orderId) => watch(() => broker.getOrders(orderId)),
+    placeOrder: (order) => watch(() => broker.placeOrder(order)),
+    cancelOrder: (orderId) => watch(() => broker.cancelOrder(orderId)),
   };
 }
 

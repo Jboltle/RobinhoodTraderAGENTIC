@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { BrokerAuthRefusedError, BrokerUnavailableError } from '../../broker/errors.js';
 import { AlpacaBroker } from '../broker.js';
-import type { AlpacaAccount, AlpacaHttpClient } from '../client.js';
+import { AlpacaHttpError, type AlpacaAccount, type AlpacaHttpClient } from '../client.js';
 
 function brokerWith(account: Partial<AlpacaAccount>): AlpacaBroker {
   const client: AlpacaHttpClient = {
@@ -36,5 +37,23 @@ describe('AlpacaBroker.getAccount', () => {
   it('reports zero, not an error, when the account is on margin from shares bought elsewhere', async () => {
     const broker = brokerWith({ cash: '-17648.24', buying_power: '120000' });
     expect((await broker.getAccount()).buyingPowerUsd).toBe(0);
+  });
+});
+
+describe('AlpacaBroker login failures', () => {
+  const failingWith = (status: number): AlpacaBroker => {
+    const broker = brokerWith({});
+    vi.mocked(broker['client'].getAccount).mockRejectedValue(new AlpacaHttpError(status, 'denied'));
+    return broker;
+  };
+
+  it('reads a 401 as the key being refused', async () => {
+    await expect(failingWith(401).getAccount()).rejects.toBeInstanceOf(BrokerAuthRefusedError);
+  });
+
+  it('does not read a 403 as a refused login: Alpaca also answers it for buying power', async () => {
+    const err = await failingWith(403).getAccount().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(BrokerUnavailableError);
+    expect(err).not.toBeInstanceOf(BrokerAuthRefusedError);
   });
 });

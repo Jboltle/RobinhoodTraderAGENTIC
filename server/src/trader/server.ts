@@ -946,13 +946,16 @@ interface ConnectionOfRecord {
 /**
  * An account's connection of record, by its adapter's own rule.
  *
- * A Robinhood account is its stored tokens. An Alpaca account stores none (the
- * deployment's key reaches it): it is connected exactly when the account list
- * says so (not disconnected, not needing reconnect), which reads as `valid`.
+ * Whatever the adapter, an account its broker refused (needs reconnect) is
+ * not connected. Past that, a Robinhood account is its stored tokens. An
+ * Alpaca account stores none (the deployment's key reaches it): it is
+ * connected exactly when the account list says so (not disconnected), which
+ * reads as `valid`.
  * ponytail: lists every connected account to test one, as the checks below
  * do. Upgrade path: a per-account existence query.
  */
 async function readConnection(deps: ServerDeps, account: AccountRow): Promise<ConnectionOfRecord> {
+  if (account.needsReconnect) return { state: 'missing', account };
   if (account.adapter === 'alpaca') {
     const listed = (await deps.db.listConnectedAccounts()).find((candidate) => candidate.id === account.id);
     return listed === undefined ? { state: 'missing', account } : { state: 'valid', account: listed };

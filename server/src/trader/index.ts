@@ -33,7 +33,9 @@ async function main(): Promise<void> {
     apiSecret: config.alpacaApiSecret,
     paper: config.alpacaPaper,
   });
-  const brokers = createMcpRegistry(deployedAdapters(db, alpacaClient), config.tradeExecutionMode);
+  const brokers = createMcpRegistry(deployedAdapters(db, alpacaClient), config.tradeExecutionMode, (account) =>
+    db.markNeedsReconnect(account.id)
+  );
   const quotes = createQuoteSource({ db, brokers });
   const expansions = createExpansionRegistry();
 

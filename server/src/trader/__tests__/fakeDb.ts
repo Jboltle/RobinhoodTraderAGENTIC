@@ -224,9 +224,9 @@ export function createFakeDb(): FakeDb {
   };
   // Mirrors CONNECTED in db.ts: an Alpaca account stores no credentials.
   const isConnected = (account: AccountRow): boolean =>
-    account.adapter === 'alpaca'
-      ? !disconnected.has(account.id) && !account.needsReconnect
-      : brokerTokens.has(account.id);
+    !disconnected.has(account.id) &&
+    !account.needsReconnect &&
+    (account.adapter === 'alpaca' || brokerTokens.has(account.id));
   const feedRows = (limit: number): FakeMessageRow[] =>
     [...messages.values()]
       .filter((row) => row.disposition !== null && row.disposition !== 'recap')
@@ -397,6 +397,8 @@ export function createFakeDb(): FakeDb {
     async saveBrokerTokens(accountId, state) {
       brokerTokens.set(accountId, state);
       disconnected.delete(accountId);
+      const account = accounts.get(accountId);
+      if (account?.needsReconnect) accounts.set(accountId, { ...account, needsReconnect: false });
       record('saveBrokerTokens', accountId, undefined);
     },
     async deleteBrokerTokens(accountId) {
@@ -407,6 +409,10 @@ export function createFakeDb(): FakeDb {
 
     // ---- Shared --------------------------------------------------------------
 
+    async markNeedsReconnect(accountId) {
+      const account = accounts.get(accountId);
+      if (account) accounts.set(accountId, { ...account, needsReconnect: true });
+    },
     async listConnectedAccounts() {
       // Tokens seeded for an account nobody registered still make it one.
       for (const accountId of brokerTokens.keys()) ensureAccount(accountId);
