@@ -12,12 +12,13 @@
  * Sharing the trader's port means the one keep-alive ping on /health also
  * keeps the Gateway alive.
  *
- * Failure is deliberately all-or-nothing: if either child exits, the whole tree
- * goes down with a non-zero code. A process still answering /health while its
- * Gateway socket is dead is the exact silent failure this file exists to
- * prevent, so the honest signal is to stop answering. The platform restarts us,
- * the Listener resumes capturing, and the trader's poller drains whatever
- * accumulated in the messages table during the gap.
+ * If the trader exits, the whole tree goes down with a non-zero code and the
+ * platform restarts us. If only the Listener exits, the trader stays up: it
+ * still owns exits, Max Loss and the dashboard, and a Listener that cannot log
+ * in (a revoked Discord token) would otherwise crash-loop the whole service
+ * until the platform gives up. The Listener is restarted with backoff and every
+ * exit is logged as an error, so a dead Gateway is loud, not silent; the
+ * trader's poller drains whatever it captures once it is back.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -36,6 +37,8 @@ const KEEP_ALIVE_INTERVAL_MS = 10 * 60 * 1000;
  *  allows 30s after SIGTERM, so this leaves plenty of room. */
 const SHUTDOWN_GRACE_MS = 5_000;
 const SHUTDOWN_POLL_MS = 50;
+const LISTENER_RESTART_MIN_MS = 5_000;
+const LISTENER_RESTART_MAX_MS = 5 * 60 * 1000;
 
 const children = new Map<string, ChildProcess>();
 let shuttingDown = false;
@@ -58,11 +61,9 @@ async function main(): Promise<void> {
   // the venv's interpreter directly.
   const venvPython = resolve('listener', '.venv', 'bin', 'python');
   const useVenv = process.env.NODE_ENV === 'production' && existsSync(venvPython);
-  start(
-    'listener',
+  superviseListener(
     useVenv ? venvPython : 'uv',
-    useVenv ? ['-m', 'listener'] : ['run', 'python', '-m', 'listener'],
-    { cwd: 'listener' }
+    useVenv ? ['-m', 'listener'] : ['run', 'python', '-m', 'listener']
   );
   startKeepAlive();
 
@@ -101,32 +102,56 @@ function startKeepAlive(): void {
   }, KEEP_ALIVE_INTERVAL_MS);
 }
 
+/**
+ * Runs the Listener and restarts it whenever it exits, waiting longer after
+ * each quick failure. A run that lasted past the longest wait resets it.
+ */
+function superviseListener(command: string, args: string[]): void {
+  let waitMs = LISTENER_RESTART_MIN_MS;
+  const run = (): void => {
+    const startedAt = Date.now();
+    start('listener', command, args, { cwd: 'listener' }, () => {
+      if (Date.now() - startedAt > LISTENER_RESTART_MAX_MS) waitMs = LISTENER_RESTART_MIN_MS;
+      log.error('listener down: no new callouts until it is back; trader keeps running', {
+        restartInMs: waitMs,
+      });
+      setTimeout(run, waitMs);
+      waitMs = Math.min(waitMs * 2, LISTENER_RESTART_MAX_MS);
+    });
+  };
+  run();
+}
+
 function start(
   name: string,
   command: string,
   args: string[],
-  options: { cwd?: string } = {}
+  options: { cwd?: string } = {},
+  onFailure: () => void = () => void shutdown(1)
 ): ChildProcess {
   log.info('starting process', { name, command: [command, ...args].join(' ') });
 
   const child = spawn(command, args, { env: process.env, stdio: 'inherit', ...options });
 
+  // A failed spawn can emit both 'error' and 'exit'; the child fails once.
+  let failed = false;
+  const fail = (): void => {
+    if (children.get(name) === child) children.delete(name);
+    if (shuttingDown || failed) return;
+    failed = true;
+    onFailure();
+  };
+
   children.set(name, child);
   child.once('exit', (code, signal) => {
-    children.delete(name);
-    if (shuttingDown) return;
-
     // Always a failure, whatever the child's own exit code says: neither half
     // is supposed to finish while the service is meant to be up.
-    log.error('process exited unexpectedly', { name, code, signal });
-    void shutdown(1);
+    if (!shuttingDown) log.error('process exited unexpectedly', { name, code, signal });
+    fail();
   });
   child.once('error', (err) => {
-    children.delete(name);
-    if (shuttingDown) return;
-
-    log.error('failed to start process', { name, error: err.message });
-    void shutdown(1);
+    if (!shuttingDown) log.error('failed to start process', { name, error: err.message });
+    fail();
   });
 
   return child;
