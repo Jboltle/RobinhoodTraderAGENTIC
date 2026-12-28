@@ -8,6 +8,10 @@ state/
 *.log
 .DS_Store
 
+# Third-party agent skills are pinned in skills-lock.json, not vendored.
+# Restore them with: npx skills install -a cursor
+.agents/skills/
+
 # Stray OAuth client dump written by some MCP clients at the repo root.
 rh-discord-trader.json
 
