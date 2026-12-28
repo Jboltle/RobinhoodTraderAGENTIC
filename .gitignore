@@ -11,4 +11,6 @@ state/
 # Stray OAuth client dump written by some MCP clients at the repo root.
 rh-discord-trader.json
 
-.cursor/
+# Project subagents are shared; everything else under .cursor/ stays local.
+.cursor/*
+!.cursor/agents/
