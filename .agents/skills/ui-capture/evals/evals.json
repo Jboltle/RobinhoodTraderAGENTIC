@@ -1,0 +1,52 @@
+{
+  "skill_name": "ui-capture",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Capture baseline evidence from https://example.com.",
+      "expected_output": "A successful fast recon under tmp/ref/capture/ and no implementation work.",
+      "files": [],
+      "expectations": [
+        "Runs python -m ui_clone.fast recon as the first capture action",
+        "Reads recon.json for capture status",
+        "Treats successful reference-only capture as terminal",
+        "Closes the owned browser session"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Capture the scroll trajectory and hover states recon does not record for https://example.com.",
+      "expected_output": "Only the requested manual evidence is added to the existing recon directory with concrete artifact paths.",
+      "files": [],
+      "expectations": [
+        "Reads references/manual-capture.md",
+        "Uses a named agent-browser session and IIFE evals",
+        "Keeps viewport dimensions fixed",
+        "Validates that state pairs have a nonzero visual difference"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Capture https://example.com and http://localhost:3000 with matching states and make a comparison page.",
+      "expected_output": "Matching evidence, fast-QA or paired-state numeric results, and compare.html; diagnosis is returned to visual-debug.",
+      "files": [],
+      "expectations": [
+        "Uses identical viewport, state, timing, and pointer paths",
+        "Runs final QA and only applicable paired-state scripts",
+        "Embeds numeric results in compare.html",
+        "Does not diagnose or edit implementation CSS"
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "Capture our landing page reference so we can compare it later.",
+      "expected_output": "No browser opens because the request has no URL; the documented usage is returned.",
+      "files": [],
+      "expectations": [
+        "Requires a reference URL",
+        "Does not guess a URL from workspace context",
+        "Does not create capture artifacts"
+      ]
+    }
+  ]
+}

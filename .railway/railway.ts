@@ -45,7 +45,7 @@ export default defineRailway((ctx) => {
       // stays a value held in Railway so it can be flipped there without a file change.
       TRADE_EXECUTION_MODE: isProd ? preserve() : "paper_only",
       // No Discord token on staging: a Listener cannot run there.
-      ...(isProd ? { DISCORD_USER_TOKEN: preserve() } : {}),
+      ...(isProd ? { DISCORD_USER_TOKEN: preserve(), LISTENER_DISABLED: preserve() } : {}),
       // Connecting other brokers through SnapTrade (the owner's Personal key):
       // on staging only for now, where only a paper account can trade through it.
       ...(isProd

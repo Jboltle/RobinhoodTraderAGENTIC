@@ -1,0 +1,19 @@
+{
+  "name": "discord-self-lite-playground",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Local experiments for discord-self-lite",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node experiment.js",
+    "webhook": "node webhook-experiment.js",
+    "forward": "node forward-bot.js"
+  },
+  "engines": {
+    "node": ">=18.13.0"
+  },
+  "dependencies": {
+    "discord-self-lite": "^0.2.4",
+    "discord.js": "^14.25.1"
+  }
+}

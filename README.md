@@ -167,6 +167,8 @@ npm run trader
 npm run listener
 ```
 
+**Local capture, cloud trader:** run the Listener on your Mac during market hours while Railway runs trader-only (`LISTENER_DISABLED=true`). See [`server/listener/LOCAL_RTH.md`](server/listener/LOCAL_RTH.md). One Discord user token must not connect in two places at once.
+
 ## Ollama in WSL (local LLM)
 
 Never install Linux GPU drivers inside WSL — the Windows NVIDIA driver is passed through. Verify with:
@@ -300,7 +302,7 @@ Production configuration lives only in Railway variables; no `.env` file ships i
 
 | Service | Variables |
 | --- | --- |
-| trader + Listener | `SUPABASE_DB_URL`, `RH_TOKENS_VAULT_KEY`, `DISCORD_USER_TOKEN`, `DISCORD_ALLOWED_CHANNEL_IDS`, `DISCORD_ALLOWED_AUTHOR_IDS`, `DISCORD_RECAP_CHANNEL_IDS`, `JEV_API_KEY`, `LLM_MODEL`, `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`), `TRADE_EXECUTION_MODE`, `NODE_ENV=production`; optional `LOG_LEVEL`, `JEV_MODEL`, `DECISION_ENGINE`, `KEEP_ALIVE_URL`, `FILL_LOOKBACK_DAYS` |
+| trader + Listener | `SUPABASE_DB_URL`, `RH_TOKENS_VAULT_KEY`, `DISCORD_USER_TOKEN`, `DISCORD_ALLOWED_CHANNEL_IDS`, `DISCORD_ALLOWED_AUTHOR_IDS`, `DISCORD_RECAP_CHANNEL_IDS`, `JEV_API_KEY`, `LLM_MODEL`, `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`), `TRADE_EXECUTION_MODE`, `NODE_ENV=production`; optional `LOG_LEVEL`, `JEV_MODEL`, `DECISION_ENGINE`, `KEEP_ALIVE_URL`, `FILL_LOOKBACK_DAYS`, `LISTENER_DISABLED` (trader-only in cloud; capture locally — see `server/listener/LOCAL_RTH.md`) |
 | dashboard | `API_URL` only. It is read at runtime by `client/server.ts`; nothing is baked into the bundle, and no secret belongs on this service. |
 
 ### Accounts migration (production)
