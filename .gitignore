@@ -12,3 +12,6 @@ state/
 rh-discord-trader.json
 
 .cursor/
+
+# RelayDesk reference captures (screenshots, HAR, recordings) stay local
+docs/reference/relaydesk/captures/
