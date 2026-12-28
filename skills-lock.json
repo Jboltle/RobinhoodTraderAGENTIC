@@ -1,10 +1,45 @@
 {
   "skills": {
+    "agent-browser": {
+      "commit": "e461e8e92fc8b90d1952259f52b0351045ee6594",
+      "computedHash": "36cf8ad2cbff53497cd8d3033903cd1f4221f89d26c1c975a7fef01a2e630172",
+      "skillPath": "skills/agent-browser/SKILL.md",
+      "source": "vercel-labs/agent-browser",
+      "sourceType": "github"
+    },
     "find-skills": {
       "commit": "cf40f6eb937e8ec9212250622e95d59b276f6802",
       "computedHash": "049631f8f56e3cab50f24a50e0f05aaa2ba8f0181e68e15b4566dad0e5c03883",
       "skillPath": "skills/find-skills/SKILL.md",
       "source": "vercel-labs/skills",
+      "sourceType": "github"
+    },
+    "reverse-api-engineer": {
+      "commit": "5fe13910e44869337bb357b6846c98ee2af503f5",
+      "computedHash": "3db84bb70eb0b063e525d72c10c377cd78c6699e2869bcf6c7db952129143c5c",
+      "skillPath": "skills/reverse-api-engineer/SKILL.md",
+      "source": "kalil0321/reverse-api-engineer",
+      "sourceType": "github"
+    },
+    "ui-capture": {
+      "commit": "9bc66042340a324d3d8178cee54c3eeeca8e8137",
+      "computedHash": "422e4120292bf3e4c53553b8b80938810108f383aacbccd91d150ccf3cda1ee3",
+      "skillPath": "skills/ui-capture/SKILL.md",
+      "source": "voidmatcha/ui-clone-skills",
+      "sourceType": "github"
+    },
+    "ui-reverse-engineering": {
+      "commit": "9bc66042340a324d3d8178cee54c3eeeca8e8137",
+      "computedHash": "0223bd2e957257ed36c1e118d919bc71e8246918adc8f73024dd6855331b30b4",
+      "skillPath": "skills/ui-reverse-engineering/SKILL.md",
+      "source": "voidmatcha/ui-clone-skills",
+      "sourceType": "github"
+    },
+    "visual-debug": {
+      "commit": "9bc66042340a324d3d8178cee54c3eeeca8e8137",
+      "computedHash": "f6ba105ebc56589f9c60e3b5974236050211eb389629e3a9c892d0bfabafff4b",
+      "skillPath": "skills/visual-debug/SKILL.md",
+      "source": "voidmatcha/ui-clone-skills",
       "sourceType": "github"
     }
   },
