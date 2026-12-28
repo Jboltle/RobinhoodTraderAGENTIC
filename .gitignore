@@ -12,3 +12,7 @@ state/
 rh-discord-trader.json
 
 .cursor/
+
+# Third-party agent skills are pinned in skills-lock.json, not vendored.
+# Restore them with: npx skills install -a cursor
+.agents/skills/
