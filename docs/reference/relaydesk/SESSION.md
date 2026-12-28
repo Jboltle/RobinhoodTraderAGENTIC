@@ -8,6 +8,7 @@ How an agent gets an authenticated browser on `https://app.relaydesk.io` for the
 2. The signed-in session is persisted only by agent-browser, in its own directory `~/.agent-browser/` (saved state plus a dedicated Chrome profile). It is never copied into this repository, an agent store, a PR, a log or a chat message.
 3. Raw captures (HAR files, saved browser state, unredacted screenshots or recordings) stay outside git. Only redacted findings are committed under `docs/reference/relaydesk/`.
 4. Read-only use of the account: an agent observes and navigates. It places, changes or cancels nothing unless the account owner asks for that specific action.
+5. Screen-only by default: an agent records what the screen shows (wording, states, timings, screenshots). No HAR, no request or WebSocket recording and no injected recorder until the account owner has chosen a capture mode that includes traffic. RelayDesk's Terms restrict reverse engineering, so that choice is the account owner's to make.
 
 ## Which browser
 
