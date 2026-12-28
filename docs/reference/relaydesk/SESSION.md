@@ -5,7 +5,7 @@ How an agent gets an authenticated browser on `https://app.relaydesk.io` for the
 ## Rules
 
 1. The account owner signs in by typing into the browser window. An agent never asks for, receives, types or stores a password, 2FA code or recovery code, in chat or anywhere else.
-2. The signed-in session is persisted only by agent-browser, in its own state directory under `~/.agent-browser/`. It is never copied into this repository, an agent store, a PR, a log or a chat message.
+2. The signed-in session is persisted only by agent-browser, in its own directory `~/.agent-browser/` (saved state plus a dedicated Chrome profile). It is never copied into this repository, an agent store, a PR, a log or a chat message.
 3. Raw captures (HAR files, saved browser state, unredacted screenshots or recordings) stay outside git. Only redacted findings are committed under `docs/reference/relaydesk/`.
 4. Read-only use of the account: an agent observes and navigates. It places, changes or cancels nothing unless the account owner asks for that specific action.
 
@@ -28,11 +28,11 @@ agent-browser install          # current Chrome for Testing, under ~/.agent-brow
 agent-browser doctor
 
 umask 077
-mkdir -p ~/.agent-browser
+mkdir -p ~/.agent-browser/profiles
 openssl rand -hex 32 > ~/.agent-browser/relaydesk-state.key
 ```
 
-The key encrypts the saved session at rest, so a state file that leaks without it is unreadable. It is generated once per machine and never leaves `~/.agent-browser/`.
+The key encrypts the saved cookie and localStorage state at rest, so a state file that leaks without it is unreadable. It is generated once per machine and never leaves `~/.agent-browser/`.
 
 Every shell that drives the session starts with:
 
@@ -47,8 +47,13 @@ Open the dashboard in a visible window, with persistence on:
 
 ```bash
 DISPLAY=:1 agent-browser --session "$SESSION" --restore --headed \
+  --profile ~/.agent-browser/profiles/relaydesk \
   --args "--start-maximized" open https://app.relaydesk.io/dashboard
 ```
+
+Both persistence flags are needed. RelayDesk signs in with Firebase Auth, which keeps the login in IndexedDB (`firebaseLocalStorageDb`). `--restore` saves cookies and localStorage only, so on its own it would lose the login at the next browser restart. `--profile` keeps the whole Chrome profile, IndexedDB included, in the vault. The profile directory is not covered by the encryption key; it is owner-only (`0700`) and is deleted at teardown.
+
+Pass the launch flags (`--headed`, `--profile`, `--args`) on the first command only. Changing one later relaunches the browser.
 
 Signed out, the app redirects `/dashboard` to `/login` ("Welcome back": Continue with Google, Continue with Apple, or email and password).
 
@@ -74,7 +79,7 @@ agent-browser --session "$SESSION" snapshot -i -c # must show the app shell, not
 
 When printing or logging a URL during the sign-in flow, drop the query string and fragment: OAuth redirects carry codes there.
 
-Persistence needs no extra command. `--restore` saves cookies and localStorage periodically and on `close`, to `~/.agent-browser/sessions/` as a `.json.enc` file. Check that a save happened after the login:
+Persistence needs no extra command. The profile holds the login as Chrome writes it; `--restore` also saves cookies and localStorage periodically and on `close`, to `~/.agent-browser/sessions/` as a `.json.enc` file. Check that a save happened after the login:
 
 ```bash
 agent-browser --session "$SESSION" session info --json   # restoreKey set, saveStatus "saved"
@@ -85,8 +90,10 @@ agent-browser --session "$SESSION" session info --json   # restoreKey set, saveS
 Same machine, same checkout path, same key:
 
 ```bash
-agent-browser --session "$SESSION" --restore --restore-check-url "**/dashboard" \
+DISPLAY=:1 agent-browser --session "$SESSION" --restore --headed \
+  --profile ~/.agent-browser/profiles/relaydesk \
   open https://app.relaydesk.io/dashboard
+agent-browser --session "$SESSION" get url
 ```
 
 If that lands on `/login`, the RelayDesk session expired: repeat the handoff. The saved session exists only on the machine where the login happened. A different agent VM has no copy, so follow-up capture runs on the same agent, or the owner signs in again there.
@@ -94,7 +101,7 @@ If that lands on `/login`, the RelayDesk session expired: repeat the handoff. Th
 ## Artifacts
 
 - Raw captures go in `.relaydesk/` at the repo root (gitignored) or outside the repo. `.gitignore` also excludes `*.har`, `*auth-state*.json`, `.agent-browser/` and `.reverse-api/`.
-- Do not use `agent-browser state save <path>` into the repo or an agent store; `--restore` already persists the session in the vault.
+- Do not use `agent-browser state save <path>` into the repo or an agent store; the profile and `--restore` already persist the session in the vault.
 - Before anything derived from a capture is committed: remove cookies, `Authorization` headers, tokens, account numbers, email addresses and other personal data.
 
 ## Fallback: chrome-mcp on your own machine
@@ -114,7 +121,8 @@ A local headed agent-browser (`agent-browser --session "$SESSION" --restore --he
 
 ```bash
 agent-browser --session "$SESSION" close                # saves state, closes the window
-agent-browser state clear "$SESSION"                    # deletes the saved session
+agent-browser state clear "$SESSION"                    # deletes the saved state
+rm -rf ~/.agent-browser/profiles/relaydesk              # deletes the signed-in Chrome profile
 rm -f ~/.agent-browser/relaydesk-state.key
 ```
 
@@ -126,3 +134,4 @@ Then sign out of that session from RelayDesk's own device or session list if it 
 | --- | --- |
 | 2026-12-28 13:34 | Headed session open on the cloud agent desktop at the RelayDesk sign-in page. agent-browser 0.45.1, Chrome for Testing 159. |
 | 2026-12-28 13:36 | "logged in" reported in chat; not confirmed. `/dashboard` still redirected to `/login` in the session, with the form empty. Awaiting a login in the agent's own window. |
+| 2026-12-28 13:40 | Relaunched with `--profile` while still signed out, after finding the login is kept in IndexedDB. Window back on the sign-in page. |
