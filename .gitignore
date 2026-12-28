@@ -12,3 +12,11 @@ state/
 rh-discord-trader.json
 
 .cursor/
+
+# Browser-session artifacts (agent-browser, reverse-api-engineer). HARs and saved browser state
+# carry session cookies and bearer tokens; see docs/reference/relaydesk/SESSION.md.
+.agent-browser/
+.reverse-api/
+.relaydesk/
+*.har
+*auth-state*.json
