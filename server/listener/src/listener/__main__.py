@@ -9,6 +9,7 @@ import os
 import signal
 import sys
 
+import discord
 from dotenv import load_dotenv
 
 from .config import REPO_ROOT, ConfigError, Settings, load_settings
@@ -101,6 +102,15 @@ def main() -> int:
         asyncio.run(_run(settings))
     except KeyboardInterrupt:
         return 0
+    except discord.LoginFailure as exc:
+        # Avoid a full traceback in Railway logs; the token is the fix, not a code path.
+        log.error(
+            "discord login failed (%s). DISCORD_USER_TOKEN was rejected — expired, "
+            "revoked, malformed, or a bot token. Update the Railway variable on "
+            "RobinhoodTradingServer with a fresh user token, then redeploy.",
+            exc,
+        )
+        return 1
     return 0
 
 
