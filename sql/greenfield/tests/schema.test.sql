@@ -791,8 +791,14 @@ select pg_temp.assert_refused(
     select pg_temp.check_now()$$, 'trades_sale_covered');
 update public.trades
    set kind = 'submitted', not_found_at = null,
-       order_payload = order_payload || '{"quantity":3,"orderId":"late","status":"filled","filledQuantity":3}'
+       order_payload = order_payload || '{"quantity":3,"orderId":"late","status":"filled","filledQuantity":3}',
+       missed_sell_event_id = pg_temp.id('24')
  where id = pg_temp.id('d9');
+select pg_temp.assert_refused(
+  $$update public.trades set missed_sell_event_id = pg_temp.id('24') where id = pg_temp.id('db')$$,
+  'trades_missed_sell_on_buys');
+select pg_temp.assert_refused(
+  $$delete from public.ingest_events where id = pg_temp.id('24')$$, 'trades_missed_sell_event_id_fkey');
 select pg_temp.link('da', 'd9', 1);
 select pg_temp.link('db', 'd9', 1);
 select pg_temp.check_now();
@@ -801,6 +807,56 @@ select pg_temp.assert(
 select pg_temp.assert_refused(
   $$update public.exit_lots set quantity = 2 where exit_trade_id = pg_temp.id('db'); select pg_temp.check_now()$$,
   'trades_sale_covered');
+-- The broker shows that the Max Loss sale ended before this buy filled. Its link
+-- goes and another sale is linked instead, in one step.
+insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload)
+values (pg_temp.id('dc'), pg_temp.id('a1'), pg_temp.id('b1'), 'manual:2', 'sending', 'sale', 'sell', '{"quantity":2}');
+select pg_temp.check_now();
+delete from public.exit_lots where entry_trade_id = pg_temp.id('d9');
+select pg_temp.link('db', 'd9', 1), pg_temp.link('dc', 'd9', 2);
+select pg_temp.check_now();
+select pg_temp.assert(pg_temp.open_quantity('d9') = 0, 'sales can be unlinked and linked again in one transaction');
+delete from public.exit_lots where exit_trade_id = pg_temp.id('db');
+select pg_temp.check_now();
+select pg_temp.assert(pg_temp.open_quantity('d9') = 1, 'a sale that is no longer linked frees its contracts');
+-- What is left for a Sell in between waits for approval, once.
+insert into public.trades (user_id, account_id, system_key, kind, reason, action, order_payload, id)
+values (pg_temp.id('a1'), pg_temp.id('b1'), 'exit-rest:e:d9', 'pending_approval', 'late buy', 'sell', '{"quantity":1}', pg_temp.id('dd'));
+select pg_temp.link('dd', 'd9', 1);
+update public.trades set missed_sell_event_id = null where id = pg_temp.id('d9');
+select pg_temp.check_now();
+select pg_temp.assert(pg_temp.open_quantity('d9') = 1, 'the sale for a late buy reserves nothing while it waits');
+
+-- A Max Loss sale without links -------------------------------------------------
+-- Saved that way when its purchase was locked. It counts by its key until linked.
+
+select pg_temp.add_event(event, 'c2') from unnest(array['65', '66']) event;
+select pg_temp.add_buy(buy, event, 'c2', '{"quantity":3,"status":"filled","filledQuantity":3}')
+  from (values ('e1', '65'), ('e2', '66')) buys (buy, event);
+insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload)
+values (pg_temp.id('e3'), pg_temp.id('a1'), pg_temp.id('b1'), 'max-loss:' || pg_temp.id('e1') || ':2026-12-29:1',
+        'sending', 'stop', 'sell', '{"quantity":2}');
+select pg_temp.check_now();
+select pg_temp.assert(pg_temp.open_quantity('e1') = 1, 'an unlinked Max Loss sale counts against the purchase in its key');
+select pg_temp.assert_refused(
+  $$insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload)
+    values (pg_temp.id('e4'), pg_temp.id('a1'), pg_temp.id('b1'), 'stop:e1', 'sending', 'stop', 'sell', '{"quantity":3}');
+    select pg_temp.link('e4', 'e1', 3); select pg_temp.check_now()$$, 'trades_sale_not_oversold');
+select pg_temp.link('e3', 'e1', 2);
+select pg_temp.assert(pg_temp.open_quantity('e1') = 1, 'once linked it is not counted twice');
+update public.exit_lots set entry_trade_id = pg_temp.id('e2') where exit_trade_id = pg_temp.id('e3');
+select pg_temp.assert(
+  pg_temp.open_quantity('e1') = 3 and pg_temp.open_quantity('e2') = 1, 'its links count, not its key');
+delete from public.exit_lots where exit_trade_id = pg_temp.id('e3');
+select pg_temp.assert(
+  pg_temp.open_quantity('e1') = 1 and pg_temp.open_quantity('e2') = 3, 'without links its key counts again');
+update public.trades
+   set kind = 'submitted', order_payload = order_payload || '{"orderId":"ml","status":"cancelled","filledQuantity":1}'
+ where id = pg_temp.id('e3');
+select pg_temp.assert(pg_temp.open_quantity('e1') = 2, 'one that ended counts what it filled');
+select pg_temp.assert(
+  public.max_loss_purchase(key) is null, 'a key without a purchase id names none and raises nothing: ' || key)
+  from unnest(array['max-loss:SPY 500C:2026-12-29:1', 'max-loss:', 'max-loss', 'stop:' || pg_temp.id('e1') || ':1']) key;
 
 -- One broker order is one row in an account -------------------------------------
 

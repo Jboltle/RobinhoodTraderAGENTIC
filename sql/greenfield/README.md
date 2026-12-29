@@ -26,7 +26,7 @@ Users connect their own Robinhood or Alpaca login, stored encrypted in `credenti
 Nothing in the schema refuses or holds up a Max Loss sale. The trader has to keep its side:
 
 1. Save the row as `sending` with a `max-loss:` key and its links, using a short `lock_timeout`.
-2. If that fails, save the row without links.
+2. If that fails, save the row without links. It counts against the purchase in its key until the next Max Loss check links it, to that purchase and no other. Link it before changing its quantity.
 3. If the database cannot answer at all, **sell anyway**, log an error, and save the record later. A refusal because the `system_key` or `client_order_id` exists is an answer: another trader is making this sale, so read its row and follow that order.
 
 A bad link on a Max Loss sale is dropped with a warning. A Max Loss sale is counted like any other, so later sales see it, but it is never checked itself. `open_quantity` can be too high for a moment if its purchase was locked; saving the broker's answer corrects it.
@@ -128,13 +128,33 @@ It gets `not_found_at` too, but nobody can send it again. The trader keeps looki
 
 **Read the broker's orders first, and our rows second.** The other way round, an order that is recorded in between looks like nobody's. Match by our order id. Without one, ask the user "Is this ours?"; a No goes into `orders_not_ours`, and that order is not offered again.
 
-Once the order is found, one transaction makes the row an ordinary purchase. Lock it, and stop if `not_found_at` is already null. Then:
+Once the order is found, one transaction makes the row an ordinary purchase. That includes the trader that sent it and gets its answer only now. Lock the row, and stop if `not_found_at` is already null. Then:
 
 1. Save the broker's order id, fill and price, and clear `not_found_at`.
 2. Link the sales that may have sold its contracts, as below.
-3. If the Caller posted a sell since, and the purchase copies exits, save one sale for what is left as `pending_approval`, with the key `exit-rest:<event id>:<purchase id>`. A trim is not made up for.
+3. If the Caller posted a sell in the meantime, and the purchase copies exits, save the last one's event in `missed_sell_event_id`. A trim is not made up for.
 
-**Whenever a fill is saved for any buy**, link every sale of that contract saved since the buy's row that has contracts without a link: oldest first, up to what the buy filled, in the same transaction. Max Loss or a Close button can sell contracts before we know whose they are. This is why a `manual:` sale may have links for only part of its quantity. Link every purchase that is known when saving one.
+**A later check makes up for that sell**, because contracts can still fill while the rest of the buy is cancelled. It takes the buys that this finds:
+
+```sql
+select b.id, b.missed_sell_event_id from trades b
+ where b.missed_sell_event_id is not null
+   and not purchase_may_still_fill(b)
+   and not exists (select from trades s
+                    where s.account_id = b.account_id and s.action = 'sell' and s.kind = 'sending'
+                      and (max_loss_purchase(s.system_key) = b.id
+                           or exists (select from exit_lots l where l.exit_trade_id = s.id and l.entry_trade_id = b.id)));
+```
+
+In one transaction it locks the purchase, runs the query again for it, saves one sale for what is left as `pending_approval` with its link and the key `exit-rest:<event id>:<purchase id>`, and clears `missed_sell_event_id`. Contracts in an own limit sale that has not filled count as left. With nothing left, it only clears the note.
+
+### Linking sales to a buy
+
+Max Loss or a Close button can sell contracts before we know whose they are. This is why a `manual:` sale may have links for only part of its quantity. Link every purchase that is known when saving one.
+
+- **Whenever a fill is saved for any buy**, link every sale of that contract saved since the buy's row that has contracts without a link: oldest first, up to what the buy filled, in the same transaction. A sale without an answer is linked too.
+- **Leave out** a sale that the broker shows ended before the buy's first fill, and a Max Loss sale whose key names another purchase.
+- **If a linked sale turns out to have ended before that first fill, remove its link** in the transaction that saves the answer, after locking the purchase. In the same transaction, link the other sales again. Otherwise contracts the user still holds show as sold. The database checks the links only at commit, so delete and insert them in any order.
 
 ## Who trades
 
@@ -247,7 +267,7 @@ Record the peak for every open purchase, whatever is turned on, so a stop turned
 A copied exit, an own exit, an approved sale, a button and Max Loss can all want the same contracts. For every one but Max Loss:
 
 1. Begin, and lock the purchases: `select id from trades where id = any ($purchases) order by id for no key update`. Always in `id` order, or two sales can deadlock.
-2. **In a second statement**, run `update trades set open_quantity = open_quantity where id = any ($purchases)`, then read it. Locking and reading in one statement misses a sale that committed while it waited. The update counts a Max Loss sale that was saved while the purchase was locked; without it, this sale is refused until Max Loss has its answer.
+2. **In a second statement**, run `update trades set open_quantity = open_quantity where id = any ($purchases)`, then read it. Locking and reading in one statement misses a sale that committed while it waited. The update counts a Max Loss sale that was saved while the purchase was locked, with or without a link; without it, this sale is refused until Max Loss has its answer.
 3. For a target, **now** read which gains `exit_lots.gain_pcts` lists for the purchase, over all its sales and all days. Read before the lock, two traders both sell the target. A listed gain has sold, except for contracts its sale left unsold when it ended: those may be sold again. The database refuses a repeat only on the same day.
 4. Size the sale from those purchases only, and never above what the broker says is held. With nothing open, send nothing. The current code falls back to the whole position; do not port that.
 5. Save the `trades` row as `sending`, with `exit_lots`, and commit. No lock is ever held during a broker call.
@@ -273,14 +293,14 @@ on conflict (account_id, caller_id, symbol, option) do update set trim_fraction 
 returning id, trim_fraction;
 ```
 
-2. Take the percentage from the newest of those purchases that is still open, by its own rules. The share is that percentage of what is open in all of them, plus `trim_fraction`.
+2. Leave out purchases called after the trim, which can happen when it is handled late. Take the percentage from the newest of the others that is still open, by its own rules. The share is that percentage of what is open in all of them, plus `trim_fraction`.
 3. Sell the whole contracts in it, but never the last one. Take them from the oldest purchase first, with a link to each.
 4. Save what is left of the share as `trim_fraction`, or 0 when only one contract is left. A new position in the same contract starts at 0 by trigger.
 5. Save one `caller_trims` row, also when nothing was sold. Its key refuses a second trim by the same message.
 
 10 contracts at 25% sell 2, 2, 2, 1, 0, 1 and 1.
 
-**When the sale has to wait for approval**, the `caller_trims` row has no numbers yet and `trim_fraction` stays as it is. A position has at most one such sale. A newer trim replaces it, in one transaction: the old row becomes `rejected` with code `replaced`, and its `caller_trims` rows get the new `sale_id`. Approving works every one of them out again, in order, and never sells more than the user saw. Rejecting changes no number.
+**When the sale has to wait for approval**, the `caller_trims` row has no numbers yet and `trim_fraction` stays as it is. A position has at most one such sale. A newer trim that can sell at once leaves it alone. One that also has to wait replaces it, in one transaction: the old row becomes `rejected` with code `replaced`, and its `caller_trims` rows get the new `sale_id`. Approving works every one of them out again, in order, and never sells more than the user saw. Rejecting changes no number.
 
 ## Connecting a broker
 

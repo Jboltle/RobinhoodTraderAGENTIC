@@ -25,8 +25,9 @@ create table public.trades (
   --   <exit>:<purchase id>:<trading day>:<number>, for each own exit. A
   --     target is named by its gain, target-50, so that each has its own key
   --   manual:<request id>, for a Close or Trim button
-  -- 'max-loss' is read by sale_is_checked, so that prefix must not change, and
-  -- a key must never start with text that came from the browser.
+  -- 'max-loss' is read by sale_is_checked and its purchase id by
+  -- max_loss_purchase, so that format must not change, and a key must never
+  -- start with text that came from the browser.
   ingest_event_id uuid,
   system_key text,
   -- Whose Callout it was: always the event's own Caller, null exactly when no
@@ -72,6 +73,10 @@ create table public.trades (
   -- Buys only: broker order ids that could have been this buy, and that the user
   -- said are not ours. They are not offered again.
   orders_not_ours text[] not null default '{}',
+  -- Buys only: the Caller's last Sell from the time this buy was "not found". It
+  -- is still to be made up for, by a sale that cannot be sized until the buy's
+  -- order has ended. Cleared in the transaction that saves that sale.
+  missed_sell_event_id uuid references public.ingest_events (id),
   -- When the same order was last sent again. While set, a refusal by the broker
   -- frees nothing: it says nothing about the earlier send.
   resent_at timestamptz,
@@ -135,6 +140,9 @@ create table public.trades (
     orders_not_ours = '{}'
       or coalesce(action = 'buy' and array_position(orders_not_ours, null) is null, false)
   ),
+  constraint trades_missed_sell_on_buys check (
+    missed_sell_event_id is null or coalesce(action = 'buy', false)
+  ),
   -- Leaves Max Loss out, by the same test as sale_is_checked: a wrong label
   -- must not cost its record.
   constraint trades_exit_reason_on_sells check (
@@ -189,6 +197,9 @@ create index trades_unsettled_idx
   on public.trades (caller_id, account_id)
   where action = 'buy' and kind in ('sending', 'submitted')
     and lower(order_payload ->> 'status') is distinct from 'filled';
+-- Late buys with a Sell still to be made up for. Also for deleting old events.
+create index trades_missed_sell_idx
+  on public.trades (missed_sell_event_id) where missed_sell_event_id is not null;
 -- Approvals waiting, for Needs attention.
 create index trades_waiting_approval_idx
   on public.trades (account_id, "timestamp" desc) where kind = 'pending_approval';
@@ -329,19 +340,41 @@ as $$
   end;
 $$;
 
+-- The purchase that a Max Loss key names, or null. Never raises: a key can hold
+-- a contract instead, and a cast that fails would cost the sale its record.
+create function public.max_loss_purchase(system_key text)
+  returns uuid
+  language sql
+  immutable
+  set search_path = ''
+as $$
+  select case
+    when system_key like 'max-loss:%'
+      and split_part(system_key, ':', 2) ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+      then split_part(system_key, ':', 2)::uuid
+  end;
+$$;
+
+-- Max Loss sales by the purchase they name, for sold_from_purchase.
+create index trades_max_loss_purchase_idx
+  on public.trades (public.max_loss_purchase(system_key)) where system_key like 'max-loss:%';
+
 -- What sells have taken from a purchase. Every saved sell counts, including one
 -- the broker has not answered: leaving those out is what lets two sells take
 -- the same contracts. One waiting for approval takes nothing. One that ended
 -- counts what it filled, given to its purchases oldest first. That can be less
 -- than its links even when it filled completely: a sale sent again for fewer
 -- contracts keeps the links of its first attempt until it is known which filled.
+-- A Max Loss sale saved without links, because the purchase was locked, counts
+-- against the purchase in its key. Otherwise another exit sells those contracts
+-- again. From its first link on, only its links count.
 create function public.sold_from_purchase(purchase_id uuid)
   returns numeric
   language sql
   stable
   set search_path = ''
 as $$
-  select coalesce(sum(
+  select (select coalesce(sum(
     case when public.order_is_dead(sale)
            or (lower(sale.order_payload ->> 'status') = 'filled'
                and public.order_number(sale.order_payload, 'filledQuantity') > 0)
@@ -359,7 +392,21 @@ as $$
     join public.trades sale on sale.id = link.exit_trade_id
     join public.trades purchase on purchase.id = link.entry_trade_id
    where link.entry_trade_id = purchase_id
-     and sale.kind in ('sending', 'submitted', 'execution_failed', 'max_loss_exit');
+     and sale.kind in ('sending', 'submitted', 'execution_failed', 'max_loss_exit'))
+  + (select coalesce(sum(
+    case when public.order_is_dead(sale)
+           or (lower(sale.order_payload ->> 'status') = 'filled'
+               and public.order_number(sale.order_payload, 'filledQuantity') > 0)
+      then public.order_number(sale.order_payload, 'filledQuantity')
+      else public.order_number(sale.order_payload, 'quantity')
+    end), 0)
+    from public.trades sale
+    join public.trades purchase on purchase.id = purchase_id and purchase.account_id = sale.account_id
+   where sale.system_key like 'max-loss:%'
+     and public.max_loss_purchase(sale.system_key) = purchase_id
+     and sale.action = 'sell'
+     and sale.kind in ('sending', 'submitted', 'execution_failed', 'max_loss_exit')
+     and not exists (select from public.exit_lots link where link.exit_trade_id = sale.id));
 $$;
 
 -- open_quantity ----------------------------------------------------------------
@@ -421,17 +468,26 @@ as $$
 declare
   sale public.trades;
   may_wait boolean := true;
+  purchase_id uuid;
 begin
-  if tg_op = 'DELETE' then
-    perform public.recalculate_purchase(old.entry_trade_id, may_wait);
-    return null;
+  select * into sale from public.trades
+   where id = case when tg_op = 'DELETE' then old.exit_trade_id else new.exit_trade_id end;
+  if tg_op <> 'DELETE' then
+    may_wait := public.sale_is_checked(sale) or sale.order_payload ->> 'orderId' is not null;
   end if;
-  select * into sale from public.trades where id = new.exit_trade_id;
-  may_wait := public.sale_is_checked(sale) or sale.order_payload ->> 'orderId' is not null;
-  perform public.recalculate_purchase(new.entry_trade_id, may_wait);
-  if tg_op = 'UPDATE' and old.entry_trade_id <> new.entry_trade_id then
-    perform public.recalculate_purchase(old.entry_trade_id, may_wait);
-  end if;
+  -- The purchase in a Max Loss key too: its count ends with the first link, and
+  -- starts again when the last one is removed.
+  for purchase_id in
+    select distinct affected.id
+      from unnest(array[
+        case when tg_op <> 'INSERT' then old.entry_trade_id end,
+        case when tg_op <> 'DELETE' then new.entry_trade_id end,
+        public.max_loss_purchase(sale.system_key)]) affected (id)
+     where affected.id is not null
+     order by 1
+  loop
+    perform public.recalculate_purchase(purchase_id, may_wait);
+  end loop;
   return null;
 end;
 $$;
@@ -448,14 +504,25 @@ as $$
 declare
   purchase_id uuid;
 begin
+  -- As in exit_lots_recalculate_purchase: the insert of a Max Loss row comes
+  -- before its order goes out.
   for purchase_id in
-    select entry_trade_id from public.exit_lots where exit_trade_id = new.id order by 1
+    select entry_trade_id from public.exit_lots where exit_trade_id = new.id
+    union
+    select public.max_loss_purchase(new.system_key) where public.max_loss_purchase(new.system_key) is not null
+    order by 1
   loop
-    perform public.recalculate_purchase(purchase_id, true);
+    perform public.recalculate_purchase(purchase_id, tg_op = 'UPDATE');
   end loop;
   return null;
 end;
 $$;
+
+create trigger trades_count_max_loss_sale
+  after insert on public.trades
+  for each row
+  when (new.action = 'sell' and new.system_key like 'max-loss:%')
+  execute function public.trades_recalculate_purchases();
 
 -- Only for changes that move the count. Max Loss may take over another exit's
 -- unanswered sale by turning its order into a market order, and that update
