@@ -270,6 +270,7 @@ For each purchase that a sale touched: **(sale price − purchase price) × cont
 | --- | --- | --- |
 | **Part of a purchase was sold** | The contracts sold | The rest |
 | **Several buys of one contract** | Each has its own fill price. The links say which were sold, for a trim the oldest first | The same |
+| **A buy still filling, of which an update sold some** | The contracts sold, at the buy's average price so far. It can still change a little until the buy ends | What has filled and is still held, at the same average |
 | **A sale filled in part**, still working or ended | What it filled, at its average price so far | The rest, which is still held |
 | **A sale at the broker that hasn't filled** | Nothing | All of it |
 | **A sale without an answer yet** (`sending`), also one [the broker has no trace of](#activity-rules) | Not counted, and named: "1 sale has no answer yet" | Not counted either, because the contracts may be gone |
@@ -573,6 +574,9 @@ New, in the account's Settings. The same fields are in the Caller drawer.
 |     contract from one Caller count together. 1 in total always stays,   |
 |     until "fully out" or one of your own exits. If you hold only 1,     |
 |     trims sell nothing.                                                 |
+|     While a buy is still filling, an automatic message trims only what  |
+|     has filled, and the rest keeps waiting at its price. If nothing has |
+|     filled, it does nothing. A Caller's own trim cancels the rest.      |
 |                                                                         |
 |   About 1 in 10 exits can't be matched to a trade. We don't sell on     |
 |   those. They wait for you under Exits to check.                        |
@@ -778,6 +782,8 @@ New. A row in Positions opens to its purchases, because two Callers can hold the
 
 When buys from one Caller that copy exits have a different trim %, the position says which one applies, before any trim comes: "Avery's trims sell 50% of all 8. Your buy from 10:02 was saved with 25%." The server works that out with the same function that sizes the trims.
 
+**While a buy is still filling, the position says so:** "3 held. 6 more still waiting at $2.45." It counts only what has filled, and an update that sells changes only the first number. A buy with nothing filled is not a position yet. It is under My trades as "sent, not filled", and an update changes nothing there. After the Caller's own trim the line about the rest goes away, and My trades says "filled 4 of 10, rest cancelled".
+
 ### Dashboard, My trades
 
 ```text
@@ -871,16 +877,20 @@ Every alert is listed once it has been judged, and falls in exactly one group.
 | An order the broker could not settle (`needs_review_at` is set), except a buy we are still looking for | Needs attention | check this | "We couldn't confirm this order with Robinhood. Look for it in the Robinhood app. It still counts as working." |
 | `sending`: saved, the broker's answer not known yet | Trades | sending | "Sent to Robinhood, no answer yet" |
 | A [buy the broker has no trace of](#a-buy-that-shows-up-late), still `sending` (`not_found_at` is set) | Trades | not found | "This buy doesn't seem to have gone through. We're still watching for it." |
-| The same, found with something filled | Trades | the order's state | "This buy went through after all, at 10:04. Your exits now apply." |
+| The same, found with something filled | Trades | the order's state | "Found at 10:04: this buy went through after all. Your exits now apply." The time is `foundLateAt`, when we found it on our clock, not when it filled |
 | The same, found with nothing filled | Did not trade | the broker's state | "This buy reached the broker after all, but nothing was bought." |
 | The same, never found before the contract expired | Did not trade | never arrived | "This buy never reached the broker." |
 | A copied [trim](#how-much-a-trim-sells) | as for any sale | the order's state | The usual text, with "Avery trimmed. You sell 25% of the 6 you have left." or "Close or trim update 3 on this trade: 25% of the 6 you have left." |
 | A trim whose share is under one contract | Other | update | "Too small to trim: half a contract is kept for the next one." |
 | A trim when one contract is left | Other | update | "Not trimmed: this is the last one you hold from Avery. It stays until Avery is fully out or one of your own exits sells it." |
+| An update that sold something while [the buy was still filling](#how-much-a-trim-sells) | as for any sale | the order's state | "Close or trim update 1 on this trade: 25% of the 4 filled so far." |
+| An update when only one contract had filled | Other | update | "Not trimmed: you held 1 from Avery then, and a trim never sells the last one." |
+| An update when nothing had filled | Other | update | "Nothing to trim: your buy hadn't filled yet. This update didn't change it." |
+| The Caller's own trim, which cancelled the rest of a buy | as for any trim | as for any trim | "Avery trimmed, so the rest of your buy was cancelled. You sell 25% of the 4 that filled." With nothing filled: "Avery trimmed before your buy filled, so it was cancelled." |
 | A trim when [buys keep different exit rules](#when-buys-keep-different-exit-rules) | as for any trim | as for any trim | Own exits on some: "Sold 1 of 4 at 25%. Your other 4 follow your own exits." On the last one that copies: "Not trimmed: this is the last one that copies Avery's exits. Your other 4 follow your own exits." A different trim %: "Sold 4 of 8 at 50%, the trim % of your newest buy." |
 | `not_callout`: a "Sold X of Y" card with the same X as before | Other | update | "Already counted: the Caller sold nothing new." |
 | `submitted`, no fill yet | Trades | the order's state | "Order sent, not filled" |
-| `submitted`, part or fully filled | Trades | the order's state | "Filled 1 of 3 @ $1.10" |
+| `submitted`, part or fully filled | Trades | the order's state | "Filled 1 of 3 @ $1.10". While the rest can still fill: "Filled 1 of 3 @ $1.10. 2 still waiting at $1.12." |
 | Order ended with nothing filled | Did not trade | the broker's state | "Order cancelled, nothing filled" |
 | `execution_failed` | Did not trade | failed | the reason |
 | Skipped: the callout gave no price and the account skips those (`no_stated_price`) | Did not trade | skipped | Badge "No price", then "Riley gave no price." |
@@ -917,6 +927,7 @@ The first seven rows win over the rest, and a buy that is or was not found wins 
 - A call that two followed Callers post has a row for each, and each is bought.
 - A risky callout that was bought says so in the order box: "Risky: 1 instead of 2, to stay under $253."
 - An order cancelled after a partial fill stays in Trades and shows the filled quantity.
+- **The row of an update says how things stood when it came**, and doesn't change when more fills. What is still waiting is on the buy's own row, which follows the order. Its State stays "partly filled" after an update.
 - "You don't follow" is judged against Following *now*. Following is not stored per alert, so the row must not claim to know what it was at the time.
 - **Following scope includes Callers whose positions are still open.** Otherwise, unfollowing somebody would hide the exits still being copied from them.
 - Neither the scope nor the search affects trading. The trade gate is on the server.
@@ -954,7 +965,7 @@ An exit is late when it is more than two minutes old. **It always asks first** (
 - With the broker disconnected the sale still waits, and says "Reconnect your broker first."
 - It waits until the user acts or the position closes. When the position closes first, the row moves to Did not trade: "You no longer hold this."
 - With own exits, or nothing held from that Caller, nothing is sold, the same as for an exit on time.
-- **An exit that needs the user's answer is also sent as a text message**, if the user has [entered a phone number](#settings-phone-number). As in PR #18, that is any sale for a Caller's exit that starts waiting, late or not, and any new notice under [Exits to check](#exits-to-check). It is built later with the SMS work, which also sets its text. Until then only the dashboard shows it.
+- **An exit that needs the user's answer is also sent as a text message**, if the user has [entered a phone number](#settings-phone-number). As in PR #18, that is any sale for a Caller's exit that starts waiting, late or not, any sale that seems never to have reached the broker and waits for approval, the user's own exits included, and a new notice under [Exits to check](#exits-to-check). A notice opened only because of a [gap](#exits-to-check) sends none. It is built later with the SMS work, which also sets its text. Until then only the dashboard shows it.
 
 ### A buy that shows up late
 
@@ -1123,11 +1134,19 @@ Two buys of one contract each, at 50%: the first trim sells the older one and ke
 - **The part of a contract that can't be sold is kept for the position's next trim**, as with targets. That is why 10 become 4 after three trims: 2.5, then 2 and the half kept, then 1.5 and the half kept. If it would take the last contract, it is dropped. There is one such part per position, and once nothing is left, a new buy starts without one.
 - **A user who holds one contract in total gets nothing from trims.** The setting says so.
 - **A buy called after the trim is not counted in it.** What fills after a trim gets no second sale for that message. It joins what is left, and the next trim counts it.
+- **While a buy is still filling, the two kinds differ** (owner's decision, 2026-12-29):
+
+| When it comes | A "Close or trim" update | The Caller's own trim |
+| --- | --- | --- |
+| Part of the buy has filled | Sells the % of what has filled. The rest keeps waiting at its price limit | Cancels the rest, then sells the % of what filled |
+| None of it has filled | Nothing happens to it | Cancels it |
+
+  Either way the % counts everything filled in the position, older buys included, and one filled contract stays. A buy that waits for approval is not touched by an update. "Fully out" always cancels the rest.
 - **The % has no starting value and is required before exits are copied**, for "Copy their exits" and "Both". Without it:
   - trading can't be turned on, and a save that would copy exits without one is refused while trading is on or a position is open;
   - a buy that gets there anyway is refused as `close_or_trim_required`;
   - a trim that comes anyway is flagged. "Fully out" needs no %, and still closes.
-- **The setting says what it does, before it is saved:** that it covers both kinds, that the Caller's number is not used, that up to 53 updates were seen for one trade, that each trim sells again, that all buys of a contract from one Caller count together, and that one contract in total stays.
+- **The setting says what it does, before it is saved:** that it covers both kinds, that the Caller's number is not used, that up to 53 updates were seen for one trade, that each trim sells again, that all buys of a contract from one Caller count together, that one contract in total stays, and what each kind does to a buy that is still filling.
 - It is above 0 and at most 100. It belongs to the exit rules, so a Caller can have their own, a copy includes it, and a purchase can keep an earlier one. Then [the newest buy decides](#when-buys-keep-different-exit-rules).
 - A trim is matched like any other exit. One we can't match is flagged.
 - **The same message never trims twice.** Each trim saves one record per message and position (`caller_trims`), also when it sold nothing.
@@ -1359,7 +1378,8 @@ This replaces `allowLottoTrades`, `optionsLottoPct` and `lotto_blocked`. A lotto
 | Anyone | Average | nothing; an Average is never copied | nothing |
 | Followed | Trim, Sell | sells from that Caller's positions | ignored, recorded as `own_targets` |
 | Anyone | Sell, while our buy is waiting or not filled | the buy is cancelled | **the buy is cancelled**; nothing filled is sold |
-| Followed | "Close or trim" update | the same as their trim | ignored |
+| Followed | Trim, while our buy is not fully filled | [the rest is cancelled](#how-much-a-trim-sells), then the trim sells from what filled | ignored |
+| Followed | "Close or trim" update | the same as their trim, but a buy that is still filling goes on | ignored |
 | Unfollowed, position still open | Buy | nothing | nothing |
 | Unfollowed, position still open | Trim, Sell, update | **sells from that Caller's positions only** | ignored |
 | Unfollowed, nothing open | anything | nothing, no record | nothing, no record |
@@ -1425,7 +1445,7 @@ Needed for the decisions above:
 25. **An entry whose feed has no name goes to no Caller.** It is `failed` with the code `missing_caller`, nobody buys it, and the operator is alerted. The mapper on PR #21 does this; the trader has to save the verdict and send the alert.
 26. **Expirations are recorded.** Nothing does that today: an expired contract is only left out of the checks. The broker adapter needs a new read for it, which can answer "this broker doesn't report it". See [How each case counts](#how-each-case-counts).
 27. **A sale's fill is saved with its real price and time.** `filledAt` is set today only when an order filled completely, and to the time we noticed. A sale that filled in part needs it too, with the broker's time where it gives one. Every adapter gives only a real fill price, or none. The Robinhood reader takes the order's `price` when there is none, which must stop.
-28. **A buy that was found late stays recognizable.** `not_found_at` is cleared once it is found, so the trader also saves `foundLateAt` in `order_payload`. Without it, "This buy went through after all" can't be shown after a reload. The orders that could be a buy are kept in memory from the trader's last check, about 15 seconds apart, and pushed to the account when they change.
+28. **A buy that was found late stays recognizable.** `not_found_at` is cleared once it is found, so the trader also saves `foundLateAt` in `order_payload`: the time on our clock when we found it, not when it filled. Without it, "This buy went through after all" can't be shown after a reload. The orders that could be a buy are kept in memory from the trader's last check, about 15 seconds apart, and pushed to the account when they change.
 
 ## Rules per broker
 
@@ -2095,7 +2115,7 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 
 ### What the schema needs
 
-The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `7bb5d64`. It has no tables for the simulated book or for recaps. Whether [Caller results](#caller-results) need any follows with their method.
+The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `120db88`, except `held_before` on `caller_trims`. It has no tables for the simulated book or for recaps. Whether [Caller results](#caller-results) need any follows with their method.
 
 | Addition | For |
 | --- | --- |
@@ -2140,7 +2160,7 @@ Names and columns, the same as PR #23's at that commit:
 | `settings_copies` | `id`, `user_id`, `source_account_id`, `destination_account_id`, `source_version`, `destination_version`, `changes jsonb`, `created_at` |
 | `caller_signals` | `signal_id` (the primary key), `signal_name`, `risk_label` (`High Risk`, `Speculative`, or null for none), `is_test`, `caller_id` (null only when `is_test` is true; a feed renamed to a test name has both), `last_seen_at` |
 | `caller_positions` | `id`, `account_id`, `caller_id`, `symbol`, `option`, unique together, and `trim_fraction`: the part of a contract kept for the next trim |
-| `caller_trims` | one row per event and account (`ingest_event_id`, `account_id`): `position_id`, `share_pct`, `quantity`, `fraction_kept`, `sale_id`. A waiting trim's row is saved when the message arrives, and gets `quantity` and `fraction_kept` on approval |
+| `caller_trims` | one row per event and account (`ingest_event_id`, `account_id`): `position_id`, `share_pct`, `quantity`, `fraction_kept`, `held_before`, `sale_id`. A waiting trim's row is saved when the message arrives, and gets `quantity`, `fraction_kept` and `held_before` on approval. `held_before` is what the position held, filled and not taken by another sale, when the trim was worked out. Without it a trim that sold nothing looks the same whether nothing had filled or one contract was left, and "25% of the 4" can't be shown after a reload |
 | `broker_connect_attempts` | `id`, `user_id`, `session_hash`, `account_id` (null for a new one until it is connected), `broker`, `environment`, `state_hash`, `secrets` (encrypted: the PKCE verifier and client details), `status`, `error_code`, `created_at`, `expires_at`, `used_at` |
 | `missed_exit_notices` | `id`, `account_id`, `caller_id`, `latest_event_id`, `ingest_gap_id`, `message_count`, `opened_at`, `closed_at`; an open one has an event, a gap or both; unique on `(account_id, caller_id)` while `closed_at` is null |
 | `trades`, buys only | adds `open_quantity numeric`, `peak_price numeric` (the highest price seen since the fill), and `exit_rules jsonb`, null by default, holding a complete `ExitRules` with off written as 0 |
@@ -2258,6 +2278,9 @@ A table check sees one row, so the five checks above cover the account's own set
 106. A Caller sells while a buy is not found. After it is found and its order has ended, one waiting sale asks "Riley has sold since. Sell yours?", under Needs attention. Nothing is sold without a click. After a trim in the meantime there is none.
 107. Riley's exit names XYZ $100 call 1/23, which they never called. An account that holds Riley's XYZ $100 call 1/16 gets a notice that names both. One that holds only Riley's ABC, or XYZ from another Caller, gets none and sees the message in Activity. The same goes for any flagged exit with a ticker we can read. With none, every account that holds something from Riley and copies their exits gets the notice. For a "Close or trim" update the notice doesn't say that Riley sold.
 108. A user can enter, replace and remove a phone number in Settings. Without one, everything else works, and nothing asks for it.
+109. With 4 of 10 filled at 25%, a "Close or trim" update sells 1, and the other 6 keep waiting at the same limit under the same order. Activity says "25% of the 4 filled so far", also after a reload and after more has filled. When the 6 fill, the position holds 9, and the next update counts all 9.
+110. With nothing filled, an update sells nothing, cancels nothing and opens no notice. With 1 of 10 filled it sells nothing either. Each has its own text under Other, and the buy's row stays as it was. A buy that waits for approval still waits.
+111. In the same case the Caller's own Trim cancels the 6 and sells 1 of the 4, and with nothing filled it cancels the buy. A Sell cancels the rest and sells everything that filled. With own exits, an update and a Trim do nothing, and a Sell only cancels the rest.
 
 ## Testing Decisions
 
