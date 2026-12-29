@@ -168,24 +168,115 @@ async function captureWebSocket(seconds) {
   });
 }
 
+function appendJsonl(jsonlPath, record) {
+  appendFileSync(jsonlPath, JSON.stringify(record) + "\n");
+}
+
+/** Likely tradeable signal vs noise (parser skip, mentorship spam, etc.). */
+function isTradeRelevantActivityItem(item) {
+  if (!item || typeof item !== "object") return false;
+  if (item.contract != null || item.symbol) return true;
+  if (item.alertId) return true;
+  if (item.reasonCode === "no_entry_recognized") return false;
+  const placed = (item.counts?.orderPlaced ?? 0) > 0 || (item.counts?.expected ?? 0) > 0;
+  if (placed) return true;
+  return /order|fill|trade|entry|exit|trim|sell|buy/i.test(
+    `${item.state ?? ""} ${item.title ?? ""} ${item.summary ?? ""}`,
+  );
+}
+
+async function fetchActivity(cursor) {
+  const path = cursor ? `/api/activity?cursor=${encodeURIComponent(cursor)}` : "/api/activity";
+  return fetchEndpoint(path);
+}
+
+async function runWebSocketSidecar(jsonlPath, endAtMs) {
+  const url = wsUrl;
+  if (!url) {
+    console.log(
+      "[websocket] skipped — set RELAYDESK_WS_URL from intercept.mjs HAR (live push alongside REST poll)",
+    );
+    return { skipped: true };
+  }
+
+  const token = getAccessToken();
+  if (!token) return { skipped: true, reason: "no bearer" };
+
+  const { default: WebSocket } = await import("ws");
+  console.log(`[websocket] connecting ${url} until listen ends`);
+
+  return new Promise((resolve) => {
+    const ws = new WebSocket(url, { headers: { authorization: `Bearer ${getAccessToken()}` } });
+    let closed = false;
+
+    const finish = (summary) => {
+      if (closed) return;
+      closed = true;
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+      resolve(summary);
+    };
+
+    ws.on("open", () => {
+      appendJsonl(jsonlPath, { at: new Date().toISOString(), kind: "websocket_open", url });
+      console.log("[websocket] open");
+    });
+
+    ws.on("message", (data) => {
+      let payload = data.toString();
+      if (payload.length > 200_000) payload = payload.slice(0, 200_000) + "…";
+      appendJsonl(jsonlPath, { at: new Date().toISOString(), kind: "websocket_in", url, payload });
+      if (/signal|alert|trade|order|contract/i.test(payload)) {
+        console.log("[websocket] trade-related frame", payload.slice(0, 200));
+      }
+    });
+
+    ws.on("error", (err) => {
+      appendJsonl(jsonlPath, { at: new Date().toISOString(), kind: "websocket_error", message: String(err) });
+    });
+
+    ws.on("close", () => {
+      if (!closed && Date.now() < endAtMs) console.warn("[websocket] closed early — will rely on REST poll");
+    });
+
+    const tick = setInterval(() => {
+      if (Date.now() >= endAtMs) {
+        clearInterval(tick);
+        finish({ url, ok: true });
+      }
+    }, 2000);
+  });
+}
+
 async function listenActivity(totalSeconds) {
   const jsonlPath = join(outDir, `relaydesk-signals-${new Date().toISOString().slice(0, 10)}.jsonl`);
-  const seen = new Set();
+  const seenItemIds = new Set();
   const intervalSec = 30;
   const end = Date.now() + totalSeconds * 1000;
   let consecutive401 = 0;
+  let pollCount = 0;
+  let activityCursor = null;
 
   console.log(
-    `Listening: GET /api/activity every ${intervalSec}s for ${totalSeconds}s (~${Math.round(totalSeconds / 3600)}h) → ${jsonlPath}`,
+    `Listening: RelayDesk outbound API (not inbound webhooks to this script).\n` +
+      `  • GET /api/activity every ${intervalSec}s (+ cursor when available)\n` +
+      `  • GET /api/trades every ~5 polls\n` +
+      `  • WebSocket if RELAYDESK_WS_URL is set\n` +
+      `  ~${Math.round(totalSeconds / 3600)}h → ${jsonlPath}`,
   );
+
+  const wsPromise = runWebSocketSidecar(jsonlPath, end);
 
   while (Date.now() < end) {
     await ensureAccessToken();
-    let snap = await fetchEndpoint("/api/activity");
+    let snap = await fetchActivity(activityCursor);
     if (snap.status === 401 && hasRefreshCredentials()) {
       try {
         await refreshIdToken("401");
-        snap = await fetchEndpoint("/api/activity");
+        snap = await fetchActivity(activityCursor);
       } catch (err) {
         console.error("[firebase]", err.message);
       }
@@ -201,34 +292,56 @@ async function listenActivity(totalSeconds) {
     } else {
       consecutive401 = 0;
     }
-    const ids = collectAlertIds(snap.body);
-    for (const id of ids) {
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const line = JSON.stringify({
-        at: new Date().toISOString(),
-        kind: "activity_id_discovered",
-        id,
-        status: snap.status,
-      });
-      appendFileSync(jsonlPath, line + "\n");
-      console.log("[new id]", id);
+
+    pollCount += 1;
+    if (snap.status === 200 && snap.body && typeof snap.body === "object") {
+      if (snap.body.nextCursor) activityCursor = snap.body.nextCursor;
+      const items = Array.isArray(snap.body.items) ? snap.body.items : [];
+      for (const item of items) {
+        const id = item?.id;
+        if (!id || seenItemIds.has(id)) continue;
+        seenItemIds.add(id);
+        const tradeRelevant = isTradeRelevantActivityItem(item);
+        appendJsonl(jsonlPath, {
+          at: new Date().toISOString(),
+          kind: tradeRelevant ? "signal_candidate" : "activity_item",
+          id,
+          item,
+        });
+        console.log(tradeRelevant ? "[signal_candidate]" : "[activity_item]", id, item.title ?? item.state ?? "");
+      }
     }
-    appendFileSync(
-      jsonlPath,
-      JSON.stringify({
+
+    if (pollCount % 5 === 0) {
+      const trades = await fetchEndpoint("/api/trades?limit=30");
+      if (trades.status === 200) {
+        appendJsonl(jsonlPath, {
+          at: new Date().toISOString(),
+          kind: "trades_poll",
+          status: trades.status,
+          body: trades.body,
+        });
+        console.log("[trades_poll] ok");
+      }
+    }
+
+    if (pollCount === 1) {
+      appendJsonl(jsonlPath, {
         at: new Date().toISOString(),
-        kind: "activity_poll",
+        kind: "activity_snapshot",
         status: snap.status,
-        body: snap.status === 200 ? snap.body : snap.body?.slice?.(0, 500) ?? snap.body,
-      }) + "\n",
-    );
+        body: snap.body,
+      });
+    }
+
     if (snap.status === 401) {
       console.warn("[activity_poll] 401 — add RELAYDESK_FIREBASE_* refresh credentials or paste new accessToken");
     }
     await new Promise((r) => setTimeout(r, intervalSec * 1000));
   }
-  return { jsonlPath, uniqueIds: [...seen] };
+
+  const wsSummary = await wsPromise;
+  return { jsonlPath, uniqueIds: [...seenItemIds], websocket: wsSummary };
 }
 
 async function main() {
