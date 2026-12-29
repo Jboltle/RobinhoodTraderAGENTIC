@@ -4,7 +4,7 @@ Phase 0 checklist. Prepared Dec 29, 2026. All times UTC.
 
 | | |
 | --- | --- |
-| **Decision** | **TBD.** No go until checks 1 to 3 pass and the account owner has settled the [Terms question](#terms-of-service) |
+| **Decision** | **TBD.** No go until checks 1 to 3 pass and the scope of [RelayDesk's permission](#terms-of-service) is recorded |
 | Decided by / date | TBD |
 | Capture file (JSONL or HAR) behind the decision | TBD |
 
@@ -49,15 +49,17 @@ Proposed N: **120 seconds**, end to end. The trader already records anything old
 
 Can we build a `Callout` ([`types.ts`](../../server/src/shared/types.ts)) without an LLM?
 
+The field names and formats below are from the capture. **The example contract, price and signal name are invented**, because this repo is public.
+
 | # | We need | RelayDesk field | Status | Still open | Settled by |
 | --- | --- | --- | --- | --- | --- |
-| 2.1 | Ticker | `symbol`: `"CRWV"` | Seen | How often it is null on an entry | JSONL |
-| 2.2 | Strike, expiry, call or put | `contract`: `"CRWV 2027-01-15 60 CALL"`; `direction`: `"call"` | Seen | Share of entries that parse; puts, decimal strikes, multi-leg | JSONL |
-| 2.3 | Entry price | `alertPrice`: `"3.32"` (a string) | Seen | How often it is missing (`alertPriceMissingReason` exists); what `alertPriceHigh` means | JSONL |
+| 2.1 | Ticker | `symbol`: `"ACME"` | Seen | How often it is null on an entry | JSONL |
+| 2.2 | Strike, expiry, call or put | `contract`: `"ACME 2030-01-18 125 CALL"`; `direction`: `"call"` | Seen | Share of entries that parse; puts, decimal strikes, multi-leg | JSONL |
+| 2.3 | Entry price | `alertPrice`: `"4.50"` (a string) | Seen | How often it is missing (`alertPriceMissingReason` exists); what `alertPriceHigh` means | JSONL |
 | 2.4 | Side: Buy | `eventType`: `"entry"` | Seen | Whether an **Average** also arrives as `entry`. We never copy an Average, so one read as a Buy opens a position we should not have. | JSONL, checked against the Caller's posts |
 | 2.5 | Side: Trim or Sell, and how much | None seen | TBD | Same gap as 1.5 | JSONL, then new run |
 | 2.6 | Size | None seen | Partial | Not a blocker: `Callout` allows no size, and an option with none is sized as `small` | JSONL |
-| 2.7 | Caller id | `signalId`, `signalName`: `"Bishop Alerts"` | Partial | No Discord author id seen, and Following matches on that id. Needs a `signalId` to Caller mapping, and proof that one signal is one Caller. | JSONL |
+| 2.7 | Caller id | `signalId`, `signalName`: `"Example Alerts"` | Partial | No Discord author id seen, and Following matches on that id. Needs a `signalId` to Caller mapping, and proof that one signal is one Caller. | JSONL |
 | 2.8 | Time posted | `occurredAt` | Seen | Whether it is the Discord post time or RelayDesk's processing time | New run |
 
 ## 3. Stability
@@ -103,17 +105,24 @@ From the Phase 0 plan: if any of checks 1 to 3 fails, the new build is blocked o
 | 3. Stability | One permanent id per callout | TBD, promising | Build a key from `signalId`, `contract` and `occurredAt`, if those prove stable |
 | 4. Auth | Unattended refresh for a full session | TBD, promising | Manual sign-in; not suitable for 24/5 |
 | 5. Rate limits | A full session with no `429` | TBD | Poll less often, still within N |
-| Terms of Service | Owner's decision recorded here | TBD | No-go |
+| Terms of Service | RelayDesk's permission covers automated trading and other users' accounts | Permission given, as reported by the account holder on Dec 29; scope not recorded yet | No-go for whatever it does not cover |
 
 ### Terms of Service
 
-The account owner has to decide this one; it is not legal advice. [RelayDesk's Terms](https://www.relaydesk.io/terms) (updated Dec 3, 2026) prohibit:
+On Dec 29, 2026 the account holder reported that RelayDesk gave permission. Its scope is not recorded yet:
+
+| Does it cover | Answer |
+| --- | --- |
+| Automated trading on the callouts | TBD |
+| Trading them in other users' accounts | TBD |
+
+Why the scope matters: without permission, [RelayDesk's Terms](https://www.relaydesk.io/terms) (updated Dec 3, 2026) prohibit:
 
 - attempts to "reverse engineer, hack, or compromise our systems" (§7)
 - using the platform "to develop competing services" (§16.3)
 - to "access, ingest, redistribute, or commercially exploit publisher content, communities, channels, or messages without the necessary permissions" (§16.3)
 
-The last one matters most here: the plan is to ingest a community's callouts and trade them for several users. Asking RelayDesk or the community for permission would settle it.
+The plan is to ingest a community's callouts and trade them for several users. This section is not legal advice.
 
 ## Fix the capture script before the next run
 
@@ -129,7 +138,7 @@ These are problems in [`capture-api-endpoints.mjs`](https://github.com/Jboltle/R
 ## Closing this out
 
 1. Run the **JSONL** rows against the existing file. No new RelayDesk traffic is needed.
-2. Get the owner's answer on the Terms before any new capture.
+2. Record the scope of RelayDesk's permission under [Terms of Service](#terms-of-service).
 3. Fix the script and record one full regular session (14:30 to 21:00), noting each on-screen callout and its time.
 4. Replace each status here with the result and the file it came from, then fill in the decision at the top.
 
