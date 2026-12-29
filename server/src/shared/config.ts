@@ -163,6 +163,8 @@ export const config = {
   relaydeskFirebaseApiKey: env.RELAYDESK_FIREBASE_API_KEY?.trim() || null,
   /** Long-lived login to the owner's RelayDesk account; treat it like a password. */
   relaydeskFirebaseRefreshToken: env.RELAYDESK_FIREBASE_REFRESH_TOKEN?.trim() || null,
+  /** relaydesk/regularCheck.ts checks the range, so that a bad value cannot stop the trader. */
+  relaydeskCheckIntervalSeconds: num(env.RELAYDESK_CHECK_INTERVAL_SECONDS?.trim() || undefined, 5),
 
   // ---- Fill read-back ----------------------------------------------------------
   /**
