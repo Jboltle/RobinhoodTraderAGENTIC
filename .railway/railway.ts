@@ -4,17 +4,17 @@ import { defineRailway, github, postgres, preserve, project, service, volume } f
 const BRANCHES = { production: "main", Staging: "staging", "callout-trader": "relaydesk" };
 
 // Which callout-trader services exist. A service that is off is left out of the plan,
-// so nothing can start it. Turning one off again deletes it from callout-trader.
-// The trader needs the ported schema and a sign-in with a password first, and
-// each service needs its preserve() variables set in Railway.
+// so nothing can start it. Turning one off again deletes it from callout-trader
+// with its variables. The trader needs the ported schema and a sign-in with a
+// password first. README.md has the order for turning one on.
 const CALLOUT_TRADER_RUNS = { trader: false, worker: false };
 
 // The port callout-trader's site finds its trader on; the trader has no public address.
 const CALLOUT_TRADER_PORT = "3000";
 
 // One file for all Railway environments. `railway config plan` against
-// production must always report no changes: production is described here, never
-// applied from here. Railway does not read this file during deploys.
+// production must always report no changes. Production and Staging are described
+// here, never applied from here. Railway does not read this file during deploys.
 export default defineRailway((ctx) => {
   const environment = Object.entries(BRANCHES).find(([name]) => ctx.isEnvironment(name));
   // An environment this file has never heard of must not get a trader.
@@ -24,6 +24,11 @@ export default defineRailway((ctx) => {
   const branch = environment[1];
   const isProd = ctx.isEnvironment("production");
   const isCalloutTrader = ctx.isEnvironment("callout-trader");
+  // Refused whatever the token can reach. `apply --plan <file>` does not run this
+  // file, so a saved plan gets past the check: never use one.
+  if (ctx.command !== "plan" && !isCalloutTrader) {
+    throw new Error(`Refusing to ${ctx.command ?? "run an unknown command"} on "${ctx.environment}": this file is only ever applied to callout-trader.`);
+  }
   const hasTrader = !isCalloutTrader || CALLOUT_TRADER_RUNS.trader;
   const calloutTraderUrl = "http://${{RobinhoodTradingServer.RAILWAY_PRIVATE_DOMAIN}}:" + CALLOUT_TRADER_PORT;
   const stagingTraderUrl = "https://${{RobinhoodTradingServer.RAILWAY_PUBLIC_DOMAIN}}";
@@ -35,8 +40,9 @@ export default defineRailway((ctx) => {
   // Spread, not replace: the import overwrote the region postgres() had just set,
   // which production tolerates but would leave a new database without one.
   Postgres.deploy = { ...Postgres.deploy, limitOverride: { containers: { cpu: 1, memoryBytes: 1000000000 } } };
-  // callout-trader's database has no public address.
-  Postgres.networking = { privateNetworkEndpoint: "postgres", ...(isCalloutTrader ? {} : { tcpProxies: { "5432": {} } }) };
+  // Null closes a public address on callout-trader's database; leaving the port
+  // out would only ignore one that somebody opened.
+  Postgres.networking = { privateNetworkEndpoint: "postgres", tcpProxies: { "5432": isCalloutTrader ? null : {} } };
   const postgresVolume = volume("postgres-volume", { alerts: { usage: { "100": {}, "80": {}, "95": {} } }, allowOnlineResize: true, region: "us-east4-eqdc4a", sizeMB: 5000 });
   const RobinhoodTradingServer = service("RobinhoodTradingServer", {
     source: github("Jboltle/RobinhoodTraderAGENTIC", { branch, checkSuites: isCalloutTrader, rootDirectory: "server/" }),
@@ -83,7 +89,7 @@ export default defineRailway((ctx) => {
           }),
       JEV_API_KEY: preserve(),
       LLM_MODEL: preserve(),
-      NODE_ENV: preserve(),
+      NODE_ENV: isCalloutTrader ? "production" : preserve(),
       RH_TOKENS_VAULT_KEY: preserve(),
     },
   });
@@ -118,18 +124,24 @@ export default defineRailway((ctx) => {
       SUPABASE_DB_URL: Postgres.env.DATABASE_URL,
       RELAYDESK_FIREBASE_API_KEY: preserve(),
       RELAYDESK_FIREBASE_REFRESH_TOKEN: preserve(),
+      HEALTHCHECKS_WORKER_URL: preserve(),
+      // The worker's own notices check. The trader will need a different one.
+      HEALTHCHECKS_NOTICE_URL: preserve(),
       LLM_MODEL: preserve(),
-      NODE_ENV: preserve(),
+      NODE_ENV: "production",
     },
   });
 
   return project("RobinhoodTrader", {
+    // @ts-expect-error The pinned SDK's types miss this option. Newer versions have
+    // it, but from 3.19.1 on they change what this file describes for production.
     variables: { managed: true },
     resources: [
       ...(hasTrader ? [RobinhoodTradingServer] : []),
       Postgres,
       RobinhoodTraderWebsite,
-      postgresVolume,
+      // A new database comes with its own volume; declaring one adds a second, unused.
+      ...(isCalloutTrader ? [] : [postgresVolume]),
       ...(isCalloutTrader && CALLOUT_TRADER_RUNS.worker ? [RelayDeskWorker] : []),
     ],
   });

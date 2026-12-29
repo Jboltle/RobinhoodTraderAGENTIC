@@ -1,0 +1,45 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createRailwayContext, project } from "railway/iac";
+import program from "./railway.ts";
+
+const PAPER_ONLY = { type: "literal", value: "paper_only" };
+
+const evaluate = async (environment: string, command?: string) => program(createRailwayContext({ environment, command }), project);
+const resourceNames = async (environment: string): Promise<string[]> =>
+  ((await evaluate(environment, "plan")).resources ?? []).flat().map((resource) => resource.name);
+
+for (const environment of ["production", "Staging"]) {
+  test(`${environment} can be planned but never applied`, async () => {
+    await assert.doesNotReject(evaluate(environment, "plan"));
+    await assert.rejects(evaluate(environment, "apply"), /Refusing to apply/);
+    await assert.rejects(evaluate(environment), /Refusing to/);
+  });
+}
+
+test("callout-trader can be planned and applied", async () => {
+  await assert.doesNotReject(evaluate("callout-trader", "plan"));
+  await assert.doesNotReject(evaluate("callout-trader", "apply"));
+});
+
+for (const environment of ["RelayDesk", "Callout-Trader", "staging", "Production", "pr-40", ""]) {
+  test(`an unknown environment throws: "${environment}"`, async () => {
+    await assert.rejects(evaluate(environment, "plan"), /does not describe the environment/);
+  });
+}
+
+test("callout-trader starts with only a database and the website", async () => {
+  assert.deepEqual(await resourceNames("callout-trader"), ["Postgres", "RobinhoodTraderWebsite"]);
+});
+
+test("callout-trader's database has no public address", async () => {
+  const { resources = [] } = await evaluate("callout-trader", "plan");
+  const database = resources.flat().find((resource) => resource.name === "Postgres");
+  assert.deepEqual((database as { networking?: { tcpProxies?: unknown } }).networking?.tcpProxies, { "5432": null });
+});
+
+test("Staging trades on paper only", async () => {
+  const { resources = [] } = await evaluate("Staging", "plan");
+  const trader = resources.flat().find((resource) => resource.name === "RobinhoodTradingServer");
+  assert.deepEqual((trader as { variables?: Record<string, unknown> }).variables?.TRADE_EXECUTION_MODE, PAPER_ONLY);
+});

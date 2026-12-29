@@ -372,24 +372,52 @@ Every step runs outside market hours with PostgreSQL 18 client tools. To apply a
 
 Railway's `callout-trader` environment holds the version that reads RelayDesk alerts instead of Discord. It deploys from the `relaydesk` branch once CI passes and has its own Postgres. It has no Discord token and no broker or parser keys, and its services never sleep.
 
-It starts with the dashboard and Postgres only, neither with a public address, and the dashboard answers 503 on `/api`. `CALLOUT_TRADER_RUNS` in [`.railway/railway.ts`](.railway/railway.ts) turns on the trader (`paper_only`, `DECISION_ENGINE=jev`) and the RelayDesk worker. Set a service's `preserve()` variables in Railway before you turn it on; turning it off again deletes the service.
+It starts with the dashboard and Postgres only, neither with a public address, and the dashboard answers 503 on `/api`. `CALLOUT_TRADER_RUNS` in [`.railway/railway.ts`](.railway/railway.ts) turns on the RelayDesk worker and the trader (`paper_only`, `DECISION_ENGINE=jev`).
+
+It is the only environment the file can be applied to. Run this from an up-to-date `relaydesk` checkout, with a project token for `callout-trader` only in `RAILWAY_TOKEN` and no `RAILWAY_API_TOKEN`:
 
 ```bash
-railway config plan --environment callout-trader
+(cd .railway && npm ci)
+railway config plan --environment production       # must be refused; if it prints a plan, the token is too wide: stop
+railway config plan --environment callout-trader   # read it before every apply
 railway config apply --environment callout-trader
 ```
+
+- **Never apply a saved plan** (`railway config apply --plan <file>`). It does not run the file, so it gets past the check that protects `production` and `Staging`.
+- **Before the first apply, the environment must be empty:** no services, volumes, deployments, variables (shared ones included) or staged changes. The plan must show a Create line for both `Postgres` and `RobinhoodTraderWebsite`, and `0 to destroy`. A service that already exists gets no Create line and keeps its data, its variables and its public address.
+- **Do not add `--confirm-destructive`** unless you mean to delete what the plan lists. An apply deletes services, and variables on them, that the file leaves out.
+
+To turn on a service, one at a time and the worker first:
+
+1. Apply the tables it needs. If that takes a public database address, the next apply removes it; check that it did.
+2. Turn it on in `CALLOUT_TRADER_RUNS`, merge, then plan and apply. A service that is off does not exist yet, so its variables cannot be set earlier. The first start fails without them, which is harmless.
+3. Set each variable below. This form keeps the value off the command line: `railway variable set <NAME> --stdin --skip-deploys --service <service> --environment callout-trader`. The plan does not warn about one that was never set.
+4. Start it: `railway redeploy --service <service> --environment callout-trader --from-source --yes`. For the trader, check that the log says `execution policy` with `paper_only`.
+
+| Variable | Service | Who sets it |
+| --- | --- | --- |
+| `SUPABASE_DB_URL` | trader, worker | The file, as a reference inside `callout-trader` |
+| `API_URL` | dashboard | The same, once the trader is on |
+| `TRADE_EXECUTION_MODE`, `DECISION_ENGINE`, `PORT` | trader | The file, as fixed values |
+| `NODE_ENV` | trader, worker | The file, as a fixed value |
+| `RH_TOKENS_VAULT_KEY` | trader | The owner: a new one from `openssl rand -hex 32`, **never production's** |
+| `JEV_API_KEY` | trader | The owner: a separate key, **never production's**. The trader does not start without it |
+| `LLM_MODEL` | trader, worker | Anyone; it is not a secret |
+| `RELAYDESK_FIREBASE_API_KEY`, `RELAYDESK_FIREBASE_REFRESH_TOKEN` | worker | The owner, from a signed-in RelayDesk tab. The refresh token is a login |
+| `HEALTHCHECKS_WORKER_URL`, `HEALTHCHECKS_NOTICE_URL` | worker | The owner, from Healthchecks.io. Treat them as secrets |
+
+An apply deletes any variable set by hand that the file does not list, so add it to the file first. To pause a service, use `railway down --service <service> --environment callout-trader`; turning it off in the file deletes it with its variables.
 
 ### Staging
 
 Railway's `Staging` environment is production without the Listener: the trader, the dashboard and its own Postgres, under the same service names, deploying from the `staging` branch. A change is merged to `staging`, checked there, then merged to `main`.
 
-All three environments (`production`, `Staging` and [`callout-trader`](#callout-trader)) are described in one file, [`.railway/railway.ts`](.railway/railway.ts) (Railway infrastructure as code). Railway does not read it during deploys, so committing it deploys nothing; it changes Railway only through `railway config apply`. For any other environment name the file throws an error. Secrets stay in Railway (`preserve()` in the file).
+All three environments (`production`, `Staging` and [`callout-trader`](#callout-trader)) are described in one file, [`.railway/railway.ts`](.railway/railway.ts) (Railway infrastructure as code). Railway does not read it during deploys, so committing it deploys nothing; it changes Railway only through `railway config apply`, which the file refuses for `production` and `Staging` whatever the token. For any other environment name it throws an error. Secrets stay in Railway (`preserve()` in the file).
 
 ```bash
 (cd .railway && npm ci)                        # the `railway` SDK that evaluates the file
 railway config plan --environment production   # must always report no changes
-railway config plan --environment Staging      # what applying the file would change on staging
-railway config apply --environment Staging     # staging only; production is never applied from the file
+railway config plan --environment Staging      # how staging differs from the file
 ```
 
 What keeps staging apart from production:
