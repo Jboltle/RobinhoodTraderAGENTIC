@@ -114,7 +114,7 @@ select 1 from ingest_verdicts v
  limit 1;
 ```
 
-An entry without a ticker could be in any, and an unnamed one without a Caller could be anyone's, so both count. The last three codes can also be on an ordinary message, which has no ticker, so those count only with one. The operator clears an entry by setting `acknowledged_at`. That ends this, and the alert on `missing_caller` and `renamed_to_test`. Nothing else ends them.
+An entry without a ticker could be in any, and an unnamed one without a Caller could be anyone's, so both count. The last three codes can also be on an ordinary message, which has no ticker, so those count only with one. **The operator is alerted about every entry that can flag an exit this way**, so also about one whose contract we could not read, not only about `missing_caller` and `renamed_to_test`. They clear it by setting `acknowledged_at`, which ends both the alert and the flagging. Nothing else ends them.
 
 **"Sold X of Y"** goes into `sold_count` and `position_count` on the event, in the verdict's transaction. X is the Caller's running total, so a later card is compared with the highest ones since their trade opened.
 
@@ -169,7 +169,7 @@ It gets `not_found_at` too, but nobody can send it again. The trader keeps looki
 
 Once the order is found, one transaction makes the row an ordinary purchase. That includes the trader that sent it and gets its answer only now. Lock the row, and stop if `not_found_at` is already null. Then:
 
-1. Save the broker's order id, fill, price and [times](#the-times-of-an-order), and clear `not_found_at`.
+1. Save the broker's order id, fill, price and [times](#the-times-of-an-order), and clear `not_found_at`. Also save the current time in `order_payload` as `foundLateAt`, and keep it when later answers are saved. With the mark gone, only this still shows that the buy went through after all.
 2. Link the sales that may have sold its contracts, as below.
 3. If the Caller posted a sell in the meantime, and the purchase copies exits, save the last one's event in `missed_sell_event_id`. A trim is not made up for.
 
