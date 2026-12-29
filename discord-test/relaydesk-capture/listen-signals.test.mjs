@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { WebSocketServer } from "ws";
-
+import { fakeToken, startFakeRelayDesk, waitFor } from "./fake-relaydesk.mjs";
 import {
   activityItems,
   createBearerSource,
@@ -22,7 +20,6 @@ import {
 } from "./listen-signals.mjs";
 
 const FAST_POLL_MS = 20;
-const WAIT_LIMIT_MS = 3_000;
 
 const entry = (id, extra = {}) => ({
   id: `activity-${id}`,
@@ -40,51 +37,11 @@ const signalFrame = (id, event = "signal_received") => ({
   data: { alertId: `alert-${id}`, symbol: "XYZ" },
 });
 
-const fakeToken = (name, expSeconds) =>
-  `${name}.${Buffer.from(JSON.stringify({ exp: expSeconds })).toString("base64url")}.sig`;
-
-async function waitFor(condition, description) {
-  const deadline = Date.now() + WAIT_LIMIT_MS;
-  while (!condition()) {
-    if (Date.now() > deadline) assert.fail(`timed out waiting for ${description}`);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
-
 /** Fake RelayDesk plus a running listener. Handlers may be swapped mid-test. */
-async function startHarness(t, { onActivity, onAuth, onUpgrade, answersPing = true, tokens = ["good"], listener = {} }) {
+async function startHarness(t, { tokens = ["good"], listener = {}, ...handlers }) {
   const outputDir = mkdtempSync(join(tmpdir(), "relaydesk-listen-"));
-  const harness = { requests: [], authFrames: [], sockets: [], tokens, onActivity, onAuth, outputDir, logs: [], acceptsSockets: true };
-
-  const http = createServer((req, res) => {
-    const url = new URL(req.url, "http://localhost");
-    const token = req.headers.authorization?.replace("Bearer ", "");
-    // Editors and cloud VMs probe newly opened local ports; those are not the listener.
-    if (!token) return res.writeHead(401).end();
-    harness.requests.push({ method: req.method, path: url.pathname, cursor: url.searchParams.get("cursor"), token });
-    const { status = 200, headers = {}, body } = harness.onActivity({ cursor: url.searchParams.get("cursor"), token });
-    res.writeHead(status, { "content-type": "application/json", ...headers });
-    res.end(typeof body === "string" ? body : JSON.stringify(body ?? {}));
-  });
-  await new Promise((resolve) => http.listen(0, "127.0.0.1", resolve));
-  const wss = new WebSocketServer({ noServer: true });
-  harness.upgrades = 0;
-  http.on("upgrade", (req, socket, head) => {
-    harness.upgrades += 1;
-    if (onUpgrade?.(socket) || !harness.acceptsSockets) return socket.destroy();
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws));
-  });
-  wss.on("connection", (socket) => {
-    harness.sockets.push(socket);
-    socket.on("message", (data) => {
-      const frame = JSON.parse(data.toString());
-      if (frame.type === "ping" && answersPing) socket.send(JSON.stringify({ type: "pong" }));
-      if (frame.type !== "auth") return;
-      harness.authFrames.push(frame);
-      const reply = harness.onAuth ? harness.onAuth(frame) : { type: "authenticated" };
-      if (reply) socket.send(JSON.stringify(reply));
-    });
-  });
+  const harness = await startFakeRelayDesk(handlers);
+  Object.assign(harness, { tokens, outputDir, logs: [] });
 
   harness.records = () =>
     readdirSync(outputDir).flatMap((name) =>
@@ -92,14 +49,12 @@ async function startHarness(t, { onActivity, onAuth, onUpgrade, answersPing = tr
     );
   harness.events = () => harness.records().filter((r) => r.record === "event");
   harness.transport = (kind) => harness.records().filter((r) => r.kind === kind);
-  harness.push = (frame) => harness.sockets.at(-1).send(JSON.stringify(frame));
 
   const stop = new AbortController();
-  const { port } = http.address();
   const running = runListener({
     readCandidates: () => harness.tokens,
-    baseUrl: `http://127.0.0.1:${port}`,
-    wsUrl: `ws://127.0.0.1:${port}/ws`,
+    baseUrl: harness.baseUrl,
+    wsUrl: harness.wsUrl,
     outputDir,
     pollMs: FAST_POLL_MS,
     tokenRecheckMs: FAST_POLL_MS,
@@ -119,9 +74,7 @@ async function startHarness(t, { onActivity, onAuth, onUpgrade, answersPing = tr
   };
   t.after(async () => {
     await harness.stop();
-    for (const socket of wss.clients) socket.terminate();
-    http.closeAllConnections();
-    await new Promise((resolve) => http.close(resolve));
+    await harness.close();
     rmSync(outputDir, { recursive: true, force: true });
   });
   return harness;
@@ -379,6 +332,56 @@ test("a token refused twice pauses until a new one appears", async (t) => {
 
   h.tokens = ["fresh", "expired"];
   await waitFor(() => h.events().length === 1 && h.transport("authenticated").length === 1, "recovery");
+});
+
+test("a good token refused twice during an outage is used again later", async (t) => {
+  const inAnHour = Math.floor(Date.now() / 1000) + 3_600;
+  let isDown = true;
+  const h = await startHarness(t, {
+    tokens: [fakeToken("good", inAnHour)],
+    onActivity: () => (isDown ? { status: 401 } : { body: { items: [entry(1)] } }),
+    listener: { refusedTokenRetryMs: 150 },
+  });
+  await waitFor(() => h.transport("token_rejected").length === 1, "REST to pause");
+  assert.equal(h.requests.length, 2);
+  isDown = false;
+  await waitFor(() => h.events().length === 1, "recovery");
+  const summary = await h.stop();
+  assert.ok(Date.parse(summary.lastCompletePollAt) > Date.now() - 1_000);
+});
+
+test("an expired token that was refused is not tried again", () => {
+  const expired = fakeToken("old", 1_000);
+  const bearer = createBearerSource(() => [expired], { retryMs: 0 });
+  for (let i = 0; i < 2; i += 1) bearer.refuse(expired);
+  assert.equal(bearer.current(), null);
+});
+
+test("an open socket is sent the new token without reconnecting", async (t) => {
+  const h = await startHarness(t, {
+    tokens: ["first"],
+    onActivity: () => ({ body: { items: [] } }),
+    listener: { socketTiming: { pingMs: 20 } },
+  });
+  await waitFor(() => h.transport("authenticated").length === 1, "login");
+  h.tokens = ["second"];
+  await waitFor(() => h.transport("login_replaced").length === 1, "new login");
+  assert.deepEqual(h.authFrames.map((frame) => [frame.token, frame.signalEvents]), [["first", true], ["second", true]]);
+  assert.equal(h.sockets.length, 1);
+  assert.equal(h.transport("closed").length, 0);
+});
+
+test("a socket that does not answer the new token is replaced", async (t) => {
+  const h = await startHarness(t, {
+    tokens: ["first"],
+    onActivity: () => ({ body: { items: [] } }),
+    onAuth: () => (h.authFrames.length === 2 ? null : { type: "authenticated" }),
+    listener: { socketTiming: { pingMs: 20, authTimeoutMs: 40 } },
+  });
+  await waitFor(() => h.transport("authenticated").length === 1, "login");
+  h.tokens = ["second"];
+  await waitFor(() => h.transport("authenticated").length === 2, "new connection");
+  assert.equal(h.authFrames.at(-1).token, "second");
 });
 
 test("one stray 401 does not stop REST", async (t) => {
@@ -688,6 +691,22 @@ test("one item cannot fill the file with updates", async (t) => {
   assert.equal(h.transport("update_limit_reached").length, 1);
   assert.ok(summary.events.updated > 3);
   assert.equal(summary.updatesByField.flips, summary.events.updated);
+});
+
+test("a final state is saved even when another field has used up the item's limit", async (t) => {
+  let tick = 0;
+  let state = "active";
+  const h = await startHarness(t, {
+    onActivity: () => {
+      tick += 1;
+      const steady = [2, 3, 4, 5].map((id) => entry(id));
+      return { body: { items: [entry(1, { lastPrice: tick, state }), ...steady] } };
+    },
+    listener: { maxUpdatesPerItem: 3 },
+  });
+  await waitFor(() => h.transport("update_limit_reached").length === 1, "the limit");
+  state = "exited";
+  await waitFor(() => h.events().some((r) => r.raw.state === "exited"), "the final state");
 });
 
 test("the file shows the run was alive, with rate limits and clock offset", async (t) => {

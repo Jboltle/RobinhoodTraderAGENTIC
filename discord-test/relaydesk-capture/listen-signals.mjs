@@ -42,6 +42,8 @@ const OWNER_ONLY = 0o600;
 const SETTLE_MS = 60_000;
 /** A single 401 or auth_error can be a hiccup; a second in a row means the token is dead. */
 const MAX_REFUSALS_IN_A_ROW = 2;
+/** An outage can refuse a good token twice, so one that has not expired is tried again. */
+const REFUSED_TOKEN_RETRY_MS = 5 * 60_000;
 const DEAD_CURSOR_STATUSES = new Set([400, 404, 410, 422]);
 
 const MAX_UPDATES_PER_ITEM = 20;
@@ -49,8 +51,9 @@ const MAX_UPDATES_TOTAL = 5_000;
 /** A field that changes in most items, this many polls in a row, is an age or counter. */
 const VOLATILE_POLLS = 20;
 const VOLATILE_MIN_ITEMS = 3;
-/** Never ignored: alerts that move together would otherwise lose their later changes. */
-const NEVER_VOLATILE_FIELDS = new Set(["state", "eventType", "contract"]);
+/** Never ignored or limited per item, so a busy item cannot lose its final state. */
+const KEY_FIELDS = new Set(["state", "eventType", "contract"]);
+const isKeyField = (path) => KEY_FIELDS.has(path.split(".").at(-1));
 /** Optional fields differ between frames of one type, so one frame does not show its shape. */
 const DESCRIBED_FRAMES_PER_TYPE = 3;
 const DESCRIBED_LIST_ENTRIES = 3;
@@ -119,7 +122,7 @@ function firstField(event, names) {
 
 // --- Credentials -----------------------------------------------------------
 
-function readEnvFile(path = ENV_PATH) {
+export function readEnvFile(path = ENV_PATH) {
   return existsSync(path) ? parseEnv(readFileSync(path, "utf8")) : {};
 }
 
@@ -145,10 +148,14 @@ export function readBearers(envPath = ENV_PATH) {
  * REST. Tokens with spaces or line breaks are never used, because `fetch` quotes
  * a header it cannot send in its error message.
  */
-export function createBearerSource(readCandidates) {
+export function createBearerSource(readCandidates, { retryMs = REFUSED_TOKEN_RETRY_MS, onRefused } = {}) {
   const refusalsInARow = new Map();
   let candidates = [];
-  const isDead = (token) => (refusalsInARow.get(token) ?? 0) >= MAX_REFUSALS_IN_A_ROW;
+  const isDead = (token) => {
+    const refusals = refusalsInARow.get(token);
+    if (!refusals || refusals.count < MAX_REFUSALS_IN_A_ROW) return false;
+    return tokenExpiresAtMs(token) <= Date.now() || Date.now() - refusals.lastAt < retryMs;
+  };
   return {
     current() {
       try {
@@ -159,11 +166,15 @@ export function createBearerSource(readCandidates) {
       return candidates.find((token) => USABLE_TOKEN.test(token) && !isDead(token)) ?? null;
     },
     accept: (token) => refusalsInARow.delete(token),
-    refuse: (token) => refusalsInARow.set(token, (refusalsInARow.get(token) ?? 0) + 1),
+    refuse(token) {
+      const count = (refusalsInARow.get(token)?.count ?? 0) + 1;
+      refusalsInARow.set(token, { count, lastAt: Date.now() });
+      onRefused?.(token);
+    },
   };
 }
 
-const withoutTokens = (text, token) =>
+export const withoutTokens = (text, token) =>
   (token ? text.replaceAll(token, "<token>") : text).replace(JWT, "<token>");
 
 const withoutSecretText = (text) => text.replace(WEBHOOK_URL, REDACTED_WEBHOOK).replace(JWT, "<token>");
@@ -194,10 +205,12 @@ function refusalReason(body, token) {
   return withoutTokens(reason, token).slice(0, MAX_REASON_LENGTH) || null;
 }
 
+export const isLoopback = (url) => LOOPBACK_HOSTS.has(new URL(url).hostname);
+
 /** Keeps tests off the real service unless a run asks for it, and the token off every other host. */
-function assertAllowed(url, isLive) {
+export function assertAllowed(url, isLive) {
   const { hostname, origin, protocol } = new URL(url);
-  if (LOOPBACK_HOSTS.has(hostname)) return;
+  if (isLoopback(url)) return;
   if (!isLive) {
     throw new Error(`Refusing to contact ${hostname}: add --live (or live: true) for a live run`);
   }
@@ -237,7 +250,7 @@ export function eventTime(event) {
   return null;
 }
 
-function alertIdentities(event) {
+export function alertIdentities(event) {
   const values = fieldLayers(event).flatMap((layer) => ALERT_ID_FIELDS.map((name) => layer[name]));
   return [...new Set(values.filter((v) => typeof v === "string" || typeof v === "number").map(String))];
 }
@@ -364,7 +377,7 @@ function createVolatilityFilter() {
       const found = [...streaks]
         .filter(([field, polls]) => polls >= VOLATILE_POLLS && !volatile.has(field))
         .map(([field]) => field)
-        .filter((field) => !NEVER_VOLATILE_FIELDS.has(field.split(".").at(-1)));
+        .filter((field) => !isKeyField(field));
       for (const field of found) volatile.add(field);
       return found;
     },
@@ -490,7 +503,9 @@ function createAvailability(settleMs) {
   const socketSpans = [];
   let lastCompletePollAt = -Infinity;
   return {
-    socketUp: () => socketSpans.push({ from: Date.now(), to: null }),
+    socketUp: () => {
+      if (socketSpans.at(-1)?.to !== null) socketSpans.push({ from: Date.now(), to: null });
+    },
     socketDown: (at) => {
       const span = socketSpans.at(-1);
       if (span?.to === null) span.to = at;
@@ -503,13 +518,17 @@ function createAvailability(settleMs) {
       socketSpans.some(
         ({ from, to }) => from <= possibleSince && (to ?? Date.now()) >= firstSeenAt + settleMs,
       ),
+    lastCompletePollAt: () =>
+      Number.isFinite(lastCompletePollAt) ? new Date(lastCompletePollAt).toISOString() : null,
     couldRestDeliver: ({ firstSeenAt }) => lastCompletePollAt >= firstSeenAt + settleMs,
   };
 }
 
 // --- Recording -------------------------------------------------------------
 
-function createRecorder({ outputDir, pretty, log, runId, maxUpdatesPerItem }) {
+const dailyFileName = () => `relaydesk-signals-research-${new Date().toISOString().slice(0, 10)}.jsonl`;
+
+function createRecorder({ outputDir, fileName, pretty, log, runId, maxUpdatesPerItem }) {
   mkdirSync(outputDir, { recursive: true });
   const dedupe = createDedupe();
   const counts = { new: 0, duplicate: 0, updated: 0, repeat: 0 };
@@ -520,8 +539,7 @@ function createRecorder({ outputDir, pretty, log, runId, maxUpdatesPerItem }) {
   let privatePath = null;
 
   const append = (record) => {
-    const day = new Date().toISOString().slice(0, 10);
-    const path = join(outputDir, `relaydesk-signals-research-${day}.jsonl`);
+    const path = join(outputDir, fileName());
     try {
       appendFileSync(path, `${JSON.stringify(withoutSecrets({ runId, ...record }))}\n`, { mode: OWNER_ONLY });
       // `mode` applies only to new files, and an older version created them readable by everyone.
@@ -543,7 +561,8 @@ function createRecorder({ outputDir, pretty, log, runId, maxUpdatesPerItem }) {
 
   const mayUpdateBeSaved = ({ changedFields, updates }) => {
     for (const field of changedFields) updatesByField[field] = (updatesByField[field] ?? 0) + 1;
-    if (updates <= maxUpdatesPerItem && updatesSaved < MAX_UPDATES_TOTAL) {
+    const isKeyChange = changedFields.some(isKeyField);
+    if ((isKeyChange || updates <= maxUpdatesPerItem) && updatesSaved < MAX_UPDATES_TOTAL) {
       updatesSaved += 1;
       return true;
     }
@@ -598,7 +617,7 @@ function createRecorder({ outputDir, pretty, log, runId, maxUpdatesPerItem }) {
   };
 }
 
-async function pause(ms, signal) {
+export async function pause(ms, signal) {
   try {
     await sleep(Math.min(ms, MAX_TIMER_MS), undefined, { signal });
   } catch (err) {
@@ -628,7 +647,7 @@ function parseJson(text) {
   }
 }
 
-async function fetchActivityPage({ baseUrl, restBearer, recorder }, { token, cursor, signal }) {
+export async function fetchActivityPage({ baseUrl, restBearer, recorder }, { token, cursor, signal }) {
   const url = new URL(ACTIVITY_PATH, baseUrl);
   if (cursor) url.searchParams.set("cursor", cursor);
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -699,7 +718,7 @@ function createFeedReader(ctx, isHistory) {
     const cutShort = (cursor, waitMs = 0) => {
       openGaps.unshift({ keys: readKeys, cursor });
       ctx.recorder.transport("rest", "possible_gap", { catchUpPagesRead: pagesRead });
-      return { items, isComplete: false, waitMs };
+      return { items, pagesRead, isComplete: false, waitMs };
     };
 
     while (page.items.length > 0) {
@@ -732,7 +751,7 @@ function createFeedReader(ctx, isHistory) {
 
     for (const key of readKeys) joinedToHistory.add(key);
     openGaps = [];
-    return { items, isComplete: true, waitMs: 0 };
+    return { items, pagesRead, isComplete: true, waitMs: 0 };
   };
 
   return {
@@ -741,7 +760,7 @@ function createFeedReader(ctx, isHistory) {
   };
 }
 
-function createActivityPoller(ctx) {
+export function createActivityPoller(ctx) {
   const { recorder, availability, startedAt } = ctx;
   let lastPollAt = null;
 
@@ -767,7 +786,7 @@ function createActivityPoller(ctx) {
     async pollOnce(request) {
       const pollStartedAt = Date.now();
       const head = await fetchActivityPage(ctx, request);
-      if (!head.items) return { waitMs: head.waitMs };
+      if (!head.items) return { items: [], isComplete: false, waitMs: head.waitMs };
 
       const hadGap = reader.openGapCount() > 0;
       const read = await reader.readDown(head, request);
@@ -780,10 +799,11 @@ function createActivityPoller(ctx) {
       const facts = {
         ...head.facts,
         items: read.items.length,
+        pages: read.pagesRead + 1,
         socketConnected: availability.isSocketUp(),
       };
       recorder.transport("rest", "poll", facts, { isRoutine: true });
-      return { waitMs: read.waitMs };
+      return { items: read.items, isComplete: read.isComplete, waitMs: read.waitMs };
     },
   };
 }
@@ -831,17 +851,20 @@ async function pollOneLastTime({ restBearer, recorder }, poller) {
 
 // --- WebSocket -------------------------------------------------------------
 
-function createFrameHandler(ctx, { token, socket, onAuthenticated, onRefused }) {
-  const { recorder, socketBearer, frameTypes } = ctx;
+function createFrameHandler(ctx, { currentToken, socket, onAuthenticated, onRefused }) {
+  const { recorder, socketBearer, frameTypes, socketHooks } = ctx;
   return (text) => {
     const frame = parseJson(text);
     const type = Array.isArray(frame) ? "list" : isObject(frame) ? frameType(frame) : "non_json";
-    if (type === "pong") return;
+    if (type === "pong") {
+      socketHooks.onPong?.();
+      return;
+    }
 
+    const token = currentToken();
     if (type === "authenticated") {
       socketBearer.accept(token);
       onAuthenticated();
-      recorder.transport("ws", "authenticated");
       return;
     }
     if (REFUSED_LOGIN_TYPES.has(type)) {
@@ -856,7 +879,10 @@ function createFrameHandler(ctx, { token, socket, onAuthenticated, onRefused }) 
     frameTypes.set(type, seenOfType);
 
     const events = extractAlertEvents(frame);
-    for (const event of events) recorder.event("ws", event);
+    for (const event of events) {
+      recorder.event("ws", event);
+      socketHooks.onSignal?.(event);
+    }
     if (events.length === 0 && seenOfType <= DESCRIBED_FRAMES_PER_TYPE) {
       // Field names only: these frames carry positions and other account data.
       const details = { type, fields: fieldPaths(frame) };
@@ -865,44 +891,64 @@ function createFrameHandler(ctx, { token, socket, onAuthenticated, onRefused }) 
   };
 }
 
-/** Resolves when the socket closes, with how long it was logged in and how long to stay away. */
-function runSocketSession(ctx, token) {
-  const { wsUrl, recorder, availability, signal, socketTiming } = ctx;
+/**
+ * Resolves when the socket closes, with how long it was logged in and how long to stay away.
+ * A replaced token is sent on the open socket, as the app does when it changes its login
+ * options, so renewing the login leaves no gap in which a signal could be missed.
+ */
+function runSocketSession(ctx, firstToken) {
+  const { wsUrl, recorder, availability, signal, socketTiming, socketBearer, socketHooks } = ctx;
   return new Promise((resolve) => {
     const socket = new WebSocket(wsUrl, { handshakeTimeout: REQUEST_TIMEOUT_MS });
+    let token = firstToken;
     let authenticatedAt = null;
+    let authTimer = null;
     let lastFrameAt = Date.now();
     let waitMs = 0;
 
+    const logIn = (withToken) => {
+      token = withToken;
+      socket.send(JSON.stringify({ type: "auth", token, signalEvents: true }));
+      clearTimeout(authTimer);
+      authTimer = setTimeout(() => {
+        recorder.transport("ws", "auth_timeout");
+        socket.terminate();
+      }, socketTiming.authTimeoutMs);
+    };
+
     const handleFrame = createFrameHandler(ctx, {
-      token,
+      currentToken: () => token,
       socket,
       onAuthenticated: () => {
-        authenticatedAt = Date.now();
+        clearTimeout(authTimer);
+        const isFirstLogin = authenticatedAt == null;
+        authenticatedAt ??= Date.now();
         availability.socketUp();
+        recorder.transport("ws", isFirstLogin ? "authenticated" : "login_replaced");
+        if (isFirstLogin) socketHooks.onReady?.();
       },
       onRefused: () => {
         // An immediate second try could hit the same short fault and retire a good token.
-        waitMs = socketTiming.maxReconnectMs;
+        if (socketBearer.current() === token) waitMs = socketTiming.maxReconnectMs;
       },
     });
 
     const heartbeat = setInterval(() => {
-      if (Date.now() - lastFrameAt > socketTiming.silenceMs) socket.terminate();
-      else if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "ping" }));
+      if (Date.now() - lastFrameAt > socketTiming.silenceMs) {
+        socket.terminate();
+        return;
+      }
+      if (socket.readyState !== WebSocket.OPEN) return;
+      socket.send(JSON.stringify({ type: "ping" }));
+      if (authenticatedAt == null) return;
+      socketHooks.onHeartbeat?.(lastFrameAt);
+      const latestToken = socketBearer.current();
+      if (latestToken && latestToken !== token) logIn(latestToken);
     }, socketTiming.pingMs);
-    let authTimer = null;
     const terminate = () => socket.terminate();
     signal.addEventListener("abort", terminate, { once: true });
 
-    socket.on("open", () => {
-      socket.send(JSON.stringify({ type: "auth", token, signalEvents: true }));
-      authTimer = setTimeout(() => {
-        if (authenticatedAt != null) return;
-        recorder.transport("ws", "auth_timeout");
-        socket.terminate();
-      }, socketTiming.authTimeoutMs);
-    });
+    socket.on("open", () => logIn(token));
     socket.on("message", (data) => {
       lastFrameAt = Date.now();
       try {
@@ -927,14 +973,16 @@ function runSocketSession(ctx, token) {
       signal.removeEventListener("abort", terminate);
       // A dropped connection may have been dead since the last frame it delivered.
       const wasCleanClose = signal.aborted || code !== ABNORMAL_CLOSE_CODE;
-      availability.socketDown(wasCleanClose ? Date.now() : lastFrameAt);
-      if (!signal.aborted) recorder.transport("ws", "closed", { code });
+      const upUntil = wasCleanClose ? Date.now() : lastFrameAt;
+      availability.socketDown(upUntil);
+      const details = { code, upUntil: new Date(upUntil).toISOString() };
+      recorder.transport("ws", "closed", details, { isRoutine: signal.aborted });
       resolve({ authenticatedMs: authenticatedAt == null ? 0 : Date.now() - authenticatedAt, waitMs });
     });
   });
 }
 
-async function streamSignalEvents(ctx) {
+export async function streamSignalEvents(ctx) {
   const { socketBearer, recorder, signal, socketTiming, tokenRecheckMs } = ctx;
   const { minReconnectMs, maxReconnectMs } = socketTiming;
   let reconnectMs = minReconnectMs;
@@ -960,40 +1008,50 @@ async function streamSignalEvents(ctx) {
 
 // --- Entry point -----------------------------------------------------------
 
-export async function runListener({
+/** Everything both listening modes share. Refuses any address the token may not go to. */
+export function createContext({
   readCandidates = readBearers,
   baseUrl = BASE_URL,
   wsUrl = DEFAULT_WS_URL,
   live = false,
-  commit = null,
   outputDir = OUTPUT_DIR,
+  fileName = dailyFileName,
   pollMs = MIN_POLL_SECONDS * 1000,
   tokenRecheckMs = TOKEN_RECHECK_MS,
+  refusedTokenRetryMs = REFUSED_TOKEN_RETRY_MS,
+  onTokenRefused,
   settleMs = SETTLE_MS,
   maxUpdatesPerItem = MAX_UPDATES_PER_ITEM,
   socketTiming = {},
+  socketHooks = {},
+  startedAt = Date.now(),
   pretty = false,
   log = console.log,
   signal,
 }) {
   for (const url of [baseUrl, wsUrl]) assertAllowed(url, live);
-
-  const recorder = createRecorder({ outputDir, pretty, log, runId: randomUUID(), maxUpdatesPerItem });
-  const availability = createAvailability(settleMs);
-  const ctx = {
+  const bearerOptions = { retryMs: refusedTokenRetryMs, onRefused: onTokenRefused };
+  return {
     baseUrl,
     wsUrl,
     pollMs,
+    settleMs,
     tokenRecheckMs,
     signal,
-    recorder,
-    availability,
-    startedAt: Date.now(),
-    restBearer: createBearerSource(readCandidates),
-    socketBearer: createBearerSource(readCandidates),
+    startedAt,
+    socketHooks,
+    recorder: createRecorder({ outputDir, fileName, pretty, log, runId: randomUUID(), maxUpdatesPerItem }),
+    availability: createAvailability(settleMs),
+    restBearer: createBearerSource(readCandidates, bearerOptions),
+    socketBearer: createBearerSource(readCandidates, bearerOptions),
     frameTypes: new Map(),
     socketTiming: { ...DEFAULT_SOCKET_TIMING, ...socketTiming },
   };
+}
+
+export async function runListener({ commit = null, ...options }) {
+  const ctx = createContext(options);
+  const { recorder, availability, pollMs, settleMs } = ctx;
   recorder.transport("listener", "started", { commit, pollMs, settleMs });
 
   const poller = createActivityPoller(ctx);
@@ -1004,6 +1062,7 @@ export async function runListener({
     events: recorder.counts,
     updatesByField: recorder.updatesByField,
     liveCoverage: recorder.dedupe.coverage(availability),
+    lastCompletePollAt: availability.lastCompletePollAt(),
     openGaps: poller.openGapCount(),
     failedWrites: recorder.failedWrites(),
     frameTypes: Object.fromEntries(ctx.frameTypes),
@@ -1012,7 +1071,7 @@ export async function runListener({
   return summary;
 }
 
-function currentCommit() {
+export function currentCommit() {
   try {
     const options = { cwd: SCRIPT_DIR, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] };
     return execFileSync("git", ["rev-parse", "HEAD"], options).trim();
