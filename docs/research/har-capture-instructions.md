@@ -1,26 +1,45 @@
 # RelayDesk HAR capture: instructions for Jonathan
 
-**Status:** waiting on a capture. No HAR, console dump or fixture is in this repo yet, so every RelayDesk field name in our docs is still unconfirmed.
+**Status: you do not need to record anything now.** A signed-in REST capture ran on Dec 29, 2026. We are recovering those files first. Use the steps below only if we ask for a new capture, most likely for the [unconfirmed shapes](#what-the-dec-29-capture-settled).
 
-**What we need:** the JSON RelayDesk sends your browser on **Bots** and **Activity**, saved as sanitized fixtures in [`server/src/relaydesk/__fixtures__/`](../../server/src/relaydesk/__fixtures__/README.md).
+## Real captures never go in git
+
+This repository is public, and RelayDesk captures contain paid-room content. Removing tokens does not make a capture safe to commit.
+
+- **Never commit** a HAR, console dump, API response, `.jsonl` log, parser summary or WebSocket message, whole or in part, redacted or not. That includes pasting one into a doc, test, PR, issue or commit message.
+- **Keep them** in `discord-test/relaydesk-capture/out/`, which is gitignored, or outside the checkout.
+- **Commit only** fixtures whose values are all invented and whose field shapes match what was observed. See the [fixtures README](../../server/src/relaydesk/__fixtures__/README.md).
+
+## What the Dec 29 capture settled
+
+| Shape | Status |
+| --- | --- |
+| `GET /api/activity` envelope: `activityEnabled`, `items`, `nextCursor` | Observed. Reading a second page with the cursor is not confirmed. |
+| Entry items (`eventType: "entry"`): `id`, `alertId`, `signalId`, `signalName`, `symbol`, `contract`, `direction`, `alertPrice`, `occurredAt`, `state`, `reasonCode`, `counts` and others | Observed |
+| Commentary items (`eventType: "source_message"`) | Observed |
+| Exits and trims | **Unconfirmed.** The event types seen were `entry`, `source_message` and `unknown`. |
+| WebSocket messages | **Unconfirmed.** The capture never connected to the socket. |
+| Response fields of `/api/activity/summary`, `/api/trades` and `/api/signals/{id}/history` | **Unconfirmed** |
+
+No author id or position size field appeared in the activity items.
 
 ## Before you start
 
-- **The HAR is a password.** Keep it on your machine. Do not paste it, a token, or the raw parser output into chat, a PR or an issue. Only the sanitized fixtures from step 4 leave your machine.
-- **Chrome's "sanitized" export is not enough.** It removes cookies and `Authorization` headers. The tokens in the WebSocket's first message and in Firebase refresh responses stay in the file.
+- **The HAR is a password as well as paid content.** Do not paste it, a token, or the raw parser output into chat.
+- **Chrome's "sanitized" export is not enough.** It removes cookies and `Authorization` headers. The tokens in the WebSocket's first message and in Firebase refresh responses stay in the file, and so does all the room content.
 - **Recording traffic is your call.** RelayDesk's Terms (§7, §16.3) prohibit reverse engineering, and [PR #13](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/13) keeps agents to screen-only capture until you choose otherwise. [PR #12](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/12) lists the lower-risk alternatives.
 - **Look, don't change.** While recording, do not enable a bot, connect a broker or act on a trade.
 
 ## 1. Record
 
-Best during market hours, so that at least one live callout arrives. History alone still gives us the REST shapes.
+Best during market hours, and long enough to catch an exit or trim as well as an entry. Those and the WebSocket messages are what we are missing.
 
 1. Sign in at [app.relaydesk.io](https://app.relaydesk.io) in Chrome.
 2. Open DevTools → **Network**. Turn on **Preserve log**, set the filter to **All**, and check that the record button is red.
 3. **Reload the page with DevTools open.** Chrome only records WebSocket messages for sockets opened while Network is recording.
 4. Open **Bots** and wait for the list to load.
 5. Open **Activity**. Scroll until older items load, so we see how paging works, then open one or two callouts.
-6. Stay on Activity until a new callout appears. Note the time and what the screen showed (ticker, strike, expiry, side, caller).
+6. Stay on Activity until a new callout appears, ideally an exit or trim. Note the time so you can find it in the file later.
 7. Check that the Network list has `activity`, `bots` and a `ws` row with entries under **Messages**.
 
 ## 2. Export
@@ -41,7 +60,7 @@ mv ~/Downloads/app.relaydesk.io.har out/bots-activity.har
 node parse-har.mjs out/bots-activity.har --out out/relaydesk-signals-summary.json > /dev/null
 ```
 
-The script always prints the full summary as well as writing the file. `> /dev/null` keeps tokens out of your terminal history and still shows the closing count:
+The script always prints the full summary as well as writing the file. `> /dev/null` keeps tokens out of your terminal scrollback and still shows the closing count:
 
 ```text
 Summary: 12 API responses, 1 WebSocket streams. ...
@@ -62,30 +81,42 @@ jq '[.log.entries[] | select(._resourceType == "websocket") | ._webSocketMessage
   out/bots-activity.har > out/signal-frames.json
 ```
 
-This keeps received messages only, which leaves out the sign-in message holding your token. If it returns `[]`, look through the `ws` row's Messages tab for the callout you noted and tell us its `type` or `event` value.
+This keeps received messages only, which leaves out the sign-in message holding your token. If it returns `[]`, look through the `ws` row's Messages tab for the callout you noted and tell us its `type` or `event` value, not its contents.
 
-## 4. Make the fixtures
+## 4. Extract the shape
 
-Extract one response per endpoint, for example:
+List the field names and types without any values:
 
 ```bash
-jq 'first(.http[] | select(.url | test("/api/activity(\\?|$)")) | .body)' \
-  out/relaydesk-signals-summary.json > out/activity.json
+cat > out/shape.jq <<'JQ'
+def shape: [paths(type != "object" and type != "array") as $p
+  | {path: ($p | map(if type == "number" then "[]" else . end) | join(".")),
+     type: (getpath($p) | type)}]
+  | group_by(.path)[] | "\(.[0].path): \(map(.type) | unique | join(" | "))";
+JQ
+
+# Activity response
+jq -r -L out 'include "shape"; first(.http[] | select(.url | test("/api/activity(\\?|$)")) | .body) | shape' \
+  out/relaydesk-signals-summary.json > out/activity-shape.txt
+
+# WebSocket messages
+jq -r -L out 'include "shape"; [.[].data | fromjson? // empty] | shape' \
+  out/signal-frames.json > out/signal-frames-shape.txt
 ```
 
-Sanitize the copy in `out/`, then move it into `server/src/relaydesk/__fixtures__/`. The [fixtures README](../../server/src/relaydesk/__fixtures__/README.md) has the file names, the sanitizing rules and a check to run before you commit.
+Each line looks like `items.[].contract: null | string`. Read both files through before sharing: if RelayDesk uses an id or a name as a field name, it shows up here, so replace it with `<id>`.
 
 ## 5. Hand off
 
-Push the fixtures and reply "fixtures pushed", with the callout time and on-screen details from step 1.6. Then delete `out/bots-activity.har` and sign out of RelayDesk in that browser.
+Send the two shape files in chat, and nothing else from `out/`. We write the fixtures from them with invented values. Then sign out of RelayDesk in that browser, and delete `out/bots-activity.har` once we confirm the shapes are usable.
 
 ## If the HAR does not work
 
-**Copy single responses (preferred).** In Network, click the `activity` request → **Response** → copy the JSON into `out/activity.json`. Repeat for `bots`. For a live callout, right-click its row in the `ws` **Messages** tab and copy it. Skip the first sent message; it holds your token.
+**Copy single responses (preferred).** In Network, click the `activity` request → **Response** → copy the JSON into `out/activity.json`. With `out/shape.jq` from step 4 in place, run `jq -r -L out 'include "shape"; shape' out/activity.json`. For a live callout, right-click its row in the `ws` **Messages** tab and copy it. Skip the first sent message; it holds your token. Everything copied this way stays in `out/` too.
 
 **Console dump.** Paste [`browser-console-dump.js`](../../discord-test/relaydesk-capture/browser-console-dump.js) into the DevTools Console on app.relaydesk.io. Chrome may ask you to type `allow pasting` first. Know its limits:
 
 - It sends cookies but no bearer token. If every endpoint shows `"status": 401`, RelayDesk rejected it; use one of the other methods.
 - Its clipboard copy does not work in Chrome. Right-click the printed JSON and copy it from there.
 - It never captures WebSocket messages.
-- It also fetches your profile, Discord identity and broker connections. Delete those sections before using the output.
+- It also fetches your profile, Discord identity and broker connections. Save the output in `out/` like any other capture.

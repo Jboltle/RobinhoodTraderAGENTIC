@@ -1,6 +1,8 @@
 out/
 relaydesk-capture-*.json
-relaydesk-signals-summary*.json
+relaydesk-api-*.json
+relaydesk-signals-*
+*.jsonl
 *.har
 .env
 secrets.env

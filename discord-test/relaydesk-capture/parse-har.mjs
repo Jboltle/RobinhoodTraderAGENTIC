@@ -8,7 +8,8 @@
  * The HAR path comes first. The summary also goes to stdout when --out is set.
  *
  * Output is NOT redacted: the WebSocket auth message carries a live ID token.
- * Keep it in out/ (gitignored). Capture steps: docs/research/har-capture-instructions.md
+ * It is also paid-room content. Never commit it; keep it in out/ (gitignored).
+ * Capture steps: docs/research/har-capture-instructions.md
  */
 import { readFileSync, writeFileSync } from "node:fs";
 

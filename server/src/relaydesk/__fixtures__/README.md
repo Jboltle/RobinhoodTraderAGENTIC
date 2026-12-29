@@ -1,39 +1,41 @@
 # RelayDesk fixtures
 
-Sanitized RelayDesk payloads for the `RelayDeskAlert` schema and mapper tests. **None are captured yet.** Do not fill the gaps with invented JSON: a made-up shape would let the mapper tests pass against something RelayDesk never sends.
+Test payloads for the RelayDesk alert schema and mapper. **Every value here is invented.**
 
-To capture them, follow [`docs/research/har-capture-instructions.md`](../../../../docs/research/har-capture-instructions.md).
+This repository is public, and real RelayDesk responses contain paid-room content. Never commit one, whole or in part, even with the tokens removed. Real captures stay in `discord-test/relaydesk-capture/out/` (gitignored) or outside the checkout.
 
-## Expected files
+## Rules
 
-| File | Source | Status |
-| --- | --- | --- |
-| `activity.json` | `GET /api/activity`, first page | Needed |
-| `activity-next-page.json` | `GET /api/activity?cursor=…` | Needed |
-| `signal-frames.json` | WebSocket messages for a live callout | Needed |
-| `bots.json` | `GET /api/bots` | Needed |
-| `activity-summary.json` | `GET /api/activity/summary` | Optional |
-| `trades.json` | `GET /api/trades` | Optional |
-| `signal-history.json` | `GET /api/signals/{id}/history` | Optional |
+1. **Copy the shape, not the data.** Field names, nesting, value types, `null`s and RelayDesk's own status words (such as `eventType` and `reasonCode`) must match an observed response.
+2. **Invent everything else:** ids, caller and signal names, tickers, contracts, prices, timestamps, titles, summaries and message text. Write the values from scratch; do not edit a real response until it looks different.
+3. **Only add shapes we have observed.** A guessed shape lets the mapper tests pass against something RelayDesk may never send.
 
-Each file holds the response body as RelayDesk sent it, without the parser's `url` / `status` wrapper. `signal-frames.json` is an array of messages.
+## Which shapes can be added
 
-## Sanitizing rules
+Based on the signed-in REST capture from Dec 29, 2026.
 
-- **Remove:** tokens, cookies, email addresses, webhook URLs, and broker account names and numbers.
-- **Replace consistently:** give each user, caller, bot, signal and trade id a fake value of the same type and length, and use the same fake everywhere it appears. Replace names too.
-- **Leave alone:** field names, `null`s, status and reason codes, timestamps, and the trade itself (ticker, strike, expiry, side, price). The mapper depends on them.
+| Shape | Add a fixture? |
+| --- | --- |
+| Activity entry (`eventType: "entry"`) | Yes, observed. `alertPrice` is a string. |
+| Activity commentary (`eventType: "source_message"`) | Yes, observed. `symbol` and `contract` are `null`. |
+| Activity page: `activityEnabled`, `items`, `nextCursor` | Yes, except that the type of `nextCursor` still has to be checked |
+| Exit or trim | Not yet, unconfirmed |
+| WebSocket message | Not yet, unconfirmed |
+| `/api/activity/summary`, `/api/trades`, `/api/signals/{id}/history` | Not yet, fields unconfirmed |
+
+Name files after the shape, with `.placeholder.json` at the end, for example `entry.placeholder.json`.
 
 ## Check before committing
 
-From the repo root. It must print nothing:
+If you have a capture in `out/`, run this from the repo root. It lists every fixture string that also appears in the capture:
 
 ```bash
-grep -rnEi --include='*.json' \
-  'eyJ|bearer|refresh_?token|access_?token|https?://[^"]*webhook|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}' \
-  server/src/relaydesk/__fixtures__
+jq -r '.. | strings | select(. != "")' server/src/relaydesk/__fixtures__/*.json | sort -u |
+  while IFS= read -r value; do
+    grep -rqF -- "$value" discord-test/relaydesk-capture/out && printf '%s\n' "$value"
+  done
 ```
 
-The check catches tokens, emails and webhook URLs. It cannot spot names or account numbers, so read the file through as well.
+Only RelayDesk's own status words, such as `entry` or `call`, should be listed. Anything else was copied from a real response: replace it.
 
-HAR files and raw parser output never go in this folder. They stay in `discord-test/relaydesk-capture/out/`, which is gitignored.
+If the shapes need a new capture, see [`docs/research/har-capture-instructions.md`](../../../../docs/research/har-capture-instructions.md). None is needed right now.

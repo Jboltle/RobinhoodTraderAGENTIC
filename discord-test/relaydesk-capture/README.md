@@ -2,6 +2,10 @@
 
 Goal: see **what RelayDesk sends to the browser** when community callouts arrive (REST + WebSocket). This is **not** raw Discord; it is RelayDesk’s normalized alerts after their server-side ingest.
 
+> **Never commit real capture data.** This repo is public and captures contain paid-room content, so removing tokens is not enough. Keep every output in `out/` (gitignored) or outside the checkout. Only fixtures with invented values that match observed field shapes may be committed: see [`server/src/relaydesk/__fixtures__/`](../../server/src/relaydesk/__fixtures__/README.md).
+
+A signed-in REST capture (Option A) ran on Dec 29, 2026, and its files are being recovered, so no new capture is needed now. Exits, trims and WebSocket messages are [still unconfirmed](../../docs/research/har-capture-instructions.md#what-the-dec-29-capture-settled).
+
 ## Option A — `capture-api-endpoints.mjs` (REST sweep from terminal)
 
 ```bash
@@ -40,7 +44,7 @@ Sign in in the opened Chrome window, visit **Bots**, **Signals**, and **Activity
 
 ## Option C — HAR export from Chrome (no install)
 
-The main route for Bots / Activity fixtures. Full steps: [`docs/research/har-capture-instructions.md`](../../docs/research/har-capture-instructions.md).
+The route for shapes the REST capture missed, WebSocket messages above all. Full steps: [`docs/research/har-capture-instructions.md`](../../docs/research/har-capture-instructions.md).
 
 1. Log in at [app.relaydesk.io](https://app.relaydesk.io), open **DevTools → Network**, then **reload** so the WebSocket is recorded from its first message.
 2. Open **Bots**, then **Activity**. Scroll the history and wait for a live callout.
@@ -56,9 +60,7 @@ node parse-har.mjs out/bots-activity.har --out out/relaydesk-signals-summary.jso
 | Keeps | Response bodies on `relaydesk.io` for `/api/activity`, `bots`, `trades`, `signals`, `community-bots`, `discord`, `partner-access`, `dashboard`; WebSocket messages |
 | Limits | First 20 messages per WebSocket, 2,000 characters each; base64 bodies are not decoded |
 | Prints | The whole summary to stdout, even with `--out` |
-| **Does not redact** | The WebSocket sign-in message holds your ID token, so treat the summary like the HAR |
-
-`out/` is gitignored. Commit only sanitized JSON, in [`server/src/relaydesk/__fixtures__/`](../../server/src/relaydesk/__fixtures__/README.md).
+| **Does not redact** | The WebSocket sign-in message holds your ID token, and the rest is paid-room content, so treat the summary like the HAR |
 
 No HAR? Copy single responses from the Network tab, or paste `browser-console-dump.js` into the Console. The console dump has [limits](../../docs/research/har-capture-instructions.md#if-the-har-does-not-work): no WebSocket messages, and it may get 401s.
 
