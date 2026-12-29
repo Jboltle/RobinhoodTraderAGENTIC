@@ -317,9 +317,16 @@ export function createFakeDb(): FakeDb {
       return record('getSettings', accountId, settings.get(accountId) ?? TradeSettingsSchema.parse({}));
     },
     async saveSettings(accountId, value) {
-      const parsed = TradeSettingsSchema.parse(value);
+      const saved = settings.get(accountId) ?? TradeSettingsSchema.parse({});
+      const parsed = TradeSettingsSchema.parse({ followedCallerIds: saved.followedCallerIds, ...value });
       settings.set(accountId, parsed);
       return record('saveSettings', accountId, parsed);
+    },
+    async saveFollowing(accountId, followedCallerIds) {
+      const saved = settings.get(accountId) ?? TradeSettingsSchema.parse({});
+      const updated = { ...saved, followedCallerIds };
+      settings.set(accountId, updated);
+      return record('saveFollowing', accountId, updated);
     },
     async listDecisions(accountId, limit) {
       const newestFirst = [...decisionsFor(accountId)].sort((a, b) => b.at.localeCompare(a.at));

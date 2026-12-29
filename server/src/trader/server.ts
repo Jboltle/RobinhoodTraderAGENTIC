@@ -15,7 +15,8 @@ import { z } from 'zod';
 
 import { createLogger } from '../shared/logger.js';
 import {
-  TradeSettingsSchema,
+  FollowingSaveSchema,
+  SettingsSaveSchema,
   type AssetType,
   type Decision,
   type ExecutionMode,
@@ -577,11 +578,24 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const account = requireAccount(request);
     // strict(): a typo'd key ("maxTradesperDay") must 400, not be silently
     // stripped and leave the user thinking they raised a limit they didn't.
-    const parsed = TradeSettingsSchema.strict().safeParse(request.body);
+    const parsed = SettingsSaveSchema.strict().safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'invalid settings', detail: parsed.error.message });
     }
     return reply.send({ settings: await deps.db.saveSettings(account.id, parsed.data) });
+  });
+
+  // Following alone, so choosing Callers never writes back settings that were
+  // changed elsewhere since the page read them.
+  fastify.put('/api/settings/following', async (request, reply) => {
+    const account = requireAccount(request);
+    const parsed = FollowingSaveSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'body must be { followedCallerIds: string[] | null }' });
+    }
+    return reply.send({
+      settings: await deps.db.saveFollowing(account.id, parsed.data.followedCallerIds),
+    });
   });
 
   // ---- Portfolio ------------------------------------------------------------------

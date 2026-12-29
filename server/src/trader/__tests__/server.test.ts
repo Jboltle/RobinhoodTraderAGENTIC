@@ -538,6 +538,40 @@ describe('/api/settings', () => {
     expect(response.statusCode).toBe(400);
     expect(response.json()).toMatchObject({ error: 'invalid settings' });
   });
+
+  // Settings and the Callers page both save to this row. A save that does not
+  // mention Following must not stop (or restart) copying anyone.
+  it.each([{ followed: ['demon', 'bob'] }, { followed: null }, { followed: [] }])(
+    'PUT without followedCallerIds keeps the saved list ($followed)',
+    async ({ followed }) => {
+      await send('PUT', '/api/settings', { followedCallerIds: followed });
+
+      const put = await send('PUT', '/api/settings', { maxTradesPerDay: 2 });
+
+      const expected = { followedCallerIds: followed, maxTradesPerDay: 2 };
+      expect(put.json()).toMatchObject({ settings: expected });
+      expect((await get('/api/settings')).json()).toMatchObject({ settings: expected });
+    }
+  );
+
+  it('PUT /following writes the list and nothing else', async () => {
+    await send('PUT', '/api/settings', { maxTradesPerDay: 1, maxLossPct: 20 });
+
+    const put = await send('PUT', '/api/settings/following', { followedCallerIds: ['demon'] });
+
+    expect(put.statusCode).toBe(200);
+    const expected = { followedCallerIds: ['demon'], maxTradesPerDay: 1, maxLossPct: 20 };
+    expect(put.json()).toMatchObject({ settings: expected });
+    expect((await get('/api/settings')).json()).toMatchObject({ settings: expected });
+  });
+
+  it('PUT /following refuses a body without a list, and other settings', async () => {
+    await send('PUT', '/api/settings/following', { followedCallerIds: ['demon'] });
+    for (const body of [{}, { followedCallerIds: 'demon' }, { followedCallerIds: [], maxTradesPerDay: 9 }]) {
+      expect((await send('PUT', '/api/settings/following', body)).statusCode).toBe(400);
+    }
+    expect((await get('/api/settings')).json()).toMatchObject({ settings: { followedCallerIds: ['demon'] } });
+  });
 });
 
 // ---------------------------------------------------------------------------

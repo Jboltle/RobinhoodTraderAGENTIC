@@ -176,6 +176,24 @@ describe.skipIf(!RUN)('account ownership, in the real SQL', () => {
     }
   });
 
+  // Which columns a save leaves alone is decided by the UPDATE, so the fake cannot show it.
+  it('a settings save that omits Following keeps it, a Following save keeps the rest, and both stay on one account', async () => {
+    const accountId = owner.robinhoodAccountId;
+    for (const followedCallerIds of [['demon', 'bob'], null, []]) {
+      const followed = await db.saveFollowing(accountId, followedCallerIds);
+      expect(followed.followedCallerIds).toEqual(followedCallerIds);
+
+      const saved = await db.saveSettings(accountId, { maxTradesPerDay: 2 });
+      expect(saved).toMatchObject({ followedCallerIds, maxTradesPerDay: 2 });
+      expect(await db.getSettings(accountId)).toEqual(saved);
+    }
+    const settings = await db.saveFollowing(accountId, ['demon']);
+    expect(settings).toMatchObject({ followedCallerIds: ['demon'], maxTradesPerDay: 2 });
+    for (const untouched of [ownerPaperAccountId, other.robinhoodAccountId]) {
+      expect(await db.getSettings(untouched)).toMatchObject({ followedCallerIds: [], maxTradesPerDay: 10 });
+    }
+  });
+
   // Last: it adds an account. The rule for "connected" is SQL the fake
   // re-implements, so it is run here too.
   it('an Alpaca account is connected by its row alone; a legacy SnapTrade row never is', async () => {

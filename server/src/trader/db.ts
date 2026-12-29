@@ -40,7 +40,7 @@ import { config } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
 import {
   TERMINAL_ORDER_STATES,
-  TradeSettingsSchema,
+  SettingsSaveSchema,
   defaultSettings,
   type Callout,
   type Decision,
@@ -241,7 +241,10 @@ export interface TraderDb {
   // ---- Per-account: accountId always first -----------------------------------
 
   getSettings(accountId: string): Promise<ResolvedTradeSettings>;
+  /** Without `followedCallerIds` the saved list is kept; any other absent field takes its default. */
   saveSettings(accountId: string, settings: TradeSettings): Promise<ResolvedTradeSettings>;
+  /** Write whom the account follows and nothing else. */
+  saveFollowing(accountId: string, followedCallerIds: string[] | null): Promise<ResolvedTradeSettings>;
 
   listDecisions(accountId: string, limit: number): Promise<Decision[]>;
   /** Filled option buys this account still holds, minus the sells that name them. */
@@ -479,9 +482,24 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async saveSettings(accountId: string, settings: TradeSettings): Promise<ResolvedTradeSettings> {
-    const payload = TradeSettingsSchema.parse(settings);
-    await this.db.update(accounts).set(payload).where(eq(accounts.id, accountId));
-    return payload;
+    // Drizzle leaves a column out of the UPDATE when its value is undefined.
+    return this.updateSettings(accountId, SettingsSaveSchema.parse(settings));
+  }
+
+  async saveFollowing(accountId: string, followedCallerIds: string[] | null): Promise<ResolvedTradeSettings> {
+    return this.updateSettings(accountId, { followedCallerIds });
+  }
+
+  private async updateSettings(
+    accountId: string,
+    values: Partial<ResolvedTradeSettings>
+  ): Promise<ResolvedTradeSettings> {
+    const [row] = await this.db
+      .update(accounts)
+      .set(values)
+      .where(eq(accounts.id, accountId))
+      .returning(accountColumns);
+    return row ? toSettings(row) : defaultSettings();
   }
 
   async listOpenOptionLots(accountId: string): Promise<ReturnType<typeof openOptionLots>> {
