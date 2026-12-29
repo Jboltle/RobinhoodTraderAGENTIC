@@ -7,7 +7,11 @@
     "capture": "node capture-api-endpoints.mjs",
     "capture:listen": "node capture-api-endpoints.mjs --listen 120",
     "capture:listen:rth": "node capture-api-endpoints.mjs --listen 14400",
-    "intercept": "node intercept.mjs"
+    "intercept": "node intercept.mjs",
+    "listen": "node listen-signals.mjs",
+    "listen:only": "./run-listen-only.sh",
+    "listen:only:check": "node listen-only.mjs --live --check",
+    "test": "node --test"
   },
   "keywords": [],
   "author": "",
