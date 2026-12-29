@@ -145,9 +145,9 @@ payload's fields in
   the change sends the order. A late sale also gets a new price, never the old
   exit's limit.
 - **The trader never resends an order with an unknown outcome by itself**,
-  except for [Max Loss](#max-loss-is-the-exception). After a crash or a timeout between
-  steps 1 and 3, the row says sent but has no broker answer. It counts as a
-  working order while the trader looks for it at the broker.
+  except for [Max Loss](#max-loss-is-the-exception). After a crash or a timeout
+  between steps 1 and 3, the row says sent but has no broker answer. It counts
+  as a working order while the trader looks for it at the broker.
   - Alpaca can look an order up by our id. The Robinhood adapter cannot, so
     there it is matched by contract, side, quantity and time.
   - "Not found" counts only after two good reads, both at least 30 seconds after
