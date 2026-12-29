@@ -1,16 +1,16 @@
 import { defineRailway, github, postgres, preserve, project, service, volume } from "railway/iac";
 
 // The branch each environment deploys. Railway's names; the match is exact.
-const BRANCHES = { production: "main", Staging: "staging", RelayDesk: "relaydesk" };
+const BRANCHES = { production: "main", Staging: "staging", "callout-trader": "relaydesk" };
 
-// Which RelayDesk services exist. A service that is off is left out of the plan,
-// so nothing can start it. Turning one off again deletes it from RelayDesk.
+// Which callout-trader services exist. A service that is off is left out of the plan,
+// so nothing can start it. Turning one off again deletes it from callout-trader.
 // The trader needs the ported schema and a sign-in with a password first, and
 // each service needs its preserve() variables set in Railway.
-const RELAYDESK_RUNS = { trader: false, worker: false };
+const CALLOUT_TRADER_RUNS = { trader: false, worker: false };
 
-// The port RelayDesk's site finds its trader on; the trader has no public address.
-const RELAYDESK_TRADER_PORT = "3000";
+// The port callout-trader's site finds its trader on; the trader has no public address.
+const CALLOUT_TRADER_PORT = "3000";
 
 // One file for all Railway environments. `railway config plan` against
 // production must always report no changes: production is described here, never
@@ -23,9 +23,9 @@ export default defineRailway((ctx) => {
   }
   const branch = environment[1];
   const isProd = ctx.isEnvironment("production");
-  const isRelayDesk = ctx.isEnvironment("RelayDesk");
-  const hasTrader = !isRelayDesk || RELAYDESK_RUNS.trader;
-  const relayDeskTraderUrl = "http://${{RobinhoodTradingServer.RAILWAY_PRIVATE_DOMAIN}}:" + RELAYDESK_TRADER_PORT;
+  const isCalloutTrader = ctx.isEnvironment("callout-trader");
+  const hasTrader = !isCalloutTrader || CALLOUT_TRADER_RUNS.trader;
+  const calloutTraderUrl = "http://${{RobinhoodTradingServer.RAILWAY_PRIVATE_DOMAIN}}:" + CALLOUT_TRADER_PORT;
   const stagingTraderUrl = "https://${{RobinhoodTradingServer.RAILWAY_PUBLIC_DOMAIN}}";
   // Staging services sleep when idle and wake on the next request; the others
   // never sleep. Absent rather than false for production, which has no such key.
@@ -35,11 +35,11 @@ export default defineRailway((ctx) => {
   // Spread, not replace: the import overwrote the region postgres() had just set,
   // which production tolerates but would leave a new database without one.
   Postgres.deploy = { ...Postgres.deploy, limitOverride: { containers: { cpu: 1, memoryBytes: 1000000000 } } };
-  // RelayDesk's database has no public address.
-  Postgres.networking = { privateNetworkEndpoint: "postgres", ...(isRelayDesk ? {} : { tcpProxies: { "5432": {} } }) };
+  // callout-trader's database has no public address.
+  Postgres.networking = { privateNetworkEndpoint: "postgres", ...(isCalloutTrader ? {} : { tcpProxies: { "5432": {} } }) };
   const postgresVolume = volume("postgres-volume", { alerts: { usage: { "100": {}, "80": {}, "95": {} } }, allowOnlineResize: true, region: "us-east4-eqdc4a", sizeMB: 5000 });
   const RobinhoodTradingServer = service("RobinhoodTradingServer", {
-    source: github("Jboltle/RobinhoodTraderAGENTIC", { branch, checkSuites: isRelayDesk, rootDirectory: "server/" }),
+    source: github("Jboltle/RobinhoodTraderAGENTIC", { branch, checkSuites: isCalloutTrader, rootDirectory: "server/" }),
     build: { buildCommand: "", buildEnvironment: "V3", builder: "DOCKERFILE", dockerfilePath: "Dockerfile.server", nixpacksPlan: { providers: ["...", "node"] }, watchPatterns: ["/server/**"] },
     // One Discord token allows one Listener, so only production runs it; the
     // others run the trader alone.
@@ -66,9 +66,9 @@ export default defineRailway((ctx) => {
       TRADE_EXECUTION_MODE: isProd ? preserve() : "paper_only",
       // No Discord token outside production: a Listener cannot run there.
       ...(isProd ? { DISCORD_USER_TOKEN: preserve() } : {}),
-      // RelayDesk gets no broker, Discord or parser keys, so none can be the live ones.
-      ...(isRelayDesk
-        ? { PORT: RELAYDESK_TRADER_PORT, DECISION_ENGINE: "jev" }
+      // callout-trader gets no broker, Discord or parser keys, so none can be the live ones.
+      ...(isCalloutTrader
+        ? { PORT: CALLOUT_TRADER_PORT, DECISION_ENGINE: "jev" }
         : {
             // Shared Alpaca paper keys (deployment-level). Under paper_only only the
             // paper account trades; production can still use the same keys for testing.
@@ -103,10 +103,10 @@ export default defineRailway((ctx) => {
       // ${{ }} syntax because the SDK's `service.env.X` reference is an object
       // and cannot carry the https:// prefix. Without a trader there is nothing
       // to refer to, and the site answers 503 on /api.
-      ...(hasTrader ? { API_URL: isProd ? preserve() : isRelayDesk ? relayDeskTraderUrl : stagingTraderUrl } : {}),
+      ...(hasTrader ? { API_URL: isProd ? preserve() : isCalloutTrader ? calloutTraderUrl : stagingTraderUrl } : {}),
     },
   });
-  // RelayDesk only: copies RelayDesk alerts into the database and never trades.
+  // callout-trader only: copies RelayDesk alerts into the database and never trades.
   // It has no web server, so there is no healthcheck.
   const RelayDeskWorker = service("RelayDeskWorker", {
     source: github("Jboltle/RobinhoodTraderAGENTIC", { branch, checkSuites: true, rootDirectory: "server/" }),
@@ -130,7 +130,7 @@ export default defineRailway((ctx) => {
       Postgres,
       RobinhoodTraderWebsite,
       postgresVolume,
-      ...(isRelayDesk && RELAYDESK_RUNS.worker ? [RelayDeskWorker] : []),
+      ...(isCalloutTrader && CALLOUT_TRADER_RUNS.worker ? [RelayDeskWorker] : []),
     ],
   });
 });

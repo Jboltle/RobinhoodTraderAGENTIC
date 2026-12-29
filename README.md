@@ -341,22 +341,22 @@ Every step runs outside market hours with PostgreSQL 18 client tools. To apply a
 6. **Rollback, only before step 7.** The accounts code writes `accounts` alone, so the old columns and `broker_connections` go stale from its first write: old settings, a refresh token Robinhood has retired, a disconnected user still traded for. Stop the trader as in step 1, apply `supabase/rollback/accounts_reverse_copy.sql`, run the first query of step 4 again (no rows), then deploy the previous code with `railway redeploy --service RobinhoodTradingServer --environment production --commit <full SHA of the previous main commit> --yes`. That deploys the commit once without pinning it, and the next push to `main` deploys `main` again, so revert `main` before anything else is merged. Never start the previous code against this database any other way.
 7. **Contract**, once the accounts code will not be rolled back, and before any deploy that can create a second account for a user (until this step a unique index refuses one): stop the trader as in step 1, apply `supabase/migrations/20261111210000_accounts_contract.sql`, then bring the trader back with `railway redeploy --service RobinhoodTradingServer --environment production --from-source --yes`, which builds the head of `main` (60 to 90 seconds on staging until `/health` answers 200). After `railway down` a plain `railway redeploy` or `railway restart` answers `No deployment found for service`. From here there is no rollback: the previous code fails on its first settings read, and the reverse copy refuses to run.
 
-### RelayDesk
+### callout-trader
 
-Railway's `RelayDesk` environment holds the version that reads RelayDesk alerts instead of Discord. It deploys from the `relaydesk` branch once CI passes and has its own Postgres. It has no Discord token and no broker or parser keys, and its services never sleep.
+Railway's `callout-trader` environment holds the version that reads RelayDesk alerts instead of Discord. It deploys from the `relaydesk` branch once CI passes and has its own Postgres. It has no Discord token and no broker or parser keys, and its services never sleep.
 
-It starts with the dashboard and Postgres only, neither with a public address, and the dashboard answers 503 on `/api`. `RELAYDESK_RUNS` in [`.railway/railway.ts`](.railway/railway.ts) turns on the trader (`paper_only`, `DECISION_ENGINE=jev`) and the RelayDesk worker. Set a service's `preserve()` variables in Railway before you turn it on; turning it off again deletes the service.
+It starts with the dashboard and Postgres only, neither with a public address, and the dashboard answers 503 on `/api`. `CALLOUT_TRADER_RUNS` in [`.railway/railway.ts`](.railway/railway.ts) turns on the trader (`paper_only`, `DECISION_ENGINE=jev`) and the RelayDesk worker. Set a service's `preserve()` variables in Railway before you turn it on; turning it off again deletes the service.
 
 ```bash
-railway config plan --environment RelayDesk
-railway config apply --environment RelayDesk
+railway config plan --environment callout-trader
+railway config apply --environment callout-trader
 ```
 
 ### Staging
 
 Railway's `Staging` environment is production without the Listener: the trader, the dashboard and its own Postgres, under the same service names, deploying from the `staging` branch. A change is merged to `staging`, checked there, then merged to `main`.
 
-All three environments (`production`, `Staging` and [`RelayDesk`](#relaydesk)) are described in one file, [`.railway/railway.ts`](.railway/railway.ts) (Railway infrastructure as code). Railway does not read it during deploys, so committing it deploys nothing; it changes Railway only through `railway config apply`. For any other environment name the file throws an error. Secrets stay in Railway (`preserve()` in the file).
+All three environments (`production`, `Staging` and [`callout-trader`](#callout-trader)) are described in one file, [`.railway/railway.ts`](.railway/railway.ts) (Railway infrastructure as code). Railway does not read it during deploys, so committing it deploys nothing; it changes Railway only through `railway config apply`. For any other environment name the file throws an error. Secrets stay in Railway (`preserve()` in the file).
 
 ```bash
 (cd .railway && npm ci)                        # the `railway` SDK that evaluates the file
