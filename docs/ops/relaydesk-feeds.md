@@ -65,8 +65,8 @@ Write `name_key` in lower case, without the risk label, spaces and dashes. That 
 ```sql
 begin;
 insert into callers (name_key, display_name) values ('examplealerts', 'Example Alerts') on conflict (name_key) do nothing;
-insert into caller_signals (signal_id, signal_name, risk_label, caller_id)
-select 'the-signal-id', 'Example Alerts — High Risk', 'High Risk', id from callers where name_key = 'examplealerts';
+insert into caller_signals (signal_id, signal_name, risk_label, caller_id, last_seen_at)
+select 'the-signal-id', 'Example Alerts — High Risk', 'High Risk', id, now() from callers where name_key = 'examplealerts';
 commit;
 ```
 
