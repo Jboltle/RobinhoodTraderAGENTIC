@@ -27,7 +27,7 @@ No author id or position size field appeared in the activity items.
 
 - **The HAR is a password as well as paid content.** Do not paste it, a token, or the raw parser output into chat.
 - **Chrome's "sanitized" export is not enough.** It removes cookies and `Authorization` headers. The tokens in the WebSocket's first message and in Firebase refresh responses stay in the file, and so does all the room content.
-- **Recording traffic is your call.** RelayDesk's Terms (§7, §16.3) prohibit reverse engineering, and [PR #13](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/13) keeps agents to screen-only capture until you choose otherwise. [PR #12](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/12) lists the lower-risk alternatives.
+- **Recording browser traffic is your call.** The Terms of Service section in [PR #25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25) says what RelayDesk has permitted. It does not mention recording the web app's traffic, and [PR #13](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/13) keeps agents to screen-only capture until you choose otherwise.
 - **Look, don't change.** While recording, do not enable a bot, connect a broker or act on a trade.
 
 ## 1. Record
@@ -89,9 +89,10 @@ List the field names and types without any values:
 
 ```bash
 cat > out/shape.jq <<'JQ'
-def shape: [paths(type != "object" and type != "array") as $p
+def is_container: type == "object" or type == "array";
+def shape: [paths((is_container | not) or length == 0) as $p
   | {path: ($p | map(if type == "number" then "[]" else . end) | join(".")),
-     type: (getpath($p) | type)}]
+     type: (getpath($p) | if is_container then "empty \(type)" else type end)}]
   | group_by(.path)[] | "\(.[0].path): \(map(.type) | unique | join(" | "))";
 JQ
 
@@ -104,7 +105,7 @@ jq -r -L out 'include "shape"; [.[].data | fromjson? // empty] | shape' \
   out/signal-frames.json > out/signal-frames-shape.txt
 ```
 
-Each line looks like `items.[].contract: null | string`. Read both files through before sharing: if RelayDesk uses an id or a name as a field name, it shows up here, so replace it with `<id>`.
+Each line looks like `items.[].contract: null | string`. A list or object with nothing in it shows as `empty array` or `empty object`. Read both files through before sharing: if RelayDesk uses an id or a name as a field name, it shows up here, so replace it with `<id>`.
 
 ## 5. Hand off
 

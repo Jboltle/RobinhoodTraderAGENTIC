@@ -22,11 +22,9 @@ RELAYDESK_BEARER=eyJ...   # optional; refresh mints a new one
 
 ```bash
 npm run capture                      # one-shot JSON under out/
-npm run capture:listen               # poll /api/activity every 30s for 2 min
-npm run capture:listen:rth           # same poll for 4h (sparse ~30m callouts)
 ```
 
-Optional: `RELAYDESK_WS_URL` from HAR/`intercept.mjs` for a short WebSocket sample.
+**Do not use `capture:listen` or `capture:listen:rth` to watch for new alerts.** Each poll follows the cursor from the one before and never returns to the newest page, so they miss new alerts. Their WebSocket option (`RELAYDESK_WS_URL`) never sends the app's sign-in message either. Use `listen-signals.mjs` from [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27) instead.
 
 ## Option B — `intercept.mjs` (browser + WebSocket while you click)
 
@@ -39,7 +37,7 @@ node intercept.mjs
 
 Sign in in the opened Chrome window, visit **Bots**, **Signals**, and **Activity**. When a callout hits (or you load history), press **Ctrl+C**. Inspect `relaydesk-capture-*.json`:
 
-- `websocket_in` — real-time `signalEvents` pushes (likely the fastest path)
+- `websocket_in` — messages pushed by RelayDesk; look for `signal_received` (likely the fastest path)
 - `response` with `/api/activity`, `/api/bots`, `/api/trades`, `/api/signals/...`
 
 ## Option C — HAR export from Chrome (no install)
@@ -79,7 +77,7 @@ reverse-api-engineer agent -p "List every API and WebSocket message used on the 
 | `GET /api/bots` | Bot list + config |
 | `GET /api/activity` or `/api/activity/summary` | Inbox-style alert stream |
 | `GET /api/trades` | Fills tied to signals |
-| WebSocket + `signalEvents` | Live alert fan-out |
+| WebSocket messages with `"event": "signal_received"` or `"signal_rejected"` | Live alerts. The names come from the web app's code; none has been captured yet. `signalEvents` is only a flag the app sends when it signs in |
 | `/api/signals/{id}/history` | Per-signal alert history |
 
 ## Legal / ToS
