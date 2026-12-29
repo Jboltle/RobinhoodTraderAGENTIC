@@ -18,6 +18,7 @@
     "listener": "cd listener && uv run python -m listener",
     "connect": "tsx src/scripts/rhConnect.ts",
     "auth:reset": "tsx src/scripts/rhResetAuth.ts",
+    "postinstall": "patch-package",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:parse-callout": "tsx src/scripts/parseCalloutPlayground.ts",
@@ -37,7 +38,8 @@
     "dotenv": "^17.4.2",
     "drizzle-orm": "^0.44.0",
     "fastify": "^5.8.5",
-    "postgres": "^3.4.7",
+    "patch-package": "^8.0.1",
+    "postgres": "3.4.9",
     "regex": "^6.1.0",
     "zod": "^4.4.3"
   },

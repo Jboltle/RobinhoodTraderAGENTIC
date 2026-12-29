@@ -12,6 +12,7 @@
 FROM node:24-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
+COPY patches ./patches
 RUN npm ci
 COPY src ./src
 RUN npx tsc -p .
@@ -32,6 +33,8 @@ ENV UV_LINK_MODE=copy
 WORKDIR /app
 
 COPY package.json package-lock.json ./
+# postinstall applies these; without them the image runs the unpatched driver.
+COPY patches ./patches
 RUN npm ci --omit=dev
 
 # Everything below runs as the runtime user so uv's managed CPython, cache and
