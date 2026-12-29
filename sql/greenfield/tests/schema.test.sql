@@ -117,7 +117,14 @@ select pg_temp.assert_refused(
 select pg_temp.assert_refused(
   $$update public.ingest_verdicts set parse = '{}'$$, 'ingest_verdicts_parse_iff_callout');
 select pg_temp.assert_refused(
-  $$update public.ingest_verdicts set disposition = 'failed'$$, 'ingest_verdicts_reason_when_not_traded');
+  $$update public.ingest_verdicts set disposition = 'failed', code = 'invalid_alert'$$,
+  'ingest_verdicts_reason_when_not_traded');
+select pg_temp.assert_refused(
+  $$update public.ingest_verdicts set disposition = 'failed', reason = 'no code'$$,
+  'ingest_verdicts_code_when_failed');
+select pg_temp.assert_refused(
+  $$update public.ingest_verdicts set disposition = 'failed', reason = 'blank code', code = ''$$,
+  'ingest_verdicts_code_check');
 select pg_temp.assert_refused(
   $$update public.ingest_verdicts set processed_at = now()$$, 'ingest_verdicts_processed_is_judged');
 select pg_temp.assert_refused(
@@ -127,8 +134,14 @@ update public.ingest_verdicts
    set disposition = 'callout', parse = '{"ticker":"SPY"}', processed_at = now(), claimed_at = null
  where ingest_event_id = '00000000-0000-0000-0000-0000000000e1';
 update public.ingest_verdicts
-   set disposition = 'failed', reason = 'no event time', processed_at = now()
+   set disposition = 'failed', code = 'a_code_added_later', reason = 'no event time', processed_at = now()
  where ingest_event_id = '00000000-0000-0000-0000-0000000000e2';
+select pg_temp.assert(
+  (select count(*) = 1 from public.ingest_verdicts where disposition = 'failed' and code = 'a_code_added_later'),
+  'failures can be counted by any code');
+select pg_temp.assert(
+  (select code is null from public.ingest_verdicts where disposition = 'callout'),
+  'only a failure needs a code');
 select pg_temp.assert(
   not exists (select from public.ingest_verdicts where processed_at is null),
   'judged events leave the queue');

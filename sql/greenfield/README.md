@@ -28,7 +28,7 @@ returning disposition;
 ```
 
 3. If the returned `disposition` is already set, an earlier run stopped partway through fan-out. Set `processed_at` and do not fan out again.
-4. Otherwise it maps `raw` to a Callout, records `disposition` (with `parse` or `reason`), fans it out as below, then sets `processed_at`.
+4. Otherwise it maps `raw` to a Callout, records `disposition` (with `parse`, or `reason` and, when `failed`, the mapper's `code`), fans it out as below, then sets `processed_at`.
 
 ## Who trades
 
@@ -65,7 +65,7 @@ The database enforces the links. It cannot enforce that entries are for follower
 | This repo | Greenfield |
 | --- | --- |
 | `messages.id` | `ingest_events.external_id` (RelayDesk's id) and `ingest_events.id` (ours) |
-| `messages.disposition`, `parse`, claim columns | the same columns on `ingest_verdicts`, plus `reason`; no `recap` |
+| `messages.disposition`, `parse`, claim columns | the same columns on `ingest_verdicts`, plus `code` and `reason`; no `recap` |
 | `trades.message_id` | `trades.ingest_event_id`, or `trades.system_key` for `max-loss:…`, `max-loss-failed:…`, `ladder:…` and `stop:…` ids |
 | the Caller of a trade, joined from `messages.author_id` | `trades.caller_id` |
 | `order_payload.lots` (`lotId`, `quantity`, `gainPct`) | `exit_lots` rows; `lots` leaves the payload |

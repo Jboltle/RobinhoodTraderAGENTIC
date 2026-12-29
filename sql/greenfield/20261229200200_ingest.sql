@@ -43,6 +43,10 @@ create table public.ingest_verdicts (
   ingest_event_id uuid primary key references public.ingest_events (id) on delete cascade,
   -- Null until judged.
   disposition text check (disposition in ('callout', 'not_callout', 'failed', 'missed')),
+  -- Why, as a stable code from the mapper ('invalid_alert', ...), for counting
+  -- and filtering. No fixed list: a code missing from one would block the
+  -- verdict, and new ones are expected.
+  code text check (code <> ''),
   -- Why, in words an operator can act on.
   reason text,
   -- Shape of Callout in server/src/shared/types.ts.
@@ -66,6 +70,8 @@ create table public.ingest_verdicts (
   ),
   constraint ingest_verdicts_reason_when_not_traded
     check (disposition is null or disposition not in ('failed', 'missed') or reason is not null),
+  constraint ingest_verdicts_code_when_failed
+    check (disposition is distinct from 'failed' or code is not null),
   constraint ingest_verdicts_processed_is_judged
     check (processed_at is null or disposition is not null),
   constraint ingest_verdicts_claim_has_owner
