@@ -69,6 +69,64 @@ select pg_temp.assert_refused(
 select pg_temp.assert_refused(
   $$update public.accounts set followed_caller_ids = null$$, '');
 
+-- What a new account may do, and the settings that need another one with them.
+select pg_temp.assert(
+  (select not trading_enabled and exit_mode = 'caller' and not allow_risky_trades and not progressive_stop
+          and trailing_start = 'entry'
+          and num_nonnulls(max_loss_pct, max_loss_usd, risky_max_pct, risky_max_usd, breakeven_after_target,
+                           trailing_stop_pct, time_stop_minutes, time_stop_at_minute, end_of_day_close_minutes) = 0
+     from public.accounts where id = pg_temp.id('b1')),
+  'a new account does not trade, skips risky callouts and has every close setting off');
+select pg_temp.assert_refused(
+  format('update public.accounts set exit_mode = %L, max_loss_pct = %s, max_loss_usd = %s', mode, pct, usd),
+  'accounts_own_exits_need_max_loss')
+  from unnest(array['ladder', 'both']) mode, (values ('null', 'null'), ('0', 'null'), ('0', '0')) off (pct, usd);
+update public.accounts set exit_mode = 'both', max_loss_usd = 200 where id = pg_temp.id('b2');
+select pg_temp.assert_refused(
+  $$update public.accounts set max_loss_usd = null where id = pg_temp.id('b2')$$, 'accounts_own_exits_need_max_loss');
+update public.accounts set exit_mode = 'ladder', max_loss_usd = 0, max_loss_pct = 30 where id = pg_temp.id('b2');
+select pg_temp.assert_refused(
+  $$update public.accounts set exit_mode = 'merged', max_loss_pct = 30$$, 'accounts_exit_mode_check');
+select pg_temp.assert_refused(
+  $$update public.accounts set allow_risky_trades = true$$, 'accounts_risky_needs_limit');
+update public.accounts set allow_risky_trades = true, risky_max_usd = 250 where id = pg_temp.id('b2');
+
+-- The same bounds on an account and on its settings for one Caller.
+create function pg_temp.assert_bounds(target text) returns void
+  language plpgsql as $$
+declare
+  setting record;
+  allowed_value text;
+begin
+  for setting in
+    select * from (values
+      ('breakeven_after_target', '{0,1,8}', '{-1,9}'),
+      ('trailing_stop_pct', '{0,99.9}', '{-1,100,NaN}'),
+      ('trailing_start', '{entry,last_target}', '{peak}'),
+      ('time_stop_minutes', '{0,1}', '{-1}'),
+      ('time_stop_at_minute', '{0,570,959}', '{1,569,960}'),
+      ('end_of_day_close_minutes', '{0,5,390}', '{4,391}'),
+      ('risky_max_pct', '{0.5,100}', '{-1,101,NaN}'),
+      ('risky_max_usd', '{0.5,250}', '{-1,NaN,Infinity}')
+    ) settings (name, allowed, refused)
+  loop
+    foreach allowed_value in array setting.allowed::text[] loop
+      execute format('update public.%I set %I = %L', target, setting.name, allowed_value);
+    end loop;
+    perform pg_temp.assert_refused(
+      format('update public.%I set %I = %L', target, setting.name, value),
+      format('%s_%s_check', target, setting.name))
+      from unnest(setting.refused::text[]) value;
+    execute format('update public.%I set %I = default', target, setting.name);
+  end loop;
+end $$;
+update public.accounts set allow_risky_trades = false;
+select pg_temp.assert_bounds('accounts');
+select pg_temp.assert_refused(
+  $$update public.accounts set risky_max_pct = 0$$, 'accounts_risky_max_pct_check');
+select pg_temp.assert_refused(
+  $$update public.accounts set risky_max_usd = 0$$, 'accounts_risky_max_usd_check');
+
 -- One login, several accounts at either broker, each with its own rules.
 insert into public.accounts (id, user_id, adapter, institution, external_account_id, label, buy_unpriced_callouts, options_small_pct) values
   (pg_temp.id('b4'), pg_temp.id('a1'), 'robinhood', 'robinhood', 'rh-2', 'Second Robinhood', true, 3),
@@ -454,12 +512,33 @@ select pg_temp.check_now();
 select pg_temp.assert(
   not exists (select from public.trades where exit_rules is not null), 'a purchase follows the current settings by default');
 select pg_temp.assert_refused(
-  $$update public.trades set exit_rules = '{"exitMode":"caller","trimLevels":[],"maxLossPct":null}' where id = pg_temp.id('d1')$$,
-  'trades_exit_rules_on_buys_complete');
-select pg_temp.assert_refused(
   $$update public.trades set exit_rules = '{"exitMode":"caller","trimLevels":[],"maxLossPct":null,"maxLossUsd":null}'
-     where id = pg_temp.id('d4')$$,
+     where id = pg_temp.id('d1')$$,
   'trades_exit_rules_on_buys_complete');
+create function pg_temp.exit_rules(changes jsonb default '{}') returns jsonb
+  language sql as $$
+  select '{"exitMode":"caller","trimLevels":[],"maxLossPct":0,"maxLossUsd":0,"breakevenAfterTarget":0,
+           "progressiveStop":false,"trailingStopPct":0,"trailingStart":"entry","timeStopMinutes":0,
+           "timeStopAtMinute":0,"endOfDayCloseMinutes":0}'::jsonb || changes $$;
+select pg_temp.assert_refused(
+  format('update public.trades set exit_rules = pg_temp.exit_rules() - %L where id = pg_temp.id(''d1'')', key),
+  'trades_exit_rules_on_buys_complete')
+  from jsonb_object_keys(pg_temp.exit_rules()) key;
+select pg_temp.assert_refused(
+  $$update public.trades set exit_rules = pg_temp.exit_rules() where id = pg_temp.id('d4')$$,
+  'trades_exit_rules_on_buys_complete');
+
+-- The highest price of a purchase, and why a sale was made.
+update public.trades set peak_price = 0 where id = pg_temp.id('d1');
+select pg_temp.assert_refused(
+  $$update public.trades set peak_price = 'NaN' where id = pg_temp.id('d1')$$, 'trades_peak_price_on_buys');
+select pg_temp.assert_refused(
+  $$update public.trades set peak_price = 1 where id = pg_temp.id('d4')$$, 'trades_peak_price_on_buys');
+update public.trades set exit_reason = 'caller' where id = pg_temp.id('d4');
+select pg_temp.assert_refused(
+  $$update public.trades set exit_reason = 'stop' where id = pg_temp.id('d4')$$, 'trades_exit_reason_on_sells');
+select pg_temp.assert_refused(
+  $$update public.trades set exit_reason = 'target' where id = pg_temp.id('d1')$$, 'trades_exit_reason_on_sells');
 
 -- README, "Max Loss in dollars": one contract, one Caller, one set of rules.
 select pg_temp.add_event(event, 'c1') from unnest(array['51', '52', '53']) event;
@@ -468,8 +547,7 @@ select pg_temp.add_buy(trade, event, caller, jsonb_build_object(
          'quantity', 1, 'filledQuantity', 1, 'status', 'filled', 'averageFillPrice', 2, 'symbol', 'NVDA',
          'option', '{"optionType":"call","strike":150,"expiration":"2099-01-15"}'::jsonb))
   from (values ('41', '51', 'c1'), ('42', '52', 'c1'), ('43', '53', 'c1'), ('44', '54', 'c2')) buys (trade, event, caller);
-update public.trades set exit_rules = '{"exitMode":"caller","trimLevels":[],"maxLossPct":20,"maxLossUsd":null}'
- where id = pg_temp.id('43');
+update public.trades set exit_rules = pg_temp.exit_rules('{"maxLossPct":20}') where id = pg_temp.id('43');
 select pg_temp.assert(
   (select array_agg(purchases order by purchases) = array[1, 1, 2]
      from (select count(*)::int as purchases from public.trades
@@ -498,6 +576,7 @@ select pg_temp.assert_refused(
       from public.trades where id = pg_temp.id('f9')$$,
   'trades_account_client_order_key');
 select pg_temp.add_sale('72', 'max-loss:2', null, 'max_loss_exit', '{"quantity":1}');
+update public.trades set exit_reason = 'a label nobody listed' where id in (pg_temp.id('71'), pg_temp.id('72'));
 select pg_temp.add_sale('73', 'max-loss:3', null, 'max_loss_exit', null);
 select pg_temp.add_sale('74', 'stop:9', null, 'max_loss_exit', '{"quantity":"damaged"}');
 select pg_temp.link('74', 'd1', 1);
@@ -569,9 +648,10 @@ create function pg_temp.version(account text) returns integer
   language sql as $$ select settings_version from public.accounts where id = pg_temp.id(account) $$;
 select pg_temp.assert(pg_temp.version('b4') = 1 and pg_temp.version('b5') = 1, 'settings start at version 1');
 update public.accounts
-   set credentials = 'refreshed', adapter_data = '{"a":1}', needs_reconnect = true, disconnected_at = now(), label = 'New name'
+   set credentials = 'refreshed', adapter_data = '{"a":1}', needs_reconnect = true, disconnected_at = now(), label = 'New name',
+       trading_enabled = true
  where id = pg_temp.id('b4');
-select pg_temp.assert(pg_temp.version('b4') = 1, 'a login refresh does not change the version');
+select pg_temp.assert(pg_temp.version('b4') = 1, 'a login refresh or the trading switch does not change the version');
 update public.accounts set followed_caller_ids = array[pg_temp.id('c1')] where id = pg_temp.id('b4');
 select pg_temp.assert(pg_temp.version('b4') = 2, 'Following is a setting');
 update public.accounts set slippage_pct = 3, max_loss_pct = 20 where id = pg_temp.id('b4');
@@ -581,14 +661,21 @@ select pg_temp.assert(pg_temp.version('b4') = 4, 'a version never goes back');
 insert into public.caller_settings (account_id, caller_id) values (pg_temp.id('b4'), pg_temp.id('c1'));
 update public.caller_settings set max_loss_pct = 0 where account_id = pg_temp.id('b4');
 select pg_temp.assert(
-  (select num_nonnulls(options_small_pct, options_medium_pct, options_full_pct, options_lotto_pct, max_single_contract_pct,
-                       exit_mode, trim_levels, max_loss_usd, cooldown_seconds, allow_lotto_trades) = 0
+  (select num_nonnulls(options_small_pct, options_medium_pct, options_full_pct, max_single_contract_pct, cooldown_seconds,
+                       exit_mode, trim_levels, max_loss_usd, breakeven_after_target, progressive_stop,
+                       trailing_stop_pct, trailing_start, time_stop_minutes, time_stop_at_minute,
+                       end_of_day_close_minutes, allow_risky_trades, risky_max_pct, risky_max_usd) = 0
+          and not always_risky
      from public.caller_settings),
   'a Caller''s settings are inherited until set');
 delete from public.caller_settings where account_id = pg_temp.id('b4');
 select pg_temp.assert(pg_temp.version('b4') = 7, 'adding, changing and removing a Caller''s settings each count');
 select pg_temp.assert(pg_temp.version('b5') = 1, 'another account of the same login is untouched');
-insert into public.caller_settings (account_id, caller_id, exit_mode) values (pg_temp.id('b4'), pg_temp.id('c1'), 'ladder');
+insert into public.caller_settings (account_id, caller_id, exit_mode) values (pg_temp.id('b4'), pg_temp.id('c1'), 'both');
+select pg_temp.assert_bounds('caller_settings');
+select pg_temp.assert_refused(
+  $$update public.caller_settings set exit_mode = 'merged'$$, 'caller_settings_exit_mode_check');
+update public.caller_settings set risky_max_pct = 0, risky_max_usd = 0;
 select pg_temp.assert_refused(
   $$insert into public.caller_settings (account_id, caller_id) values (pg_temp.id('b4'), pg_temp.id('c1'))$$,
   'caller_settings_pkey');

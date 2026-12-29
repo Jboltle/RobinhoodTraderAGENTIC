@@ -1,8 +1,8 @@
 # Greenfield schema (RelayDesk ingest)
 
-The starting schema for the new private repo, `callout-trader`. Nothing in this repo applies or reads it.
+The starting schema for RelayDesk ingest, for an empty database. Nothing in this repo applies or reads it yet.
 
-**Do not move these files into this repo's `supabase/migrations/`.** `supabase start` and `supabase db push` run everything in that directory, and these files create tables that already exist there. The new repo starts from an empty database, so copy them into its own `supabase/migrations/`. The file names already follow that convention. There is no data migration from `messages`.
+**Do not move these files into `supabase/migrations/`.** `supabase start` and `supabase db push` run everything in that directory, and these files create tables that already exist there. There is no data migration from `messages`.
 
 | File | Tables |
 | --- | --- |
@@ -18,17 +18,21 @@ Requires PostgreSQL 15 or later and no extensions. It works on plain Postgres an
 
 An **account** is one connected brokerage account, never a login. One login can have several, at the same broker or different ones, and every rule belongs to the account. A second account at a broker needs its `external_account_id`, or the database cannot tell it from the first.
 
+Users connect their own Robinhood or Alpaca login, stored encrypted in `credentials`. Set `is_paper` from what the broker answers, never from what the user says. A new account starts with `trading_enabled` off, which stops buys only.
+
 ## Max Loss comes first
 
 Nothing in the schema refuses or holds up a Max Loss sale. The trader has to keep its side:
 
 1. Save the row as `sending` with a `max-loss:` key and its links, using a short `lock_timeout`.
 2. If that fails, save the row without links.
-3. If that fails too, **sell anyway**, log an error, and save the record later.
+3. If the database cannot answer at all, **sell anyway**, log an error, and save the record later. A refusal because the `system_key` exists is an answer: another trader is making this sale, so follow its row.
 
 A bad link on a Max Loss sale is dropped with a warning. A Max Loss sale is counted like any other, so later sales see it, but it is never checked itself. `open_quantity` can be too high for a moment if its purchase was locked; saving the broker's answer corrects it.
 
 When Max Loss takes over another exit's unanswered sale, it **updates that row** and reuses its order id. A second row for the same order is refused, and would count the contracts twice.
+
+Never let Max Loss wait for `peak_price` either. Save the peak in a statement of its own with a short `lock_timeout`, and judge Max Loss even if that fails.
 
 Never lock a `trades` or `accounts` row with `for update`. Every new trade checks that its account and purchases exist, and waits for that lock. `for no key update` does not have this effect.
 
@@ -51,7 +55,7 @@ returning 1;
 
 `processed_at` therefore means "planned", not "traded": an event is untouched or fully planned. `missed` needs a `reason`, and `failed` needs a `reason` and a `code`; the database refuses the verdict otherwise. An event that keeps failing must not stop the ones after it.
 
-A buy with no stated price is a `callout` with no code, marked `unpriced` in `parse`. Each account then decides, by `buy_unpriced_callouts` and `slippage_pct`.
+A buy with no stated price is a `callout` with no code, marked `unpriced` in `parse`. Each account then decides, by `buy_unpriced_callouts` and `slippage_pct`. An account with `trading_enabled` off still gets a work row, and records the buy as `trading_off`.
 
 ### Each account's work
 
@@ -78,13 +82,15 @@ To retry, clear the claim and set `next_attempt_at`. An exit sets the row of a b
 
 Following decides who **buys**. Who **sells** depends on who holds something bought from that Caller, followed or not.
 
-| Account | Caller posts a buy | Caller posts a trim or sell, `exit_mode = 'caller'` | The same, `exit_mode = 'ladder'` |
+| Account | Caller posts a buy | Caller posts a trim or sell, `exit_mode` is `'caller'` or `'both'` | The same, `exit_mode = 'ladder'` |
 | --- | --- | --- | --- |
 | Follows the Caller | risk checks, then buy | sell from that Caller's purchases | nothing sold; recorded as `own_targets` |
-| Unfollowed, still holds a purchase from them | nothing | **sell from that Caller's purchases** | nothing |
+| Unfollowed, still holds a purchase from them | nothing | **sell from that Caller's purchases** | nothing sold |
 | Unfollowed, holds nothing from them | nothing | nothing | nothing |
 
-"Nothing" means no `trades` row. An average is never copied. Own exits and Max Loss keep running after an unfollow.
+"Nothing" means no `trades` row. An average is never copied. Own exits and Max Loss keep running after an unfollow, and with trading off.
+
+A Caller's sell also cancels a buy of theirs that is waiting or not filled, whatever the exit choice. So does an unfollow, and turning trading off. A waiting buy ended that way becomes `rejected`, with `unfollowed`, `caller_exited` or `trading_off` as its `code`; `rejected` without one means the user declined it.
 
 For a buy, plan work for the accounts that follow the Caller. For a trim or sell, also for the accounts that hold or may hold something from them:
 
@@ -110,7 +116,7 @@ The database cannot enforce that entries are for followers only, because Followi
 
 ## Which rules apply
 
-Every rule belongs to an account. The exit choice, targets and Max Loss are looked up for each purchase: its own `trades.exit_rules`, then the account's `caller_settings` for that Caller, then `accounts`. `exit_rules` is complete, so when it is set nothing else is read. In `caller_settings` null means "use the account's", and off is `0`. Read all three in one statement, so that a copy made meanwhile is seen whole or not at all.
+Every rule belongs to an account. The exit choice, targets, Max Loss and close settings are looked up for each purchase: its own `trades.exit_rules`, then the account's `caller_settings` for that Caller, then `accounts`. `exit_rules` is complete, so when it is set nothing else is read. In `caller_settings` null means "use the account's", and off is `0`. In `exit_rules` off is written as `0`, always the same way, because purchases share a dollar limit only when their saved rules are identical. Read all three in one statement, so that a copy made meanwhile is seen whole or not at all.
 
 **Max Loss in dollars** adds up the open purchases of one contract, from one Caller, under the same rules, in one account:
 
@@ -122,7 +128,18 @@ select caller_id, order_payload ->> 'symbol' as symbol, order_payload -> 'option
  group by 1, 2, 3, 4;
 ```
 
-`accounts.settings_version` goes up with every change to a rule, `caller_settings` included, and not when a broker login is refreshed. "Copy settings" compares both accounts' versions with the ones the user saw, applies the ticked changes, fills `exit_rules` on the open purchases they would affect, and adds one `settings_copies` row, all in one transaction.
+**Own exits and `both` need a Max Loss, and risky callouts need a limit.** The database checks that on `accounts` alone. On every save and copy, the server checks a Caller's settings merged with the account's, and each `exit_rules` it writes, in the same transaction and after locking the account row with `for no key update`. Otherwise one save can turn off the account's Max Loss while another gives a Caller own exits.
+
+**There is one stop per purchase:** the highest of Max Loss, breakeven, progressive and trailing, worked out from the entry price, the rules and `trades.peak_price`. No level is stored. Save the peak first, and only ever upward:
+
+```sql
+update trades set peak_price = $price
+ where id = $purchase and (peak_price is null or peak_price < $price);
+```
+
+Record the peak for every open purchase, whatever is turned on, so a stop turned on later knows the past. `order_payload.filledAt` starts the time stop. Today's fill monitor sets it only once a buy has filled completely, so a buy that filled in part and then ended needs it too.
+
+`accounts.settings_version` goes up with every change to a rule, `caller_settings` included, and not when a broker login is refreshed or trading is switched on or off. "Copy settings" compares both accounts' versions with the ones the user saw, applies the ticked changes, fills `exit_rules` on the open purchases they would affect, and adds one `settings_copies` row, all in one transaction.
 
 ## Selling
 
@@ -135,7 +152,7 @@ A copied exit, an own exit, an approved sale, a button and Max Loss can all want
 5. Send only if your own insert created the row, passing `client_order_id`. Set `sent_at`.
 6. Save the broker's answer. A timeout is not a failure: the row stays `sending`.
 
-A buy follows steps 4 to 6 as well. An approval does the same by changing `pending_approval` to `sending`, and only the request that made that change sends the order.
+A buy follows steps 4 to 6 as well, and first locks its `accounts` row with `for share`, so that a settings copy at the same moment either sees the buy or finishes first. Max Loss never takes that lock. An approval saves by changing `pending_approval` to `sending`, and only the request that made that change sends the order.
 
 At commit the database refuses a sale whose quantity differs from its links, or that takes more than a purchase has left. If the fill is unknown it compares with the quantity ordered. Nothing has been sent at that point. It judges new sales only: what the broker did afterwards can always be saved. A cancelled or refused sale counts only what it filled. A sale waiting for approval reserves nothing, and may have no order at all.
 
@@ -150,6 +167,9 @@ These rules need the default `read committed` isolation.
 | `trades.message_id` | `trades.ingest_event_id`, or `trades.system_key`; key formats are in the migration |
 | the Caller of a trade, joined from `messages.author_id` | `trades.caller_id` |
 | `order_payload.lots` (`lotId`, `quantity`, `gainPct`) | `exit_lots` rows; `lots` leaves the payload |
+| contracts sold at each target, matched by its exact gain (`soldAtGain`) | one sale can cover several targets and names the highest, so every target up to that gain is done |
+| `allow_lotto_trades`, `options_lotto_pct` | `allow_risky_trades`, `risky_max_pct`, `risky_max_usd`, and `always_risky` per Caller |
+| the deployment's own Alpaca key | each user's own, in `accounts.credentials` |
 | order sent, then recorded as `submitted` | recorded as `sending`, then sent |
 | `openOptionLots`, which ignores sells with no broker order id | `trades.open_quantity`, which counts them |
 | `callers.author_id` (Discord id) | `callers.id` (ours), with `discord_author_id` and `relaydesk_caller_id` beside it |

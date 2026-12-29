@@ -20,9 +20,11 @@ create table public.trades (
   --   max-loss:<purchase id>:<trading day in New York>:<number>, with the
   --     contract when no purchase is recorded
   --   exit-rest:<event id>:<purchase id>, for what a copied exit left behind
-  --   <exit>:<purchase id>:<trading day>:<number>, for each own exit
-  --   the request id of a Close or Trim button
-  -- 'max-loss' is read by sale_is_checked, so that prefix must not change.
+  --   <exit>:<purchase id>:<trading day>:<number>, for each own exit. Every
+  --     target needs its own name in <exit>
+  --   manual:<request id>, for a Close or Trim button
+  -- 'max-loss' is read by sale_is_checked, so that prefix must not change, and
+  -- a key must never start with text that came from the browser.
   ingest_event_id uuid,
   system_key text,
   -- Whose Callout it was: always the event's own Caller, null exactly when no
@@ -38,8 +40,10 @@ create table public.trades (
   )),
   -- RejectionCode in server/src/shared/types.ts. No fixed list, so that a new
   -- code cannot lose a decision. With kind 'risk_rejected': 'no_stated_price'
-  -- (the account skips callouts with no price) and 'no_quote' (it buys them, but
-  -- no usable live price, or no price step within the slippage).
+  -- (the account skips callouts with no price), 'no_quote' (it buys them, but
+  -- no usable live price, or no price step within the slippage), 'trading_off',
+  -- 'risky_blocked', 'risky_over_limit' and 'max_loss_required'. A waiting buy
+  -- ended for the user says why: 'unfollowed', 'caller_exited' or 'trading_off'.
   code text,
   reason text not null,
   ticker text,
@@ -60,10 +64,16 @@ create table public.trades (
   -- by our records. NULL while the broker has not told us what filled, which
   -- must never be read as "nothing to sell".
   open_quantity numeric,
+  -- Buys only: the highest price seen since the fill, saved BEFORE a stop is
+  -- worked out from it, so that a restart cannot loosen a stop.
+  peak_price numeric,
   -- Buys only: the exit rules this purchase keeps, whatever the settings say
   -- now. Null, the normal case, means the current settings. When set it is
-  -- complete, and a null inside it means off, not "look further".
+  -- complete. Off is written as 0; a null inside it also means off, not "look
+  -- further".
   exit_rules jsonb,
+  -- Sells only: which exit sold. Null for a sale made outside this app.
+  exit_reason text,
   -- When the user approved or rejected a pending trade.
   approved_at timestamptz,
   "timestamp" timestamptz not null default now(),
@@ -88,8 +98,25 @@ create table public.trades (
   constraint trades_exit_rules_on_buys_complete check (
     exit_rules is null or coalesce(
       action = 'buy' and jsonb_typeof(exit_rules) = 'object'
-        and exit_rules ?& array['exitMode', 'trimLevels', 'maxLossPct', 'maxLossUsd'],
+        and exit_rules ?& array[
+          'exitMode', 'trimLevels', 'maxLossPct', 'maxLossUsd',
+          'breakevenAfterTarget', 'progressiveStop', 'trailingStopPct', 'trailingStart',
+          'timeStopMinutes', 'timeStopAtMinute', 'endOfDayCloseMinutes'],
       false)
+  ),
+  constraint trades_peak_price_on_buys check (
+    peak_price is null
+      or coalesce(action = 'buy' and peak_price >= 0 and peak_price < 'Infinity', false)
+  ),
+  -- Leaves Max Loss out, by the same test as sale_is_checked: a wrong label
+  -- must not cost its record.
+  constraint trades_exit_reason_on_sells check (
+    exit_reason is null
+      or kind = 'max_loss_exit'
+      or coalesce(system_key like 'max-loss%', false)
+      or coalesce(action = 'sell' and exit_reason in (
+           'caller', 'target', 'max_loss', 'breakeven', 'progressive', 'trailing',
+           'time', 'end_of_day', 'manual'), false)
   ),
   -- The last guard against buying at any price. The row is saved before the
   -- order is sent, so a refusal here means nothing is sent. A missing action
@@ -137,7 +164,9 @@ create table public.exit_lots (
   exit_trade_id uuid not null references public.trades (id) on delete cascade,
   entry_trade_id uuid not null references public.trades (id) on delete cascade,
   quantity numeric not null check (quantity > 0 and quantity < 'Infinity'),
-  -- The trim_levels gain that triggered the sale, when an own target did.
+  -- The trim_levels gain that triggered the sale, when an own target did. One
+  -- sale can cover several targets: then the highest, and the lower ones are
+  -- done too.
   gain_pct numeric,
   primary key (exit_trade_id, entry_trade_id)
 );

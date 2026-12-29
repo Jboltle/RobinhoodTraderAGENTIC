@@ -44,14 +44,21 @@ create table public.accounts (
   -- it can be null there; a user's second account at a broker needs it.
   external_account_id text,
   label text not null,
+  -- What the broker says, never what the user says: a paper account may trade
+  -- where a live one may not.
   is_paper boolean not null default false,
   needs_reconnect boolean not null default false,
   -- When the connection was removed; the row, its settings and trades stay.
   disconnected_at timestamptz,
-  -- Ciphertext only (AES-256-GCM under RH_TOKENS_VAULT_KEY).
+  -- Ciphertext only (AES-256-GCM under RH_TOKENS_VAULT_KEY): the user's own
+  -- Robinhood login, or their own Alpaca key and secret.
   credentials text,
   -- Shape depends on adapter; validated on read.
   adapter_data jsonb not null default '{}'::jsonb,
+
+  -- Whether this account may BUY. Off never stops a sale. A switch, not a rule:
+  -- it works without Save and is never copied.
+  trading_enabled boolean not null default false,
 
   -- Trade settings. Defaults and bounds mirror TradeSettingsSchema in
   -- server/src/shared/types.ts; percentages are of buying power.
@@ -69,8 +76,6 @@ create table public.accounts (
     check (options_medium_pct > 0 and options_medium_pct <= 100),
   options_full_pct numeric not null default 2
     check (options_full_pct > 0 and options_full_pct <= 100),
-  options_lotto_pct numeric not null default 0.25
-    check (options_lotto_pct > 0 and options_lotto_pct <= 100),
   max_single_contract_pct numeric not null default 5
     check (max_single_contract_pct > 0 and max_single_contract_pct <= 100),
   max_trades_per_day integer not null default 10 check (max_trades_per_day >= 0),
@@ -83,7 +88,11 @@ create table public.accounts (
   min_confidence numeric not null default 0.7
     check (min_confidence >= 0 and min_confidence <= 1),
   regular_hours_only boolean not null default true,
-  allow_lotto_trades boolean not null default false,
+  -- Risky callouts: skipped, or bought for at most this much in all. With both
+  -- limits set, the lower one counts. The percentage is of the account's value.
+  allow_risky_trades boolean not null default false,
+  risky_max_pct numeric check (risky_max_pct > 0 and risky_max_pct <= 100),
+  risky_max_usd numeric check (risky_max_usd > 0 and risky_max_usd < 'Infinity'),
   -- A callout that states no price: skipped, or bought at the live price with a
   -- limit at most slippage_pct percent above it.
   buy_unpriced_callouts boolean not null default false,
@@ -101,11 +110,38 @@ create table public.accounts (
   max_daily_loss_pct numeric check (max_daily_loss_pct >= 0 and max_daily_loss_pct <= 100),
   max_daily_loss_usd numeric check (max_daily_loss_usd >= 0 and max_daily_loss_usd < 'Infinity'),
   -- 'caller' copies a Caller's trims and sells. 'ladder' ignores all of them,
-  -- full closes included, and sells at trim_levels. Max Loss runs with either.
-  exit_mode text not null default 'caller' check (exit_mode in ('caller', 'ladder')),
+  -- full closes included, and sells by trim_levels and the close settings below.
+  -- 'both' runs everything, and whichever comes first sells. Max Loss runs with
+  -- every choice.
+  exit_mode text not null default 'caller' check (exit_mode in ('caller', 'ladder', 'both')),
   trim_levels jsonb not null default
     '[{"gainPct":25,"portionPct":25},{"gainPct":50,"portionPct":25},{"gainPct":75,"portionPct":25},{"gainPct":100,"portionPct":25}]'
     check (jsonb_typeof(trim_levels) = 'array'),
+
+  -- Close settings, for 'ladder' and 'both'. Null or 0 = off.
+  -- The target, counted from 1, after which the stop moves up to the entry price.
+  breakeven_after_target smallint check (breakeven_after_target between 0 and 8),
+  -- Every target reached moves the stop up to the one before it.
+  progressive_stop boolean not null default false,
+  -- Percent below trades.peak_price, from the fill or from the last target on.
+  trailing_stop_pct numeric check (trailing_stop_pct >= 0 and trailing_stop_pct < 100),
+  trailing_start text not null default 'entry' check (trailing_start in ('entry', 'last_target')),
+  time_stop_minutes integer check (time_stop_minutes >= 0),
+  -- Minutes after midnight in New York: 9:30 to 15:59.
+  time_stop_at_minute smallint
+    check (time_stop_at_minute = 0 or time_stop_at_minute between 570 and 959),
+  -- Minutes before the market closes, for contracts that expire that day.
+  end_of_day_close_minutes smallint
+    check (end_of_day_close_minutes = 0 or end_of_day_close_minutes between 5 and 390),
+
+  -- Both see this row only. A Caller's settings merged with it, and saved
+  -- exit_rules, are for the server to check.
+  constraint accounts_own_exits_need_max_loss check (
+    exit_mode = 'caller' or coalesce(max_loss_pct, 0) > 0 or coalesce(max_loss_usd, 0) > 0
+  ),
+  constraint accounts_risky_needs_limit check (
+    not allow_risky_trades or num_nonnulls(risky_max_pct, risky_max_usd) > 0
+  ),
 
   -- Goes up with every change to a rule of this account, caller_settings
   -- included, so that a comparison made earlier can be refused as out of date.
@@ -146,7 +182,7 @@ as $$
 declare
   not_rules constant text[] := array[
     'id', 'user_id', 'adapter', 'institution', 'external_account_id', 'label', 'is_paper',
-    'needs_reconnect', 'disconnected_at', 'credentials', 'adapter_data',
+    'needs_reconnect', 'disconnected_at', 'credentials', 'adapter_data', 'trading_enabled',
     'settings_version', 'created_at', 'updated_at'];
 begin
   if new.settings_version <> old.settings_version
