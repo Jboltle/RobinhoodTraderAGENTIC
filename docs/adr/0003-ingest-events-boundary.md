@@ -367,18 +367,20 @@ record.
   and Alpaca's sends no id.
 - #23 has the tables and checks this needs, as of `743561e`, including those
   for the late-buy proposal.
-- #21 reads trims and exits from messages, as of `721758f`. Its rules have not
-  been run on the captured messages yet, and nothing calls it.
+- #21 reads trims and exits from messages, as of `721758f`. On the captured
+  messages, `b4d05ad` flagged 240 full-exit cards by mistake. The fix has not
+  been checked on real cards yet, and nothing calls the mapper.
 - In market hours, a callout the socket doesn't announce waits up to 5 seconds
   for the next check, plus the fetch. Outside them a check runs every 4 minutes,
   which also keeps #30's alert for 5 minutes without a read quiet. #31 does
   both, as of `eea6ddc`.
 - #31 stores no Caller yet, as of `eea6ddc`. Until it does, nothing it stores
   can be followed or sold.
-- Not every exit is copied. About one in ten is flagged instead, and more for
-  Callers who write in their own words. A purchase on the Caller's exits alone
-  then stays open until the user acts or Max Loss fires. So every live account
-  needs a Max Loss, whatever its exit choice (owner's decision, Dec 29, 2026).
+- Not every exit is copied. #21 flags what it can't read completely, which is
+  nearly every exit written by hand: it sells on 1 of the 96 captured. A
+  purchase on the Caller's exits alone then stays open until the user acts or
+  Max Loss fires. So every live account needs a Max Loss, whatever its exit
+  choice (owner's decision, Dec 29, 2026).
 - After downtime, late buys land as `missed` and late exits wait for approval.
   Nothing late trades on its own, so an exit can sit until the user acts.
 - New events don't wait for a catch-up, so they can be judged before older ones.
