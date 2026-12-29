@@ -23,7 +23,10 @@ create table public.ingest_events (
   caller_label text,
   -- The whole payload, untouched. The other RelayDesk fields get columns once
   -- a real capture confirms their names; they can be backfilled from here.
-  raw jsonb not null
+  raw jsonb not null,
+
+  -- Target of the foreign key that keeps a trade's Caller the event's Caller.
+  constraint ingest_events_id_caller_key unique (id, caller_id)
 );
 
 -- NULLS LAST: descending order would otherwise put events with no time first.

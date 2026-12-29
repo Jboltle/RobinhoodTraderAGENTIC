@@ -80,8 +80,10 @@ create table public.accounts (
     check (min_confidence >= 0 and min_confidence <= 1),
   regular_hours_only boolean not null default true,
   allow_lotto_trades boolean not null default false,
-  -- Following: the callers.id values this account copies; empty = nobody. NOT
-  -- NULL on purpose. The old schema read NULL as "everyone, including future
+  -- Following: the callers.id values whose ENTRIES this account copies; empty =
+  -- nobody. Removing one stops new trades only: positions already bought from
+  -- that Caller still close by exit_mode (README, "Who trades"). NOT NULL on
+  -- purpose. The old schema read NULL as "everyone, including future
   -- Callers", and there are no old rows here that need that meaning.
   followed_caller_ids uuid[] not null default '{}',
   -- Null or 0 = that side of the limit is off.
@@ -89,6 +91,8 @@ create table public.accounts (
   max_loss_usd numeric check (max_loss_usd >= 0),
   max_daily_loss_pct numeric check (max_daily_loss_pct >= 0 and max_daily_loss_pct <= 100),
   max_daily_loss_usd numeric check (max_daily_loss_usd >= 0),
+  -- 'caller' copies a Caller's trims and sells. 'ladder' ignores all of them,
+  -- full closes included, and sells at trim_levels. Max Loss runs with either.
   exit_mode text not null default 'caller' check (exit_mode in ('caller', 'ladder')),
   trim_levels jsonb not null default
     '[{"gainPct":25,"portionPct":25},{"gainPct":50,"portionPct":25},{"gainPct":75,"portionPct":25},{"gainPct":100,"portionPct":25}]'
