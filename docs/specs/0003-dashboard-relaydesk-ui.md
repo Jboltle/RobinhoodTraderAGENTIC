@@ -72,7 +72,7 @@ Made by the owner on 2026-12-29, in our words.
 | A callout with no price is skipped, unless the user chose to buy at the live price | A slippage percentage, 5% by default, limits how far above the live price that buy may go |
 | Activity shows clearly when a callout was skipped for having no price | |
 | Entry size comes only from the user's own settings | The Caller's share or contract count is never used, and never shown as if it were |
-| A late exit always asks first. One that needs an answer is also sent as a text message | See [Late exits](#late-exits). The message comes later, with the SMS work. Here: where the user [enters a phone number](#settings-phone-number), which is optional |
+| A late exit always asks first. An exit that needs the user's answer is also sent as a text message | See [Late exits](#late-exits). The message comes later, with the SMS work. Here: where the user [enters a phone number](#settings-phone-number), which is optional |
 | A buy that seems never to have arrived is not sent again, and we keep looking for it. If it shows up, the user's exits and Max Loss apply, and if the Caller has already sold, the user is asked whether to sell | See [A buy that shows up late](#a-buy-that-shows-up-late) |
 | Users connect their own Robinhood, their own Alpaca, or both, and switch between them | See [Rules per broker](#rules-per-broker) |
 | Both brokers are connected in a popup with the broker's own page. Robinhood keeps today's steps, including copying the address back. Alpaca uses its own sign-in page, and nobody types in keys | Neither broker's page loads inside ours. "Open in a tab instead" is there for blocked popups. See [Connecting a broker](#connecting-a-broker) |
@@ -660,7 +660,7 @@ New, at the end of Settings. It belongs to the login, so there is one for all br
 +-------------------------------------------------------------------------+
 | PHONE NUMBER                                               optional     |
 |                                                                         |
-| For a text message when a late exit needs your answer.                  |
+| For a text message when an exit needs your answer.                      |
 |                                                                         |
 |   Phone number    [ +1 555 010 0123        ]     [Save]    [Remove]     |
 |                                                                         |
@@ -954,7 +954,7 @@ An exit is late when it is more than two minutes old. **It always asks first** (
 - With the broker disconnected the sale still waits, and says "Reconnect your broker first."
 - It waits until the user acts or the position closes. When the position closes first, the row moves to Did not trade: "You no longer hold this."
 - With own exits, or nothing held from that Caller, nothing is sold, the same as for an exit on time.
-- **One that needs an answer is also sent as a text message**, if the user has [entered a phone number](#settings-phone-number). That is built later with the SMS work, which also sets its text. Until then only the dashboard shows it.
+- **An exit that needs the user's answer is also sent as a text message**, if the user has [entered a phone number](#settings-phone-number). As in PR #18, that is any sale for a Caller's exit that starts waiting, late or not, and any new notice under [Exits to check](#exits-to-check). It is built later with the SMS work, which also sets its text. Until then only the dashboard shows it.
 
 ### A buy that shows up late
 
@@ -2280,7 +2280,7 @@ A table check sees one row, so the five checks above cover the account's own set
 - User-started entry orders, watchlists, charts and symbol pages.
 - Inverse or fade trading per Caller.
 - A screen for moving feeds between Callers. The operator does it in the database.
-- Notifications outside the browser, except the [text message for a late exit](#late-exits), which comes with the SMS work.
+- Notifications outside the browser, except the [text message for an exit that needs an answer](#late-exits), which comes with the SMS work.
 - A profit total over several brokers, profit in %, profit per Caller, charts, fees and taxes.
 - Keeping two brokers in sync, copying to several at once, copying between logins, and undoing a copy.
 - A limit that spans several brokers.
