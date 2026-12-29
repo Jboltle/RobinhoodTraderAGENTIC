@@ -110,7 +110,7 @@ Rules:
 - A caller reporting their own single-position exit ("fully out", "sold all +38%", "stopped out") IS a sell callout — followers may still hold it. Multi-trade performance recaps are not.
 - tickerOnlyExit: true when the caller says they are out of a position but names only the ticker ("out of NBIS", "closed SPY here", "I'm out of IREN at -10%"). Set action='sell', option=null and never guess the contract: it is resolved from the caller's own entry. The missing contract is expected and must not lower confidence. False whenever the message states the strike or expiration.
 - sizeHint only for explicit counts: shares ("100 shares"), usd ("$500 of AAPL"), contracts ("10 calls", "5x"). Never take sizeHint from the caller's own running totals ("10 → 20 contracts").
-- positionSize from qualitative size words: small ("small", "light", "scalp", "starter", "lotto"), medium ("half", "partial"), full ("full size", "max", "load up", "all in"). Null when absent; ignore when sizeHint is present.
+- positionSize from qualitative size words: small ("small", "light", "scalp", "starter", "lotto"), medium ("half", "partial"), full ("full size", "max", "load up", "all in"). Null when absent. Set it from the size word even when sizeHint is present.
 - confidence: 0.0 - 1.0. rationale: <=200 char summary (or why rejected).
 - Always call the report_callout tool exactly once.`;
 
@@ -1211,7 +1211,7 @@ const PREFILTER_FLAGS: Readonly<Record<string, string>> = {
 };
 
 /** The author's own words as the format templates read them: reply quotes dropped, emphasis removed. */
-function stripMarkdown(text: string): string {
+export function stripMarkdown(text: string): string {
   const own = text
     .split('\n')
     .filter((line) => !line.trimStart().startsWith('>'))

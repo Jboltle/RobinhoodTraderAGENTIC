@@ -37,7 +37,7 @@ import type { ApprovalOutcome, AuthUser, StoredCallout, TraderDb, UnusableAccoun
 import type { TraderEvents } from './events.js';
 import { stillHeld, type OpenOptionLot } from './lots.js';
 import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
-import { CapitalConstraintError, submitOrder, tradeFailure } from './pipeline/execute.js';
+import { CapitalConstraintError, sharesHeld, submitOrder, tradeFailure } from './pipeline/execute.js';
 import { summarize, summarizeApprovalChanges } from './pipeline/summarize.js';
 import { UNPRICED_BUYS_OFF } from './pipeline/riskFilter.js';
 import { needsFreshQuote, requoteHeldBuy } from './pipeline/unpricedBuy.js';
@@ -843,15 +843,21 @@ async function findPendingApproval(
 }
 
 /**
- * A parked sell does not hold its contracts back, so Max Loss or another exit
- * may have closed some while it waited. Cut it to what its lots still hold;
- * null when nothing is left. Any other order is submitted as parked.
+ * A parked sell does not hold its position back, so Max Loss or another exit
+ * may have closed some while it waited. Cut it to what its lots still hold, or
+ * for stock, which has no lots, to the shares the broker still holds; null
+ * when nothing is left. Any other order is submitted as parked.
  */
 async function parkedOrderStillHeld(
   deps: ServerDeps,
   accountId: string,
-  order: SubmittedOrder
+  order: SubmittedOrder,
+  broker: Broker
 ): Promise<SubmittedOrder | null> {
+  if (order.side === 'sell' && order.assetType === 'equity') {
+    const shares = Math.min(order.quantity, await sharesHeld(broker, order.symbol));
+    return shares < 1 ? null : { ...order, quantity: shares };
+  }
   if (order.side !== 'sell' || !order.lots || order.lots.length === 0) return order;
   const lots = stillHeld(order.lots, await deps.db.listOpenOptionLots(accountId));
   const quantity = lots.reduce((sum, link) => sum + link.quantity, 0);
@@ -868,13 +874,18 @@ async function approveAsHeld(
   pending: Decision,
   held: SubmittedOrder,
   broker: Broker
-): Promise<ApprovalResult> {
-  const order = await parkedOrderStillHeld(deps, accountId, held);
+): Promise<ApprovalResult | { readonly stillPending: string }> {
+  let order: SubmittedOrder | null;
+  try {
+    order = await parkedOrderStillHeld(deps, accountId, held, broker);
+  } catch (err) {
+    return { stillPending: `${errorText(err)}. ${APPROVE_AGAIN}` };
+  }
   if (order === null) {
     return closeWithoutSending(deps, accountId, pending, {
       kind: 'rejected',
       code: null,
-      reason: 'Nothing left to sell: these contracts were already closed. No order submitted.',
+      reason: 'Nothing left to sell: this position was already closed. No order submitted.',
       order: held,
       approvedAt: new Date().toISOString(),
     });

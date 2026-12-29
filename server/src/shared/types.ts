@@ -141,6 +141,10 @@ export const CalloutSchema = z
     isLotto: z.boolean().optional(),
     /** For options this is the per-contract premium, NOT the strike. */
     limitPrice: z.number().positive().nullable(),
+    /**
+     * The number the Caller stated. An entry ignores it; an exit is that
+     * fraction of the Caller's own position (callerExit.ts).
+     */
     sizeHint: z
       .object({
         kind: z.enum(SIZE_HINT_KINDS),
@@ -154,7 +158,10 @@ export const CalloutSchema = z
     rationale: z.string(),
     /** Set by the Jev decider; absent on the parser path. */
     engine: z.enum(DECISION_ENGINES).optional(),
-    /** Jev path: how much of the held position an exit sells. */
+    /**
+     * How much of the held position an exit sells. Jev always sets it; on the
+     * parser path the pipeline does, except for an option Trim that states no size.
+     */
     exitPortion: ExitPortionSchema.optional(),
     /** Why this trade waits for the user's approval, whatever their execution mode. */
     reviewReason: z.string().optional(),
@@ -345,14 +352,9 @@ export type RiskCheck =
        * straight from the size keyword's setting. The pipeline fetches buying
        * power once and computes:
        *   notionalUsd = buyingPower × portfolioPct / 100
-       * Ignored when quantityHint is set.
+       * Entries only: an exit is sized from what the account holds.
        */
       readonly portfolioPct: number;
-      /**
-       * Explicit unit count (shares for equity, contracts for options) when the
-       * message provided one directly. When set, percentage sizing is bypassed.
-       */
-      readonly quantityHint: number | null;
       readonly limitPrice: number | null;
       readonly orderType: OrderType;
       /** Resolved caps carried through so execution honours per-request settings. */

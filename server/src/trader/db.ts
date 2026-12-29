@@ -35,9 +35,10 @@
  */
 import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import postgres from 'postgres';
+import type postgres from 'postgres';
 import { config } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
+import { connectPostgres } from '../shared/postgres.js';
 import {
   TERMINAL_ORDER_STATES,
   TradeSettingsSchema,
@@ -324,6 +325,8 @@ export interface TraderDb {
 
   /** The poller's work queue: unjudged rows, oldest first. */
   listUnprocessedMessages(limit: number): Promise<PendingMessage[]>;
+  /** When the newest ingested row was stored; null when there is none. Feeds the stale-ingest alert. */
+  latestIngestAt(): Promise<Date | null>;
   /** Record the pipeline's verdict on a message. `parse` only for 'callout'. */
   setMessageDisposition(
     messageId: string,
@@ -356,6 +359,8 @@ export interface TraderDb {
    * the entries a ticker-only exit ("out of NBIS") can be closing.
    */
   listCallerEntries(authorId: string, ticker: string, before: Date, limit: number): Promise<Callout[]>;
+  /** The Caller's buy and sell callouts in `ticker` sent before `before`, newest first. */
+  listCallerCallouts(authorId: string, ticker: string, before: Date, limit: number): Promise<Callout[]>;
   /** The stored callout for one message, with its author; null unless it was judged a callout. */
   getMessageParse(messageId: string): Promise<CalloutCard | null>;
 
@@ -442,24 +447,9 @@ const MESSAGES_CHANNEL = 'messages_captured';
 /** How long the startup probe gets to come back before notifications are written off. */
 const LISTEN_PROBE_TIMEOUT_MS = 5000;
 
-function connect(options: { max?: number } = {}): postgres.Sql {
-  const { hostname } = new URL(config.supabaseDbUrl);
-  const plaintext =
-    /^(localhost|127\.0\.0\.1|host\.docker\.internal)$/i.test(hostname) ||
-    hostname.endsWith('.railway.internal');
-  return postgres(config.supabaseDbUrl, {
-    prepare: false,
-    ssl: plaintext ? false : 'require',
-    // Pooler startups can omit public; unqualified "accounts" then
-    // fails as relation-not-exist and Drizzle reports only the SQL.
-    connection: { options: '-c search_path=public' },
-    ...options,
-  });
-}
-
 /** Apply the additive schema changes in db/startupSchema.ts, on a short-lived connection. */
 export async function ensureTraderSchema(): Promise<void> {
-  const client = connect({ max: 1 });
+  const client = connectPostgres({ max: 1 });
   try {
     await applyStartupSchema(client);
   } finally {
@@ -475,7 +465,7 @@ export function createTraderDb(): TraderDb {
   // TLS stays off for local Postgres, which has none, and on Railway's private
   // network, which WireGuard already encrypts. (The Bun-era leak that first
   // forced this is in docs/reports/2026-10-20-bun-tls-upgrade-leak.md.)
-  const client = connect();
+  const client = connectPostgres();
   return new DrizzleTraderDb(drizzle(client), client);
 }
 
@@ -773,6 +763,16 @@ class DrizzleTraderDb implements TraderDb {
     return rows.map(toPendingMessage);
   }
 
+  async latestIngestAt(): Promise<Date | null> {
+    // Ordered by sent_at because it is indexed and captured_at is not.
+    const [row] = await this.db
+      .select({ capturedAt: messages.capturedAt })
+      .from(messages)
+      .orderBy(desc(messages.sentAt))
+      .limit(1);
+    return row?.capturedAt ?? null;
+  }
+
   async setMessageDisposition(
     messageId: string,
     disposition: MessageDisposition,
@@ -865,6 +865,25 @@ class DrizzleTraderDb implements TraderDb {
     before: Date,
     limit: number
   ): Promise<Callout[]> {
+    return this.callerCallouts(authorId, ticker, before, limit, sql`${messages.parse}->>'action' = 'buy'`);
+  }
+
+  async listCallerCallouts(
+    authorId: string,
+    ticker: string,
+    before: Date,
+    limit: number
+  ): Promise<Callout[]> {
+    return this.callerCallouts(authorId, ticker, before, limit);
+  }
+
+  private async callerCallouts(
+    authorId: string,
+    ticker: string,
+    before: Date,
+    limit: number,
+    only?: SQL
+  ): Promise<Callout[]> {
     // ponytail: filters parse jsonb without an index, fine at a few thousand
     // rows. Upgrade path: an index on (author_id, sent_at).
     const rows = await this.db
@@ -875,7 +894,7 @@ class DrizzleTraderDb implements TraderDb {
           eq(messages.authorId, authorId),
           eq(messages.disposition, 'callout'),
           lt(messages.sentAt, before),
-          sql`${messages.parse}->>'action' = 'buy'`,
+          only,
           sql`${messages.parse}->>'ticker' = ${ticker.toUpperCase()}`
         )
       )
