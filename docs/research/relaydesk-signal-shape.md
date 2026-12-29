@@ -21,7 +21,7 @@ Prepared 2026-12-29. Field reference for the RelayDesk ingest worker and its map
 Sources:
 
 - Capture tooling and its README, on [PR #16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16): [`discord-test/relaydesk-capture/`](https://github.com/Jboltle/RobinhoodTraderAGENTIC/tree/fadc14228db895a72d2c60156659ba9b3aeaddf4/discord-test/relaydesk-capture).
-- The session that ran that tooling on 2026-12-29. Its output files were gitignored and no longer exist, so the **live** rows come from the items and counts printed during the session. Only a few items were printed in full.
+- The session that ran that tooling on 2026-12-29. Its output files are gitignored and exist only on the machine that ran it. The **live** rows here come from the items and counts printed during the session, not from the full files. Only a few items were printed in full.
 - The real-time section of the [app architecture reference](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/17de169540f55ad7c9f0f1689fb6fc4e5367ba1f/docs/reference/relaydesk/APP-ARCHITECTURE.md#6-real-time-layer) ([PR #15](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/15)).
 
 The capture log held 5,300 activity rows. The listener was restarted several times and only de-duplicates within one run, so these are rows, not distinct events.
@@ -45,7 +45,7 @@ Example values below are invented. Real rows contain paid-room content and must 
 | --- | --- | --- | --- |
 | `activityEnabled` | boolean | live | `true` |
 | `items` | array | live | Two item kinds, below |
-| `nextCursor` | TBD | live (key only) | Value was never printed. Sent back as `?cursor=`. Type, end-of-list value and lifetime are TBD |
+| `nextCursor` | string | live | Opaque token of roughly 200 characters. Sent back as `?cursor=`. The end-of-list value and lifetime are TBD |
 
 ### 3.2 Fields on both kinds
 
@@ -238,7 +238,7 @@ const count = z.number().int().nonnegative();
 export const ActivityPageSchema = z.looseObject({
   activityEnabled: z.boolean(),
   items: z.array(z.unknown()),
-  nextCursor: tbd,
+  nextCursor: z.string().nullish(), // TBD: end-of-list value
 });
 
 const ActivityCountsSchema = z.looseObject({
@@ -359,7 +359,7 @@ As written, the tooling on PR #16 cannot answer the open questions:
 3. What is in `data` on `signal_received`, and does it share an id with the activity item?
 4. What do `eventType: "unknown"` and the rows with an `alertId` but no contract represent?
 5. What do puts, fractional strikes, price ranges, lottos and missing prices look like?
-6. What are the type and end value of `nextCursor`?
+6. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
 7. What do `/api/activity/summary`, `/api/trades` and `/api/signals/{id}/history` return? No body from any of them has been recorded, and the history path itself is inferred.
 
 Commit only fixtures with invented ids, names, prices and message text. Before any further capture, read the [Terms of Service note](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/d2ef457c9ce184b8ecac626e182127a2e3c633d3/docs/reference/relaydesk/TRADING-FLOWS.md#13-terms-of-service-constraint) on [PR #12](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/12): RelayDesk's terms restrict reverse engineering and competing use.
