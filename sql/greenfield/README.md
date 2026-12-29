@@ -337,6 +337,8 @@ Record the peak for every open purchase, whatever is turned on, so a stop turned
 
 ## Selling
 
+**A Caller's exit reaches only purchases called before it:** the entry's `listed_at` is earlier than the exit's. One posted later or at the same moment is left out, also when the exit is handled late. The trader doesn't wait for an entry or look again.
+
 A copied exit, an own exit, an approved sale, a button and Max Loss can all want the same contracts. For every one but Max Loss:
 
 1. Begin, and lock the purchases: `select id from trades where id = any ($purchases) order by id for no key update`. Always in `id` order, or two sales can deadlock.
@@ -368,7 +370,7 @@ on conflict (account_id, caller_id, symbol, option) do update set trim_fraction 
 returning id, trim_fraction;
 ```
 
-2. Leave out purchases called after the trim, which can happen when it is handled late. Take the percentage from the newest of the others that is still open, by its own rules. The share is that percentage of what is open in all of them, plus `trim_fraction`.
+2. Leave out purchases that were [not called before the trim](#selling). Take the percentage from the newest of the others that is still open, by its own rules. The share is that percentage of what is open in all of them, plus `trim_fraction`.
 3. Sell the whole contracts in it, but never the last one. Take them from the oldest purchase first, with a link to each.
 4. Save what is left of the share as `trim_fraction`, or 0 when only one contract is left. A new position in the same contract starts at 0 by trigger.
 5. Save one `caller_trims` row, also when nothing was sold. Its key refuses a second trim by the same message.
