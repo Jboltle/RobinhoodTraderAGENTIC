@@ -111,10 +111,3 @@ describe('an entry stating a number', () => {
     expect(order!.quantity).toBe(5);
   });
 });
-
-it.each([
-  { name: 'shares', callout: STOCK, sizeHint: { kind: 'shares', value: 7 } },
-  { name: 'contracts', callout: OPTION, sizeHint: { kind: 'contracts', value: 7 } },
-] as const)('an exit still sells the stated number of $name', async ({ callout, sizeHint }) => {
-  expect((await orderFor({ ...callout, action: 'sell', sizeHint }))!.quantity).toBe(7);
-});

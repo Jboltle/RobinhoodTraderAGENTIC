@@ -37,28 +37,25 @@ function sizePct(
   }
 }
 
+/**
+ * A number the Caller states fits their account, not this user's, so it never
+ * sizes an entry. An exit is sized from what the account holds, never from this.
+ */
 function resolveSize(
   callout: Callout,
   settings: ResolvedTradeSettings
-): { portfolioPct: number; quantityHint: number | null } {
+): number {
   const isOption = callout.assetType === 'option';
   const ceilingPct = sizePct('full', isOption, settings);
-
-  // Exits only. A number the Caller states on an entry fits their account, not
-  // this user's, so an entry is sized from the user's own settings alone.
-  if (callout.action === 'sell' && callout.sizeHint) {
-    const isUnitCount = callout.sizeHint.kind !== 'usd';
-    return { portfolioPct: ceilingPct, quantityHint: isUnitCount ? Math.floor(callout.sizeHint.value) : null };
-  }
 
   // A lotto has its own size. The label outranks any size word riding along
   // with it: "Super Lotto … Trim Targets:" once sized medium off "trim".
   if (isOption && callout.isLotto) {
-    return { portfolioPct: Math.min(settings.optionsLottoPct, ceilingPct), quantityHint: null };
+    return Math.min(settings.optionsLottoPct, ceilingPct);
   }
 
   const size: PositionSize = callout.positionSize ?? (isOption ? 'small' : 'medium');
-  return { portfolioPct: sizePct(size, isOption, settings), quantityHint: null };
+  return sizePct(size, isOption, settings);
 }
 
 // =============================================================================
@@ -196,13 +193,10 @@ export function checkRisk(
     }
   }
 
-  const { portfolioPct, quantityHint } = resolveSize(callout, settings);
-
   return {
     allow: true,
     assetType: callout.assetType,
-    portfolioPct,
-    quantityHint,
+    portfolioPct: resolveSize(callout, settings),
     limitPrice,
     orderType: callout.orderType,
     maxSingleContractPct: settings.maxSingleContractPct,

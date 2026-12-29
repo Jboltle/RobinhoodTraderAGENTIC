@@ -33,7 +33,7 @@
  *   allowed_emails      invite list: an email here gets its users row at first
  *                       sign-in
  */
-import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import { config } from '../shared/config.js';
@@ -336,6 +336,8 @@ export interface TraderDb {
    * the entries a ticker-only exit ("out of NBIS") can be closing.
    */
   listCallerEntries(authorId: string, ticker: string, before: Date, limit: number): Promise<Callout[]>;
+  /** The Caller's buy and sell callouts in `ticker` sent before `before`, newest first. */
+  listCallerCallouts(authorId: string, ticker: string, before: Date, limit: number): Promise<Callout[]>;
   /** The stored callout for one message, with its author; null unless it was judged a callout. */
   getMessageParse(messageId: string): Promise<CalloutCard | null>;
 
@@ -823,6 +825,25 @@ class DrizzleTraderDb implements TraderDb {
     before: Date,
     limit: number
   ): Promise<Callout[]> {
+    return this.callerCallouts(authorId, ticker, before, limit, sql`${messages.parse}->>'action' = 'buy'`);
+  }
+
+  async listCallerCallouts(
+    authorId: string,
+    ticker: string,
+    before: Date,
+    limit: number
+  ): Promise<Callout[]> {
+    return this.callerCallouts(authorId, ticker, before, limit);
+  }
+
+  private async callerCallouts(
+    authorId: string,
+    ticker: string,
+    before: Date,
+    limit: number,
+    only?: SQL
+  ): Promise<Callout[]> {
     // ponytail: filters parse jsonb without an index, fine at a few thousand
     // rows. Upgrade path: an index on (author_id, sent_at).
     const rows = await this.db
@@ -833,7 +854,7 @@ class DrizzleTraderDb implements TraderDb {
           eq(messages.authorId, authorId),
           eq(messages.disposition, 'callout'),
           lt(messages.sentAt, before),
-          sql`${messages.parse}->>'action' = 'buy'`,
+          only,
           sql`${messages.parse}->>'ticker' = ${ticker.toUpperCase()}`
         )
       )

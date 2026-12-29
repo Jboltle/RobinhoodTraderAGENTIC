@@ -1211,7 +1211,7 @@ const PREFILTER_FLAGS: Readonly<Record<string, string>> = {
 };
 
 /** The author's own words as the format templates read them: reply quotes dropped, emphasis removed. */
-function stripMarkdown(text: string): string {
+export function stripMarkdown(text: string): string {
   const own = text
     .split('\n')
     .filter((line) => !line.trimStart().startsWith('>'))

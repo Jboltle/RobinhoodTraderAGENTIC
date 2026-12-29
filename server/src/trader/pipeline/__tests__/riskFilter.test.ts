@@ -353,7 +353,6 @@ describe('riskFilter — equity keyword sizing', () => {
     expect(result.allow).toBe(true);
     if (!result.allow) return;
     expect(result.portfolioPct).toBeCloseTo(2.5);
-    expect(result.quantityHint).toBeNull();
   });
 
   it('positionSize=small → equitySmallPct = 1.25% of portfolio', async () => {
@@ -377,13 +376,7 @@ describe('riskFilter — equity keyword sizing', () => {
   ] as const)('a buy stating $sizeHint.value $sizeHint.kind is sized by its size word ($positionSize)', async ({ sizeHint, positionSize, pct }) => {
     const result = await checkRisk({ ...BASE_EQUITY, sizeHint, positionSize });
 
-    expect(result).toMatchObject({ allow: true, quantityHint: null, portfolioPct: pct });
-  });
-
-  it('a sell stating a share count keeps it', async () => {
-    const result = await checkRisk({ ...BASE_EQUITY, action: 'sell', sizeHint: { kind: 'shares', value: 10 } });
-
-    expect(result).toMatchObject({ allow: true, quantityHint: 10 });
+    expect(result).toMatchObject({ allow: true, portfolioPct: pct });
   });
 });
 
@@ -393,7 +386,6 @@ describe('riskFilter — options keyword sizing', () => {
     expect(result.allow).toBe(true);
     if (!result.allow) return;
     expect(result.portfolioPct).toBeCloseTo(0.5);
-    expect(result.quantityHint).toBeNull();
   });
 
   it('positionSize=full on option → optionsFullPct = 2% of portfolio', async () => {
@@ -407,12 +399,6 @@ describe('riskFilter — options keyword sizing', () => {
     const result = await checkRisk({ ...BASE_OPTION, positionSize: 'medium', sizeHint: { kind: 'contracts', value: 3 } });
 
     expect(result).toEqual(await checkRisk({ ...BASE_OPTION, positionSize: 'medium' }));
-  });
-
-  it('a sell stating a contract count keeps it, floored to a whole contract', async () => {
-    const result = await checkRisk({ ...BASE_OPTION, action: 'sell', sizeHint: { kind: 'contracts', value: 3.9 } });
-
-    expect(result).toMatchObject({ allow: true, quantityHint: 3 });
   });
 
   it('limit order sets limitPrice from callout', async () => {
