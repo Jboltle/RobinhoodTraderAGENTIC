@@ -10,7 +10,8 @@ create table public.callers (
   -- Preferred identity when the payload carries it.
   discord_author_id text unique,
   -- RelayDesk's stable id for the author. Which payload field holds it is
-  -- unconfirmed until a real capture is reviewed.
+  -- unconfirmed until a real capture is reviewed. A person with two of them is
+  -- two Callers, followed separately (README, "To confirm").
   relaydesk_caller_id text unique,
   display_name text not null,
   avatar_url text,

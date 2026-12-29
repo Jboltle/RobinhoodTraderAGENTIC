@@ -1,4 +1,6 @@
 -- users and accounts: who signs in, and the brokerage accounts they trade.
+-- One login can connect several accounts. Every trade rule belongs to an
+-- account, never to the login.
 --
 -- The end state of the accounts chain in supabase/migrations/, minus its
 -- history (settings on users, broker_connections, the SnapTrade adapter).
@@ -38,8 +40,8 @@ create table public.accounts (
   expansion text not null default 'options' check (expansion in ('options', 'futures')),
   -- Which broker holds it ('robinhood', 'alpaca-paper', ...).
   institution text not null,
-  -- The broker's own account id. Null on a direct Robinhood account: the OAuth
-  -- grant names the account.
+  -- The broker's own account id. A direct Robinhood grant names its account, so
+  -- it can be null there; a user's second account at a broker needs it.
   external_account_id text,
   label text not null,
   is_paper boolean not null default false,
@@ -72,7 +74,9 @@ create table public.accounts (
   max_single_contract_pct numeric not null default 5
     check (max_single_contract_pct > 0 and max_single_contract_pct <= 100),
   max_trades_per_day integer not null default 10 check (max_trades_per_day >= 0),
-  cooldown_seconds numeric not null default 300 check (cooldown_seconds >= 0),
+  -- NaN and Infinity pass a plain >= 0 and would switch a limit off unseen.
+  cooldown_seconds numeric not null default 300
+    check (cooldown_seconds >= 0 and cooldown_seconds < 'Infinity'),
   -- Empty = allow every ticker.
   allowed_tickers text[] not null default '{}',
   blocked_tickers text[] not null default '{}',
@@ -80,17 +84,22 @@ create table public.accounts (
     check (min_confidence >= 0 and min_confidence <= 1),
   regular_hours_only boolean not null default true,
   allow_lotto_trades boolean not null default false,
+  -- A callout that states no price: skipped, or bought at the live price with a
+  -- limit at most slippage_pct percent above it.
+  buy_unpriced_callouts boolean not null default false,
+  slippage_pct numeric not null default 5 check (slippage_pct >= 0 and slippage_pct <= 10),
   -- Following: the callers.id values whose ENTRIES this account copies; empty =
   -- nobody. Removing one stops new trades only: positions already bought from
   -- that Caller still close by exit_mode (README, "Who trades"). NOT NULL on
   -- purpose. The old schema read NULL as "everyone, including future
   -- Callers", and there are no old rows here that need that meaning.
-  followed_caller_ids uuid[] not null default '{}',
+  followed_caller_ids uuid[] not null default '{}'
+    check (array_position(followed_caller_ids, null) is null),
   -- Null or 0 = that side of the limit is off.
   max_loss_pct numeric check (max_loss_pct >= 0 and max_loss_pct <= 100),
-  max_loss_usd numeric check (max_loss_usd >= 0),
+  max_loss_usd numeric check (max_loss_usd >= 0 and max_loss_usd < 'Infinity'),
   max_daily_loss_pct numeric check (max_daily_loss_pct >= 0 and max_daily_loss_pct <= 100),
-  max_daily_loss_usd numeric check (max_daily_loss_usd >= 0),
+  max_daily_loss_usd numeric check (max_daily_loss_usd >= 0 and max_daily_loss_usd < 'Infinity'),
   -- 'caller' copies a Caller's trims and sells. 'ladder' ignores all of them,
   -- full closes included, and sells at trim_levels. Max Loss runs with either.
   exit_mode text not null default 'caller' check (exit_mode in ('caller', 'ladder')),
@@ -101,14 +110,14 @@ create table public.accounts (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
 
-  -- The same brokerage account is never connected twice for a user.
-  constraint accounts_user_adapter_external_key unique (user_id, adapter, external_account_id),
+  -- A user can connect several accounts, each with its own rules, but never the
+  -- same one twice. NULLS NOT DISTINCT: two rows without a broker id cannot be
+  -- told apart, so only one may exist.
+  constraint accounts_user_adapter_external_key
+    unique nulls not distinct (user_id, adapter, external_account_id),
   -- Target of the two foreign keys that prove an account belongs to a user.
   constraint accounts_id_user_key unique (id, user_id)
 );
-
-create unique index accounts_one_direct_robinhood_uidx
-  on public.accounts (user_id) where adapter = 'robinhood';
 
 -- Both columns, so a user can only ever select an account of their own.
 alter table public.users
