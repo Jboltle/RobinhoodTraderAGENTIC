@@ -94,7 +94,7 @@ RelayDesk doesn't say which feeds belong together. **Proposed:**
 
 ### Data
 
-The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `26d0fea`.
+The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `3595006`.
 
 - **`ingest_events`**: `external_id`, `occurred_at`, `captured_at`, the Caller, the feed (`signal_id`), `raw` jsonb. Never updated by the trader.
 - **`ingest_verdicts`**: one per event, opened by a trigger on insert. Holds the claim, the Disposition, `parse` (present exactly when it is `callout`), `reason`, and a stable `code` when it is `failed`.
@@ -113,14 +113,18 @@ For the rules in this spec it also has:
 - **Our own order id** on `trades` (`client_order_id`), unique per account, and the time of the first send (`sent_at`).
 - **Saved exit rules** (`trades.exit_rules`), **`settings_copies`** and `settings_version` on `accounts`, all defined in spec 0003. See [Which exit rules apply](#which-exit-rules-apply).
 - **`buy_unpriced_callouts` and `slippage_pct`** on `accounts`, and the checks that keep an unbounded buy out of the database. See [Entries with no price](#entries-with-no-price).
+- **The feed on each event** (`signal_id`) and the X and Y of a ["Sold X of Y" card](#sold-x-of-y-is-a-running-total) (`sold_count`, `position_count`), because `raw` can be cleared while a purchase is still held.
+- **`close_or_trim_pct`** on `accounts` and `caller_settings`, and `entry_pct` in place of the small, medium and full columns, all with no default.
+- **Trims**: `caller_positions`, with the fraction each position carries, and `caller_trims`, one [record](#how-much-a-trim-sells) per message and position.
+- **Marks on `trades`** for a sale that [seems never to have arrived](#a-sale-that-seems-never-to-have-arrived) and a buy that is [not found yet](#a-buy-that-arrives-late-proposal), with the orders the user said are not ours. The broker's order id is unique per account.
 
-Not in it yet: `caller_signals`, and `signal_id` on each event, because `raw` can be cleared while a purchase is still held; `close_or_trim_pct` on `accounts` and `caller_settings`, with no default; the X and Y of a ["Sold X of Y" card](#sold-x-of-y-is-a-running-total) on its event (`sold_count`, `position_count`), for the same reason; one [trim record](#how-much-a-trim-sells) per message and position (`caller_trims`); `entry_pct` with no default, in place of the small, medium and full columns; and marks on `trades` for a sale that [seems never to have arrived](#a-sale-that-seems-never-to-have-arrived) and a buy that is [not found yet](#a-buy-that-arrives-late-proposal), with the orders the user said are not ours; and the broker's order id, unique per account.
+Not in it yet: the note on a late buy that a [missed Sell is still to be made up for](#a-buy-that-arrives-late-proposal), and counting a Max Loss sale [saved without links](#selling-without-selling-twice) against the purchase in its key.
 
 **Retention (proposed).** `raw` holds Callers' own words. Keep it 90 days for events that no trade or open notice refers to, then delete those events. A "Sold X of Y" event stays while the Caller's trade is open. Events behind a trade stay, but their `raw` can be cleared, as when permission ends. List queries never select `raw`.
 
 ### Judging an event
 
-The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), read at `143e9b3`. It fails closed, and its first matching rule wins.
+The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), read at `976e1bc`. It fails closed, and its first matching rule wins.
 
 | Event | Disposition | Code |
 | --- | --- | --- |
@@ -224,6 +228,7 @@ Of the 1,925 captured trims and exits, 86% name a contract the Caller had entere
 | A sale of that purchase | Its contracts |
 | --- | --- |
 | Being sent, working, or with an unknown answer, whoever started it | Gone, from the moment the sale is saved, before the broker answers |
+| Saved by Max Loss [without its purchase links](#linking-sales-to-a-buy) | Gone, from the purchase named in its `system_key` |
 | Filled | Gone |
 | Ended without filling completely | What filled is gone. The rest is left again, for later trims. |
 | Waiting for approval, never sent | Still left. [Waiting trims](#trims-that-wait-for-approval) are counted one after another. |
@@ -232,7 +237,7 @@ If the broker holds fewer than all our purchases of the contract add up to, the 
 
 **So two quick trims never count the same contracts twice.** The first one's sale is saved before the lock is released, and the second waits for that lock. With 10 contracts and 25%, the first saves a sale of 2. The second then counts 8, even if the first has not filled. If the first sale fails later, the second is not worked out again. The next trim counts those 2 as left.
 
-**When the % is not a whole number of contracts**, whole contracts are sold, and the fraction is carried to the position's next trim, as own targets do today. Otherwise 3 contracts at 25% would never be trimmed. **A trim never sells more than all but one.** If the share and the carried fraction, or a setting of 100%, would take the last contract too, the trim leaves it and drops the fraction. There is one fraction per position, kept in its newest trim record. Once the position has nothing left, a new buy starts from 0.
+**When the % is not a whole number of contracts**, whole contracts are sold, and the fraction is carried to the position's next trim, as own targets do today. Otherwise 3 contracts at 25% would never be trimmed. **A trim never sells more than all but one.** If the share and the carried fraction, or a setting of 100%, would take the last contract too, the trim leaves it and drops the fraction. There is one fraction per position, kept on the position itself (`caller_positions`), not in a trim record: a trim that waits for approval has no numbers yet. Once the position has nothing left, a new buy starts from 0.
 
 | Held, at 25% | Sold by each trim | Then |
 | --- | --- | --- |
@@ -250,17 +255,18 @@ Two purchases of one contract can follow different rules, for example after Copy
 | The purchases | The trim | What the user sees |
 | --- | --- | --- |
 | **One copies the Caller's exits, the other uses own exits only** | Only the ones that copy count toward the % and can be sold. The one contract that stays is one of theirs too. With 4 and 4 at 25%, it sells 1 of 4. | "Sold 1 of 4 at 25%. Your other 4 follow your own exits." On the last one: "Not trimmed: this is the last one that copies Riley's exits. Your other 4 follow your own exits." |
-| **Both copy, with a different trim %** | **The newest purchase sets the %** for the whole position: the newest one that copies exits and still has contracts. With 4 saved at 25% and a newer 4 at 50%, it sells 4 of 8. | "Sold 4 of 8 at 50%, the trim % of your newest buy." The position shows the same before any trim: "Riley's trims sell 50% of all 8. Your buy from 10:02 was saved with 25%." |
+| **Both copy, with a different trim %** | **The newest purchase sets the %** for the whole position: the newest one the trim reaches, that copies exits and still has contracts. With 4 saved at 25% and a newer 4 at 50%, it sells 4 of 8. | "Sold 4 of 8 at 50%, the trim % of your newest buy." The position shows the same before any trim: "Riley's trims sell 50% of all 8. Your buy from 10:02 was saved with 25%." |
 
 - **Only the trim % is shared.** Targets, stops and Max Loss still follow each purchase's own rules, and a Sell still closes every purchase that copies exits.
 - **One % keeps one fraction per position.** With a % for each purchase, every one would need its own fraction, and one trim could round several times.
 - **So a new buy can change how an older one is trimmed**, although a copy saved the older one's %. The copy review says so: "If you buy this again from Riley, the new trim % also applies to these 4."
+- **A purchase the trim doesn't reach sets nothing.** A trim handled late [leaves out a buy called after it](#which-trade-it-means), so that buy's % doesn't count either.
 - If the newest purchase closes first, for example at its own target, the next newest sets the %. The position then shows that one.
 
 **The same message never trims twice:**
 
 - One item is stored once, by its `id`, and gives each account one work row.
-- **Each trim saves one record per message and position**, with the %, the contracts sold, the fraction kept and the sale it belongs to. A message names one contract, so it is unique per account and message. It is saved in the same transaction as the sale, also when nothing is sold. A restart finds it and does nothing more.
+- **Each trim saves one record per message and position**, with the %, the contracts sold and the sale it belongs to. A message names one contract, so it is unique per account and message. It is saved in the same transaction as the sale, also when nothing is sold. A restart finds it and does nothing more.
 - **A trim never gets a second sale.** Contracts that fill or turn up afterwards join what is left, and the next trim counts them.
 - An order with an unknown answer keeps its order id, by the [usual rules](#a-sale-that-seems-never-to-have-arrived).
 - **Proposed:** two items with different ids are one message when the Caller, the text and `occurredAt` are all the same. The second is `not_callout`. The same text at another time is a new message. It trims, unless it is a "Sold X of Y" card with the same X.
@@ -285,10 +291,10 @@ Two purchases of one contract can follow different rules, for example after Copy
 
 A trim waits when it is late, when the market is closed, and always on an account that asks first. **A position then has at most one waiting sale from copied trims**, "Close or trim" updates and the Caller's own together. Otherwise one trade could put dozens under Needs attention.
 
-- **A newer trim replaces the waiting sale and asks for both shares.** They are worked out one after the other, as if the first had already sold. With 10 contracts and 25%, the first asks for 2. The second replaces it and asks for 4: 2 of 10, then 2 of 8. Simply adding 25% of 10 twice would count the same contracts twice.
+- **A newer trim that also has to wait replaces the waiting sale and asks for both shares.** One that can sell at once does so, and leaves the waiting sale alone: on approval that one is cut to what is left. When it replaces, the shares are worked out one after the other, as if the first had already sold. With 10 contracts and 25%, the first asks for 2. The second replaces it and asks for 4: 2 of 10, then 2 of 8. Simply adding 25% of 10 twice would count the same contracts twice.
 - **The old row ends** as `rejected` with code `replaced`, and its trims move to the new sale. Both happen in one transaction, after locking the purchases.
 - **On approval it is worked out again**, trim by trim, from what is left then. The last contract stays. The number can go down, but never above what the user saw.
-- **Approving at the moment a newer trim arrives is safe.** Whichever gets the lock first wins. If the approval does, its contracts are gone, and the newer trim asks only for its own share. If the trim does, the approval of the old row is refused, and the user sees the new number.
+- **Approving at the moment a newer trim has to wait is safe.** Whichever gets the lock first wins. If the approval does, its contracts are gone, and the newer trim asks only for its own share. If the trim does, the approval of the old row is refused, and the user sees the new number.
 - **Rejecting it drops all of its trims**, and leaves the carried fraction as it was. The next trim starts a new one.
 - **A Sell ends it.** So does a position with only one contract left.
 - **Its trim records are saved when the messages arrive**, and get their numbers on approval. Rejected ones stay, so a restart can't trim for them again.
@@ -522,17 +528,18 @@ After two good reads without a trace, a buy looks as if it was never sent. It ca
 - **Yes** leads to step 4. **No** means that this order is not offered again, and the search goes on.
 - **Until the user answers, only the account's Max Loss covers those contracts.** The trader doesn't cancel the order either, because it may be the user's own.
 
-**4. Once it is found, one shared step makes it an ordinary purchase**, whoever finds it: this check, an exit, an approval or the user's Yes. In one transaction it locks the row and, if that is still "not found":
+**4. Once it is found, one shared step makes it an ordinary purchase**, whoever finds it: this check, an exit, an approval, the user's Yes, or **the trader that sent it**, if that one froze, woke up and gets the broker's answer only now. In one transaction it locks the row and, if that is still "not found":
 
 - saves the broker's order id, fill price and quantity, and removes the "not found" mark;
 - [links the sales](#linking-sales-to-a-buy) that may have sold its contracts;
-- if the Caller posted a Sell since and the purchase copies exits, saves one waiting sale for what is left. Its key is `exit-rest:<event id>:<purchase id>`, for the last such Sell. Trims posted since are not made up for: the contracts join [what is left](#how-much-a-trim-sells) for the next one.
+- if the Caller posted a Sell in the meantime and the purchase copies exits, notes on the row that this Sell is still to be made up for (the last one, if there were several). Trims are not made up for: the contracts join [what is left](#how-much-a-trim-sells) for the next one.
 
 After that:
 
 - **What has not filled is cancelled** if the callout is over two minutes old, the user has unfollowed the Caller, trading is off, or the Caller has sold since, by the [cancel table](#when-the-buy-has-to-be-cancelled). "Sold" means a Sell, or a Trim if the purchase copies exits. After a crash the next check does it, because the row then shows a working buy that has to stop.
+- **A Sell that was noted gives one waiting sale, but not yet.** It is saved only once the buy's order has ended and every sale linked to it has an answer. Sized any earlier, it would miss contracts that fill during the cancel. A later check saves it, for what is left then, and removes the note in the same transaction, so a crash can't lose it. Its key is `exit-rest:<event id>:<purchase id>`. Contracts in an unfilled limit sale count as left, because a Sell [takes those back](#when-several-exits-fire-at-once). With nothing left, there is no sale. Until then the purchase's own exits and Max Loss cover the contracts.
 - **Its own exits and Max Loss apply**, by the [usual lookup](#which-exit-rules-apply). Any that are already due fire at the next check.
-- The user is told: "This buy went through after all, at 10:04. Your exits now apply." If the Caller has sold since: "Riley has sold since. Sell yours?" If nothing filled: "This buy reached the broker after all, but nothing was bought."
+- The user is told: "This buy went through after all, at 10:04. Your exits now apply." When the sale for a missed Sell is saved: "Riley has sold since. Sell yours?" If nothing filled: "This buy reached the broker after all, but nothing was bought."
 
 **Until it is found, the account's own Max Loss covers the contracts**, because it also watches contracts with no recorded purchase. If the account has none, which only a paper account can, nothing does.
 
@@ -542,7 +549,8 @@ A sale can go out before we know which purchase its contracts came from, for exa
 
 - **Sales with an unknown answer are included**, and those from the Close button too. No contract of a sale is linked twice.
 - **Left out: a sale that had already ended before the buy's first fill**, if the broker gives both times. It can't have sold these contracts, and linking it would leave some of them without exits. If a time is missing, it is linked.
-- A sale that Max Loss saved without links, because a lock was held, is linked at the next Max Loss check.
+- **A link is removed again if the broker later shows that.** A sale without an answer is linked first, and can then turn out to have ended before the buy's first fill. The link goes in the transaction that saves the answer, after the purchase is locked, and the other unlinked sales are linked again in the same step. Otherwise contracts the user still holds would show as sold.
+- **A sale that Max Loss saved without links, because a lock was held,** is linked at the next Max Loss check, to the purchase named in its `system_key` and to no other. Until then it [counts against that purchase](#selling-without-selling-twice).
 - **Max Loss then goes on with the linked sale, under that sale's own id.** It makes a new id, now with the purchase in the key, only once the broker shows that sale ended with contracts left, or [clearly refused it](#never-selling-twice).
 - **If a sale's record was lost**, Max Loss also looks for the id it would have had before the purchase was known, with the contract in the key, before it sends under a new one.
 
@@ -588,6 +596,7 @@ A Caller's exit, the purchase's own exits, a Close or Trim button, an approved s
 - **Every sale reserves its contracts first.** In one short transaction: lock the purchases in id order (`for no key update`), then *in a second statement* work out what is open **and which targets have already sold**, then save the trade and its `exit_lots`, and commit. The broker is called only after that, so no lock is ever held during a broker call.
 - **What is open is worked out from the saved sales, not read from a stored total.** A Max Loss sale can save its links without waiting for the lock, and then the total is still too high. An exit that trusted it would be refused again and again.
 - **What counts as sold**: every saved sale that is sending, working or filled, *including one with no broker order id yet*. Leaving those out is what lets two sales take the same contracts. A cancelled or failed sale counts only what it filled. A sale waiting for approval reserves nothing, and is sized again when approved. The exception is [one that may already have been sent](#a-sale-that-seems-never-to-have-arrived), which keeps its contracts, also after a rejection.
+- **A Max Loss sale saved without purchase links counts too**, against the purchase named in its `system_key`, until it is linked. Otherwise nothing counts it for about 15 seconds, and a trim or a Sell could take the last contract, a purchase on own exits, or another Caller's contracts.
 - **The database checks it too.** At commit, the live sales linked to a purchase may not exceed what it filled. The check counts Max Loss sales but never refuses one. A purchase whose fill can't be read is checked against its ordered quantity. The latest fill is therefore saved before the sale, or selling 3 is refused while only 1 is recorded.
 
 ### When several exits fire at once
@@ -600,7 +609,7 @@ These rules hold for all:
 
 1. **The first to reserve the contracts sells them.** Every exit uses the reservation above. One that comes second is sized from what is left. If nothing is left, it sends nothing and says the contracts are already being sold.
 2. **One check sends at most one sale per purchase.** A purchase's own exits are judged together, from one price. If several are due, the one that sells the most goes out. **Targets the price passed since the last check count as one exit**: one sale for all of them together, under the name of the highest. The sale records every target it covers, so none of those sells again, except for [contracts it left unsold](#target-names). A target the user adds later is not among them, and can still sell.
-3. **One trigger gives one sale**, however long its condition stays true. Its `system_key` is `<exit>:<purchase id>:<trading day>:<number>`. **Each target is a trigger of its own, with its own name in the key**, taken from its gain, such as `target-25` and `target-50`. With one name for all, the second target could not sell while the first one's sale is still working. Numbering them would not do, because adding a lower target shifts the numbers. See [target names](#target-names). The next number is used only when the last sale has ended with contracts left. A button press has the key `manual:<request id>`, so a double click is one sale. For a position with no recorded purchase, a button sells what is free of it, worked out as for Max Loss.
+3. **One trigger gives one sale**, however long its condition stays true. Its `system_key` is `<exit>:<purchase id>:<trading day>:<number>`. **Each target is a trigger of its own, with its own name in the key**, taken from its gain, such as `target-25` and `target-50`. With one name for all, the second target could not sell while the first one's sale is still working. Numbering them would not do, because adding a lower target shifts the numbers. See [target names](#target-names). The next number is used only when the last sale has ended with contracts left. A button press has the key `manual:<request id>`, so a double click is one sale. For a position with no recorded purchase, a button sells what is free of it: the account's position, less what our purchases still hold, less everything that working sales could still sell, **less our own saved sales that have no answer yet**. Each sale is subtracted once. The broker doesn't show the last kind, and without it the button could sell another Caller's contracts.
 4. **An exit that closes the whole purchase takes contracts back from an unfilled limit sale.** Otherwise a target waiting at +50% would block a stop. This covers every stop, the end-of-day close, a Caller's Sell and the Close button. It cancels the limit sale and waits up to 10 seconds. It then sells what is free, by the same [cancel table](#max-loss) as Max Loss. Targets and trims never cancel another sale.
 5. **A market sale that is already working is left to finish**, because it is already getting out.
 6. **Contracts left over are sold later.** Contracts freed after a Sell's sale went out get one more sale, under the `exit-rest` key above, once every cancel is settled. The same goes for other purchases that a cancelled sale also covered. Own exits simply fire again at the next check.
@@ -812,7 +821,7 @@ Without test 6 they can cost at most $50.01.
 - **Ingest seam**: the same item read twice gives one event. A signal frame causes a read at once and stores nothing itself. After an outage longer than 24 hours, either every event since the last one stored is read, or a gap row is saved, the operator is alerted and holders get a notice. A crash between the gap and the events after it loses neither. An alert that is hours old but new to us is never bought.
 - **Exits from messages**: one test per row of both tables. A full contract sells across the Caller's feeds. A ticker sells only with one open trade of the Caller, also when the account holds one and the Caller has two. An unfinished catch-up, a gap, an event without a verdict, an unreadable entry in that ticker, a contradicting strike or type, and a cut-off message are each flagged and sell nothing. A `management_message` opens no notice. An exit doesn't reach a purchase called after it.
 - **Trims**: "Sold 2 of 10", "trimming here" and a "Close or trim" update each sell the user's %. At 25%, 10 contracts sell 2, 2, 2, 1, 0, 1, 1 and then nothing more, and 2 sell 0, 1. The last contract is sold only by a Sell, an own exit, Max Loss or the user. Two updates at the same moment, also in two traders, sell 2 and 2 of 10 while the first sale is being sent, working or unanswered. If the first ends unfilled, the third update counts its contracts again. At 100%, 10 contracts sell 9. A carried fraction never sells the last one.
-- **Trims of a whole position**: 4 and 4 from two feeds at 25% sell 2 from the older, and end at 1 of the newer. 1 and 1 at 50% end at 1. The same contract from another Caller is not counted. One purchase on own exits is neither counted nor sold. With 25% saved on the older and 50% on the newer, 50% applies; after the newer one closes, 25% does. A buy that fills or is found after a trim gets no second sale for that message. After the position closes, a new buy starts without a fraction.
+- **Trims of a whole position**: 4 and 4 from two feeds at 25% sell 2 from the older, and end at 1 of the newer. 1 and 1 at 50% end at 1. The same contract from another Caller is not counted. One purchase on own exits is neither counted nor sold. With 25% saved on the older and 50% on the newer, 50% applies; after the newer one closes, 25% does. A buy that fills or is found after a trim gets no second sale for that message. A trim handled late uses neither the contracts nor the % of a buy called after it. After the position closes, a new buy starts without a fraction.
 - **"Sold X of Y"**: one test per row of that table. "Sold 3 of 15", "6 of 15", "6 of 15", "9 of 15" and "15 of 15" give three trims, nothing for the repeat, and a Sell. "6 of 20" after "6 of 15" sells nothing. A card that arrives after a later one trims nothing. A new entry after a Sell starts again.
 - **Waiting trims**: on an account that asks first, ten trims on one position, updates and the Caller's own mixed, leave one waiting sale. Two updates on 10 contracts at 25% ask for 4, not 5. Approve the first while the second arrives, in both orders: never more than 4 are sold in total. A rejected one sells nothing and changes no later number. Two updates with the same text at different times each trim. The same item read twice, a restart at any point, and a copy with another id trim once. A trim that sold nothing still has its record. Without a %, trading can't be turned on, a buy is refused as `close_or_trim_required` and any trim is flagged, but a Sell still closes.
 - **Trims beside other exits**: one test per row of that table, and 53 updates with targets, a stop and Max Loss running. The account never sells more than it holds.
@@ -848,8 +857,9 @@ Without test 6 they can cost at most $50.01.
 - **Isolation seam**: one account's broker never answers. The other accounts submit within the target, on this event and on the next one.
 - **Unknown answer**: the broker accepts an order but the response is lost. It is found by its id and recorded, not sent again.
 - **A sale that seems never to have arrived**: approving it reuses the order id, for no more than the first attempt. The first order then arrives, before and after the approval, and one sale fills at a broker that refuses used ids. While it waits, and after a rejection, a target, a stop and a button get none of its contracts, and Max Loss can still take it over. A new id appears only after the broker shows the first order ended or refused it.
-- **A buy that arrives late** (if adopted): the order shows up after 2 minutes, after the close, the next morning and days later, and is found by each of the lookup, an exit, an approval and the user's Yes, also by two at once. It becomes one purchase with its exits and Max Loss, and is never bought twice. An unfilled rest is cancelled, also after a crash right after it was found. A Sell in between gives one waiting sale, and a Trim none. A later exit is not held up. After expiry the row ends.
-- **Sales before the buy was known**: Max Loss or the Close button sells the contracts first, and that sale is filled, working or unanswered when the buy is found. It is linked, and Max Loss follows it instead of sending another. A sale that ended before the buy filled is not linked, and those contracts keep their exits. A sale saved without links during a lock is linked at the next check.
+- **A buy that arrives late** (if adopted): the order shows up after 2 minutes, after the close, the next morning and days later, and is found by each of the lookup, an exit, an approval, the user's Yes and the frozen trader that sent it, also by two at once. It becomes one purchase with its exits and Max Loss, and is never bought twice. An unfilled rest is cancelled, also after a crash right after it was found. A Sell in between gives one waiting sale, and a Trim none. Contracts that fill during the cancel are in that sale, also after a crash at each step. A later exit is not held up. After expiry the row ends.
+- **Sales before the buy was known**: Max Loss or the Close button sells the contracts first, and that sale is filled, working or unanswered when the buy is found. It is linked, and Max Loss follows it instead of sending another. A sale that ended before the buy filled is not linked, and those contracts keep their exits. A sale without an answer that turns out to have ended before the buy filled loses its link, and another unlinked sale takes its place. A Max Loss sale saved without links during a lock is linked at the next check, only to its own purchase. A Trim or Sell in between takes none of its contracts, and none from another Caller.
+- **The Close button with no recorded purchase**: while a Max Loss sale of another Caller's purchase has no answer, the button sells none of those contracts.
 - **"Is this ours?"**: no exit and no cancel before the answer. No keeps searching, and Yes gives the purchase. An order recorded between the two reads is never offered. One order never belongs to two rows.
 - **A second entry while the first is "not found"** waits on the same day and days later. If the first is found on approval, nothing is sent.
 - **Late seam**: a late buy never reaches the broker. A late exit becomes a waiting sale for holders, including on an `immediate` account, one that unfollowed and one whose broker is disconnected. An exit that ages past two minutes while retrying does the same. Approving after a partial close sells only what remains.
