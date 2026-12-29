@@ -24,6 +24,7 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 
+import type { TradingExpansionId } from '../../shared/expansion.js';
 import type { Callout, Decision, ExecutionMode, OptionType, ResolvedTradeSettings } from '../../shared/types.js';
 import type { ClosedBy, LadderLevel, TrackedFill, TrackedResult } from '../book/ladder.js';
 import type { BrokerId } from '../broker/types.js';
@@ -49,8 +50,8 @@ export const users = pgTable('users', {
 
 /**
  * One real brokerage account with its resolved trade settings. Every user has
- * a direct Robinhood row from their first sign-in; a SnapTrade connection adds
- * one row per account it holds. Setting defaults mirror TradeSettingsSchema
+ * a direct Robinhood row from their first sign-in; connecting Alpaca paper adds
+ * one more. Setting defaults mirror TradeSettingsSchema
  * (shared/types.ts).
  */
 export const accounts = pgTable('accounts', {
@@ -60,6 +61,8 @@ export const accounts = pgTable('accounts', {
     .references(() => users.id, { onDelete: 'cascade' }),
   /** How we reach the account. */
   adapter: text('adapter').$type<BrokerId>().notNull(),
+  /** Product line: options (Robinhood-style callouts) or futures (Stormzy / Mitro, …). */
+  expansion: text('expansion').$type<TradingExpansionId>().notNull().default('options'),
   /** Which broker holds it: 'robinhood', 'alpaca-paper', ... */
   institution: text('institution').notNull(),
   /** The broker's own account id; null on a direct Robinhood account. */
@@ -92,6 +95,8 @@ export const accounts = pgTable('accounts', {
   followedCallerIds: text('followed_caller_ids').array().default([]),
   maxLossPct: numericAsNumber('max_loss_pct'),
   maxLossUsd: numericAsNumber('max_loss_usd'),
+  maxDailyLossPct: numericAsNumber('max_daily_loss_pct'),
+  maxDailyLossUsd: numericAsNumber('max_daily_loss_usd'),
   exitMode: text('exit_mode').$type<ResolvedTradeSettings['exitMode']>().notNull().default('caller'),
   trimLevels: jsonb('trim_levels').$type<ResolvedTradeSettings['trimLevels']>().notNull().default([
     { gainPct: 25, portionPct: 25 },

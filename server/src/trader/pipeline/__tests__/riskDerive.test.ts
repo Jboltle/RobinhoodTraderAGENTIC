@@ -89,7 +89,7 @@ describe('maxTradesPerDay survives a process restart', () => {
     expect(afterRestart.checkRisk).not.toBe(first.checkRisk);
 
     const state = await afterRestart.deriveRiskState(db, USER, 'AAPL', now);
-    expect(state.submittedToday).toBe(3);
+    expect(state.entriesToday).toBe(3);
 
     const result = afterRestart.checkRisk(CALLOUT, SETTINGS, state, now);
     expect(result.allow).toBe(false);
@@ -104,24 +104,25 @@ describe('maxTradesPerDay survives a process restart', () => {
     const { checkRisk, deriveRiskState } = await import('../riskFilter.js');
 
     const state = await deriveRiskState(db, USER, 'AAPL', now);
-    expect(state.submittedToday).toBe(1);
+    expect(state.entriesToday).toBe(1);
     expect(checkRisk(CALLOUT, SETTINGS, state, now).allow).toBe(true);
   });
 });
 
 describe('deriveRiskState', () => {
-  it('counts only this user, only today, only submitted orders', async () => {
+  it('counts only this user, only today, only submitted entries', async () => {
     const now = noonToday();
     const { deriveRiskState } = await import('../riskFilter.js');
 
     db.seedDecision(USER, submittedAt(hoursAgo(now, 1)));
+    db.seedDecision(USER, { ...submittedAt(hoursAgo(now, 3)), messageId: 'exit', action: 'sell' });
     db.seedDecision(USER, { ...submittedAt(hoursAgo(now, 2)), kind: 'risk_rejected' });
     db.seedDecision(USER, submittedAt(hoursAgo(now, 30))); // yesterday
     db.seedDecision(OTHER_USER, submittedAt(hoursAgo(now, 1)));
     db.seedDecision(OTHER_USER, submittedAt(hoursAgo(now, 2)));
 
-    expect((await deriveRiskState(db, USER, 'AAPL', now)).submittedToday).toBe(1);
-    expect((await deriveRiskState(db, OTHER_USER, 'AAPL', now)).submittedToday).toBe(2);
+    expect((await deriveRiskState(db, USER, 'AAPL', now)).entriesToday).toBe(1);
+    expect((await deriveRiskState(db, OTHER_USER, 'AAPL', now)).entriesToday).toBe(2);
   });
 
   it('reads the cooldown clock from the last submitted order for that ticker', async () => {

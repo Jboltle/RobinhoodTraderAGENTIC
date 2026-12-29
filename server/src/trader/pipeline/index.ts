@@ -1,4 +1,5 @@
 import { flattenEnvelope } from '../../shared/embedText.js';
+import { checkDailyLoss, dailyLossEnabled, dailyLossLimitUsd, DayStartBuyingPower } from '../dailyLoss.js';
 import { createLogger } from '../../shared/logger.js';
 import {
   optionLabel,
@@ -24,10 +25,14 @@ import {
   allocateFifo,
   entryMismatch,
   isFullClose,
+  liveLots,
   sameOption,
   type OpenOptionLot,
 } from '../lots.js';
+import { stubFuturesDecisionReason } from '../expansion/futures/module.js';
+import { createExpansionRegistry, type ExpansionRegistry } from '../expansion/registry.js';
 import { cancelStops } from '../stops.js';
+import { REVIEW_MIN } from './decide.js';
 import {
   CapitalConstraintError,
   ParseInconsistencyError,
@@ -35,7 +40,7 @@ import {
   sizeOptionsOrder,
   submitOrder,
 } from './execute.js';
-import { checkRisk, deriveRiskState } from './riskFilter.js';
+import { checkRisk, deriveRiskState, startOfDay } from './riskFilter.js';
 import { summarize, summarizePendingApproval } from './summarize.js';
 
 const log = createLogger('trader:pipeline');
@@ -43,6 +48,9 @@ const log = createLogger('trader:pipeline');
 // Options language in message text: "call(s)"/"put(s)" words or strike+C/P
 // notation ("397.5c", "365 C"). Used to veto equity parses of option messages.
 const OPTION_CONTEXT = /\bcalls?\b|\bputs?\b|\b\d+(?:\.\d+)?\s?[cp]\b/i;
+
+/** First buying power each account showed today: the base of a percent daily loss limit. */
+const dayStartBuyingPower = new DayStartBuyingPower();
 
 export interface PipelineDeps {
   readonly parser: CalloutParser;
@@ -53,6 +61,8 @@ export interface PipelineDeps {
   readonly quotes: QuoteSource;
   /** The deployment's TRADE_EXECUTION_MODE; required so no wiring can forget the kill switch. */
   readonly executionMode: TradeExecutionMode;
+  /** Defaults to a registry with FUTURES_CALLER_IDS from config when omitted (tests). */
+  readonly expansions?: ExpansionRegistry;
 }
 
 export interface ProcessOptions {
@@ -84,6 +94,7 @@ export interface MessageProcessor {
  * each takes the callout under its own settings and against its own lots.
  */
 export function createMessageProcessor(deps: PipelineDeps): MessageProcessor {
+  const expansions = deps.expansions ?? createExpansionRegistry();
   // ponytail: unbounded map of settled promises, one entry per account seen
   // this process lifetime. Upgrade path is dropping the entry once its chain idles.
   const chains = new Map<string, Promise<unknown>>();
@@ -103,7 +114,8 @@ export function createMessageProcessor(deps: PipelineDeps): MessageProcessor {
       // flattened text; `embeds` stay raw for storage/display.
       const envelope = flattenEnvelope(rawEnvelope);
 
-      const accounts = await supportedAccounts(deps.db, deps.brokers);
+      const connected = await supportedAccounts(deps.db, deps.brokers);
+      const accounts = expansions.filterAccounts(connected, envelope);
       for (const account of accounts) {
         deps.events.emitStage(account.id, {
           messageId: envelope.messageId,
@@ -237,7 +249,8 @@ async function resolveCallout(
   // The shared book records the Caller's entry or exit once per message,
   // before the per-account fan-out: tracking never depends on anyone trading.
   // A buy whose contract failed the mismatch check is not tracked.
-  if (!mismatch) await trackCallout(deps, envelope, callout);
+  const belowBookFloor = callout.engine === 'jev' && callout.confidence < REVIEW_MIN;
+  if (!mismatch && !belowBookFloor) await trackCallout(deps, envelope, callout);
   return { status: 'callout', callout, parseError: null };
 }
 
@@ -382,6 +395,7 @@ export async function runForAccount(
   // (they write to the same DB, so a fallback rarely helps); upgrade path is to
   // catch it and fall back to record-only default paths — never trade on defaults.
   const settings = await loadSettings(accountId, deps);
+  const needsApproval = approvalRequired(settings, deps.executionMode, account);
 
   // ---- 0. Following gate ---------------------------------------------------
   // null = follow everyone (default); otherwise the list is exhaustive.
@@ -392,6 +406,28 @@ export async function runForAccount(
       stage: 'done',
     });
     return null;
+  }
+
+  const expansionRegistry = deps.expansions ?? createExpansionRegistry();
+  if (!expansionRegistry.shouldExecute(account, envelope, parsed.status, parsed.callout)) {
+    deps.events.emitStage(accountId, {
+      messageId: envelope.messageId,
+      ticker: null,
+      stage: 'done',
+    });
+    return null;
+  }
+
+  const futuresStub = stubFuturesDecisionReason(account, envelope);
+  if (futuresStub !== null && parsed.status === 'callout' && parsed.callout) {
+    return finalize(accountId, deps, {
+      ...base,
+      kind: needsApproval ? 'pending_approval' : 'risk_rejected',
+      code: 'futures_not_enabled',
+      reason: futuresStub,
+      ticker: parsed.callout.ticker,
+      action: parsed.callout.action,
+    });
   }
 
   if (parsed.status === 'missed') {
@@ -420,28 +456,53 @@ export async function runForAccount(
   // pick none. Exactly one: that lot is the trade. None: there is nothing of
   // theirs to sell.
   if (callout.action === 'sell' && callout.option === null && callout.reviewReason) {
-    return finalize(accountId, deps, {
-      ...base,
-      kind: 'pending_approval',
-      code: 'ambiguous_exit',
-      reason: callout.reviewReason,
-      ticker: callout.ticker,
-      action: 'sell',
-    });
+    if (needsApproval) {
+      return finalize(accountId, deps, {
+        ...base,
+        kind: 'pending_approval',
+        code: 'ambiguous_exit',
+        reason: callout.reviewReason,
+        ticker: callout.ticker,
+        action: 'sell',
+      });
+    }
+    if (reviewReasonHoldsTrade(callout.reviewReason)) {
+      return finalize(accountId, deps, {
+        ...base,
+        kind: 'risk_rejected',
+        code: 'ambiguous_exit',
+        reason: callout.reviewReason,
+        ticker: callout.ticker,
+        action: 'sell',
+      });
+    }
   }
   if (callout.action === 'sell' && callout.option === null && callout.ticker === null) {
-    const lots = (await deps.db.listOpenOptionLots(accountId)).filter((lot) => lot.authorId === envelope.authorId);
+    const lots = liveLots(await deps.db.listOpenOptionLots(accountId), new Date(envelope.timestamp)).filter(
+      (lot) => lot.authorId === envelope.authorId
+    );
     const contracts = distinctContracts(lots);
     const only = contracts[0];
     if (contracts.length === 1 && only) {
       callout = withContract(callout, only.symbol, only.option, `${envelope.authorName}'s open lot`);
     } else if (contracts.length > 1) {
       const listed = contracts.map((lot) => `${lot.symbol} ${optionLabel(lot.option)}`).join(', ');
+      const reason = `${envelope.authorName} has ${contracts.length} open lots (${listed}); none chosen`;
+      if (needsApproval) {
+        return finalize(accountId, deps, {
+          ...base,
+          kind: 'pending_approval',
+          code: 'ambiguous_exit',
+          reason,
+          ticker: null,
+          action: 'sell',
+        });
+      }
       return finalize(accountId, deps, {
         ...base,
-        kind: 'pending_approval',
+        kind: 'risk_rejected',
         code: 'ambiguous_exit',
-        reason: `${envelope.authorName} has ${contracts.length} open lots (${listed}); none chosen`,
+        reason,
         ticker: null,
         action: 'sell',
       });
@@ -495,11 +556,12 @@ export async function runForAccount(
   const side = callout.action!;
   const { broker } = deps.brokers.for(account);
 
+  // Never parked: approving a contract the broker does not list can only fail.
   if (callout.reviewReason?.includes('no such contract')) {
     return finalize(accountId, deps, {
       ...base,
       ...identity,
-      kind: 'pending_approval',
+      kind: 'risk_rejected',
       code: 'price_mismatch',
       reason: callout.reviewReason,
     });
@@ -581,11 +643,44 @@ export async function runForAccount(
     }
   }
 
+  // ---- 2b. Daily loss limit -------------------------------------------------
+  // Entries only: once today's realized loss reaches the limit, nothing new
+  // opens until tomorrow. Exits never stop, so open positions can still close.
+  if (side === 'buy' && dailyLossEnabled(settings)) {
+    const dayStart = startOfDay(new Date());
+    const startBuyingPower = dayStartBuyingPower.remember(accountId, dayStart, buyingPower);
+    let realized: number;
+    try {
+      realized = await deps.db.realizedOptionPnlSince(accountId, dayStart);
+    } catch (err) {
+      return finalize(accountId, deps, {
+        ...base,
+        ...identity,
+        kind: 'execution_failed',
+        code: 'execution_error',
+        reason: `daily loss check failed: ${errMsg(err)}`,
+      });
+    }
+    const verdict = checkDailyLoss(realized, dailyLossLimitUsd(settings, startBuyingPower));
+    if (verdict.blocked) {
+      return finalize(accountId, deps, {
+        ...base,
+        ...identity,
+        kind: 'risk_rejected',
+        code: 'daily_loss_limit',
+        reason: `daily loss limit reached: down $${verdict.lossUsd.toFixed(2)} today (limit $${verdict.limitUsd.toFixed(2)}); no new entries until tomorrow`,
+      });
+    }
+  }
+
   // ---- 3. Size, then submit ------------------------------------------------
   // Sizing runs in both modes: it only reads from the broker, and a parked
   // trade that cannot say how many shares it is worth is not something anyone
   // can meaningfully approve.
   try {
+    if (risk.assetType === 'option' && side === 'sell' && callout.option && !needsApproval) {
+      await cancelUnfilledEntries(deps, accountId, broker, symbol, callout.option);
+    }
     const sellLots =
       risk.assetType === 'option' && side === 'sell' && callout.option
         ? await lotsForExit(deps, accountId, envelope.authorId, symbol, callout.option)
@@ -625,12 +720,12 @@ export async function runForAccount(
 
     // Approval is the last gate: everything above has already passed, and the
     // row carries the sized order so the dashboard can show what is at stake.
-    // A review reason (Jev unsure, or an ambiguous contract) parks the trade
-    // even for accounts that otherwise trade immediately, and so does a
-    // deployment whose TRADE_EXECUTION_MODE is anything but immediate for
-    // this account: the kill switch can only tighten what the user chose.
+    // Approval mode and the deployment kill switch park the trade. A review
+    // reason parks only when it names a parse-safety issue, not Jev's sub-0.8
+    // band alone (immediate accounts follow minConfidence in the risk check).
     const heldByDeployment = executionModeFor(deps.executionMode, account) !== 'immediate';
-    if (settings.executionMode === 'approval' || callout.reviewReason || heldByDeployment) {
+    const reviewHold = callout.reviewReason && reviewReasonHoldsTrade(callout.reviewReason);
+    if (needsApproval || reviewHold) {
       const receipt = summarizePendingApproval(sized);
       const held = heldByDeployment ? `Held by TRADE_EXECUTION_MODE=${deps.executionMode}` : null;
       const prefix = [callout.reviewReason, held].filter(Boolean).join('; ');
@@ -697,6 +792,54 @@ function distinctContracts(lots: readonly OpenOptionLot[]): OpenOptionLot[] {
     out.push(lot);
   }
   return out;
+}
+
+const UNFILLED_ENTRY_LOOKBACK_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The Caller is out of a contract our entry order has not finished buying:
+ * cancel that entry, so it cannot fill later with no exit left to sell it.
+ * What already filled stays a lot and this exit sells it. A failed cancel is
+ * logged and the exit carries on as before.
+ * ponytail: cancels this account's working entries in the contract whoever
+ * called them. Upgrade path: match the entry's Caller as lotsForExit does.
+ */
+async function cancelUnfilledEntries(
+  deps: PipelineDeps,
+  accountId: string,
+  broker: Broker,
+  symbol: string,
+  option: OptionContract
+): Promise<void> {
+  const working = await deps.db.listOpenOrders(new Date(Date.now() - UNFILLED_ENTRY_LOOKBACK_MS));
+  for (const row of working) {
+    const order = row.decision.order;
+    if (row.accountId !== accountId || order?.side !== 'buy' || !order.option || !order.orderId) continue;
+    if (order.symbol.toUpperCase() !== symbol.toUpperCase()) continue;
+    if (
+      order.option.optionType !== option.optionType ||
+      order.option.strike !== option.strike ||
+      order.option.expiration !== option.expiration
+    ) {
+      continue;
+    }
+    try {
+      await broker.cancelOrder(order.orderId);
+      log.info('cancelled an unfilled entry: the caller exited first', {
+        accountId,
+        symbol,
+        orderId: order.orderId,
+        messageId: row.decision.messageId,
+      });
+    } catch (err) {
+      log.warn('could not cancel an unfilled entry the caller exited', {
+        accountId,
+        symbol,
+        orderId: order.orderId,
+        error: errMsg(err),
+      });
+    }
+  }
 }
 
 async function lotsForExit(
@@ -793,6 +936,28 @@ async function entryMismatchOn(
 
 async function loadSettings(accountId: string, deps: PipelineDeps): Promise<ResolvedTradeSettings> {
   return deps.db.getSettings(accountId);
+}
+
+/** Every clause is only Jev's sub-0.8 tag; immediate mode obeys account settings, not that tag alone. */
+function isJevConfidenceReviewOnly(reviewReason: string): boolean {
+  const parts = reviewReason
+    .split(';')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.length > 0 && parts.every((part) => /is below 0\.8/.test(part));
+}
+
+function reviewReasonHoldsTrade(reviewReason: string | undefined): boolean {
+  if (!reviewReason) return false;
+  return !isJevConfidenceReviewOnly(reviewReason);
+}
+
+function approvalRequired(
+  settings: ResolvedTradeSettings,
+  deployment: TradeExecutionMode,
+  account: AccountRow
+): boolean {
+  return settings.executionMode === 'approval' || executionModeFor(deployment, account) !== 'immediate';
 }
 
 async function finalize(accountId: string, deps: PipelineDeps, decision: Decision): Promise<Decision> {

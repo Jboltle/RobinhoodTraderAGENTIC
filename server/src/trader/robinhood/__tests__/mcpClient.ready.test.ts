@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 
-import { BrokerUnavailableError } from '../../broker/errors.js';
+import { BrokerAuthRefusedError, BrokerUnavailableError } from '../../broker/errors.js';
 import { RobinhoodMcpClient } from '../mcpClient.js';
 import type { BrokerTokenStore } from '../types.js';
 
@@ -58,10 +58,11 @@ describe('RobinhoodMcpClient.ensureReady', () => {
     });
 
     const started = Date.now();
-    await expect(mcp.ensureReady(5_000)).rejects.toBeInstanceOf(BrokerUnavailableError);
+    await expect(mcp.ensureReady(5_000)).rejects.toBeInstanceOf(BrokerAuthRefusedError);
     expect(Date.now() - started).toBeLessThan(2_000);
     // Still pending: a later call rejects immediately without a new connect.
     await expect(mcp.ensureReady(5_000)).rejects.toThrow(/authorization required/);
+    await expect(mcp.ensureReady(5_000)).rejects.toBeInstanceOf(BrokerAuthRefusedError);
   });
 
   it('times out a connect that never settles', async () => {
@@ -77,6 +78,7 @@ describe('RobinhoodMcpClient.ensureReady', () => {
 
     const err = await mcp.ensureReady(1_000).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(BrokerUnavailableError);
+    expect(err).not.toBeInstanceOf(BrokerAuthRefusedError);
     expect((err as Error).message).toMatch(/ECONNREFUSED/);
   });
 });

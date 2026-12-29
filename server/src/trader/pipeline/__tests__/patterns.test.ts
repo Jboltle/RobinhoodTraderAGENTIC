@@ -39,7 +39,7 @@ describe('readPatterns — caller formats', () => {
     ['🏁 SOLD ALL +38% — SPY 772P · 0DTE', ['SELL', 'swift_sold_all_card', 'SPY 772P 0DTE']],
     ['➕ AVERAGING DOWN — SPY 772P · 0DTE', ['AVERAGE', 'swift_averaging_card', 'SPY 772P 0DTE']],
     [' RENENTERED NVDA 227.5C', ['BUY', 'reentered', 'NVDA 227.5C']],
-    ['spy 761 P - .5 ', ['BUY', 'ticker_strike_dash_price', 'spy 761P']],
+    ['spy 761 P - .5 ', ['BUY', 'ticker_strike_dash_price', 'SPY 761P']],
     ['Lotto 767P @ 20 ', ['BUY', 'contract_at_price', '767P']],
     ['Opened one more swing trade $INTC 140c 10/16 @4.30', ['BUY', 'contract_at_price', 'INTC 140C 10/16']],
   ])('%j', (content, expected) => {
@@ -75,6 +75,16 @@ describe('readPatterns — caller formats', () => {
 });
 
 describe('readPatterns — the tradable contract', () => {
+  it('reads Shyamal-style lowercase SPX at-price entries', () => {
+    expect(read('spx 7430C 12/3 @ 3.0')).toMatchObject({
+      read: 'BUY',
+      pattern: 'contract_at_price',
+      ticker: 'SPX',
+      option: { optionType: 'call', strike: 7430, expiration: '2026-12-03' },
+      limitPrice: 3,
+    });
+  });
+
   it("takes Waxui's contract, date and Avg. entry price", () => {
     expect(read('**LOTTO** SPX here 10/02 7735C Avg. 5.00')).toMatchObject({
       ticker: 'SPX',
@@ -117,6 +127,21 @@ describe('readPatterns — the tradable contract', () => {
       expiration: '2026-10-05',
     });
     expect(read('Taking SPY 700C 10/16 and QQQ 600P 10/16').option).toBeNull();
+  });
+
+  describe('a date written without a year', () => {
+    const DEC_11 = '2026-12-11T15:00:00.000Z';
+    const expirationOf = (content: string) => readPatterns(envelope(content, DEC_11)).option?.expiration;
+
+    it('well behind the message means next year', () => {
+      expect(expirationOf("I'm Entering **Option:** SPCX 155 C 1/15 **Entry:** 5.10")).toBe('2027-01-15');
+      expect(expirationOf('KO 100 C Jan 15 entry 1.43')).toBe('2027-01-15');
+    });
+
+    it('only days behind stays in the past, so the contract check refuses it', () => {
+      expect(expirationOf('BTO $SPY 700p 12/10 @1.50')).toBe('2026-12-10');
+      expect(expirationOf('SPY 700p Dec 10 @1.50')).toBe('2026-12-10');
+    });
   });
 
   // Harvey's free-form entries, verbatim from #harvey-alerts. Every one of

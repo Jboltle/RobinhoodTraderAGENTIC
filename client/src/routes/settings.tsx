@@ -20,11 +20,8 @@ import { TrimLadder } from '../components/book/TrimLadder'
 import { ConnectDialog } from '../components/ConnectDialog'
 import {
   ACCOUNTS_QUERY_KEY,
-  CONNECTION_GONE_NOTICE,
   CONNECT_A_BROKER_LABEL,
   connectControl,
-  connectionGone,
-  connectionToRepair,
   connectsThroughRobinhood,
   selectedAccount,
   useAccounts,
@@ -95,13 +92,11 @@ const UNNAMED_ACCOUNT = 'Account'
  * authorize-and-paste dialog only appears when Robinhood no longer accepts it.
  *
  * Connect and Reconnect are the Robinhood login, so they show while the
- * Robinhood account is the one being viewed. Another broker's account shows
- * Reconnect when its brokerage login broke: that opens SnapTrade's portal for
- * its connection. A sign-in that may connect other brokers gets "Connect a
- * broker" (the chooser) from whichever account is not connected.
+ * Robinhood account is the one being viewed. A sign-in that may connect
+ * other brokers gets "Connect a broker" (the chooser) from whichever account
+ * is not connected.
  *
- * Disconnect stays Robinhood's: it forgets stored credentials, and another
- * broker's account has none here (its connection is ended at the broker).
+ * Disconnect ends trading for whichever account is being viewed.
  */
 function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   const queryClient = useQueryClient()
@@ -109,7 +104,6 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   const label = account?.label ?? UNNAMED_ACCOUNT
   const isRobinhood = connectsThroughRobinhood(account)
   const accounts = useAccounts()
-  const repairConnectionId = connectionToRepair(accounts.data)
   // Kept fresh by ConnectBanner's poll (mounted on every page); this query
   // just subscribes to the same cache entry.
   const status = useQuery<BrokerStatus>({
@@ -142,9 +136,7 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
             ? 'Checking…'
             : connected
               ? 'Connected'
-              : connectionGone(account)
-                ? `Not connected. ${CONNECTION_GONE_NOTICE}`
-                : 'Not connected'}
+              : 'Not connected'}
         </span>
       </div>
 
@@ -164,16 +156,7 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
             {connected ? 'Reconnect' : opensChooser ? CONNECT_A_BROKER_LABEL : 'Connect'}
           </button>
         )}
-        {repairConnectionId !== undefined && (
-          <button
-            type="button"
-            onClick={() => setDialogOpen(true)}
-            className="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-ink-900 transition-colors hover:bg-brand/80"
-          >
-            Reconnect
-          </button>
-        )}
-        {isRobinhood && connected && (
+        {connected && (
           <button
             type="button"
             disabled={disconnect.isPending}
@@ -201,7 +184,6 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
         open={dialogOpen}
         force
         onClose={() => setDialogOpen(false)}
-        repairConnectionId={repairConnectionId}
       />
     </FormSection>
   )
@@ -323,6 +305,32 @@ function SettingsForm({
       <FormSection title="Limits & cooldowns">
         <NumberField label="Max trades per day" value={form.maxTradesPerDay} onChange={(v) => set('maxTradesPerDay', v)} placeholder={ph('maxTradesPerDay')} min={0} step={1} />
         <NumberField label="Per-ticker cooldown (seconds)" value={form.cooldownSeconds} onChange={(v) => set('cooldownSeconds', v)} placeholder={ph('cooldownSeconds')} min={0} step={1} />
+      </FormSection>
+
+      <FormSection title="Daily loss limit">
+        <p className="-mt-2 text-xs leading-relaxed text-ink-400">
+          Once today&apos;s realized loss reaches either limit, this account opens no new
+          positions until tomorrow. Exits, targets and Max Loss keep running. The percent is
+          of the buying power the account had at its first entry of the day. Losses count
+          when a position is sold, not while it is open. Blank is off.
+        </p>
+        <NumberField
+          label="Daily loss limit (%)"
+          value={form.maxDailyLossPct ?? undefined}
+          onChange={(v) => set('maxDailyLossPct', v === 0 ? null : v ?? null)}
+          placeholder={defaults?.maxDailyLossPct == null ? 'off' : ph('maxDailyLossPct')}
+          min={0}
+          max={100}
+          step={0.5}
+        />
+        <NumberField
+          label="Daily loss limit ($)"
+          value={form.maxDailyLossUsd ?? undefined}
+          onChange={(v) => set('maxDailyLossUsd', v === 0 ? null : v ?? null)}
+          placeholder={defaults?.maxDailyLossUsd == null ? 'off' : ph('maxDailyLossUsd')}
+          min={0}
+          step={50}
+        />
       </FormSection>
 
       <FormSection title="Exits">

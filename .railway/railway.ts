@@ -51,6 +51,12 @@ export default defineRailway((ctx) => {
       ...(isProd
         ? {}
         : { SNAPTRADE_CLIENT_ID: preserve(), SNAPTRADE_CONSUMER_KEY: preserve(), SNAPTRADE_OWNER_EMAIL: preserve() }),
+      // Shared Alpaca paper keys (deployment-level). Under paper_only only the
+      // paper account trades; production can still use the same keys for testing.
+      ALPACA_API_KEY: preserve(),
+      ALPACA_API_SECRET: preserve(),
+      ALPACA_PAPER: preserve(),
+      ALPACA_OWNER_EMAIL: preserve(),
       DISCORD_ALLOWED_AUTHOR_IDS: preserve(),
       DISCORD_ALLOWED_CHANNEL_IDS: preserve(),
       DISCORD_RECAP_CHANNEL_IDS: preserve(),

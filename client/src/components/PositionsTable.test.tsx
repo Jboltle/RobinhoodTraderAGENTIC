@@ -5,9 +5,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { PerformanceRow } from '../lib/api'
 import { PositionsTable, positionValue } from './PositionsTable'
 
-// Rows as GET /api/trades/performance answers for a SnapTrade account holding
-// what SnapTrade's own recordings and docs show: whole and fractional shares
-// priced by a live quote, and an option whose row carries no price.
+// Rows as GET /api/trades/performance answers for an account holding whole
+// and fractional shares priced by a live quote, and an option whose row
+// carries no price.
 const AAPL: PerformanceRow = {
   assetType: 'equity',
   symbol: 'AAPL',
@@ -36,9 +36,9 @@ const SPY_CALL_UNPRICED: PerformanceRow = {
   pctChange: null,
 }
 
-/** When SnapTrade read the option's row from the brokerage. */
+/** When the server read the option's row from the brokerage. */
 const ROW_READ_AT = '2026-11-12T07:10:12Z'
-// The same option priced from its row: SnapTrade quotes no option live.
+// The same option priced from its row: no live option quote.
 const SPY_CALL_LAST_KNOWN: PerformanceRow = {
   ...SPY_CALL_UNPRICED,
   currentPrice: 1.75,

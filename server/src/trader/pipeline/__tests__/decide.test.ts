@@ -46,8 +46,9 @@ describe('decideCallout — what never trades', () => {
     expect(decide(WAXUI_ENTRY, verdict(choice, 0.95)).isCallout).toBe(false);
   });
 
-  it('ignores anything below 0.6', () => {
-    expect(decide(WAXUI_ENTRY, verdict('BUY', 0.55)).isCallout).toBe(false);
+  it('passes a low-probability Buy on with its confidence, for each account minConfidence to judge', () => {
+    const callout = decide(WAXUI_ENTRY, verdict('BUY', 0.45));
+    expect(callout).toMatchObject({ isCallout: true, action: 'buy', confidence: 0.45 });
   });
 
   it('skips a Buy whose contract the patterns cannot read', () => {

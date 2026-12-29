@@ -7,9 +7,9 @@ import { createLogger, errorFields } from '../shared/logger.js';
 import { optionLabel, type Decision, type SubmittedOrder, type TradeExecutionMode } from '../shared/types.js';
 import type { TraderDb } from './db.js';
 import type { TraderEvents } from './events.js';
-import { contractsAtLevel, heldByLot } from './lots.js';
+import { contractsAtLevel, heldByLot, liveLots } from './lots.js';
 import { submitOrder } from './pipeline/execute.js';
-import { startOfDay } from './pipeline/riskFilter.js';
+import { isRegularUsTradingHours, startOfDay } from './pipeline/riskFilter.js';
 import { unheldAccounts, type McpRegistry } from './broker/registry.js';
 import type { AccountRow } from './broker/types.js';
 import { BrokerUnavailableError, BrokerWritesDisabledError } from './broker/errors.js';
@@ -52,6 +52,7 @@ export interface LadderDeps {
   readonly quotes: QuoteSource;
   readonly events: TraderEvents;
   readonly executionMode: TradeExecutionMode;
+  readonly now?: () => Date;
 }
 
 export function startLadderMonitor(deps: LadderDeps): () => void {
@@ -72,6 +73,9 @@ export function startLadderMonitor(deps: LadderDeps): () => void {
 
 export async function sweepLadders(deps: LadderDeps): Promise<number> {
   let placed = 0;
+  // A limit sell placed outside the session cannot fill, and a quote read
+  // there is a wasted call against the shared rate limit.
+  if (!isRegularUsTradingHours(deps.now?.() ?? new Date())) return placed;
   for (const account of await unheldAccounts(deps.db, deps.brokers, deps.executionMode)) {
     try {
       placed += await sweepAccount(account, deps);
@@ -92,7 +96,8 @@ async function sweepAccount(account: AccountRow, deps: LadderDeps): Promise<numb
   if (settings.exitMode !== 'ladder') return 0;
   const broker = deps.brokers.for(account);
   await broker.session.ensureReady();
-  const lots = await deps.db.listOpenOptionLots(accountId);
+  // An expired lot can no longer be sold or quoted: skip it.
+  const lots = liveLots(await deps.db.listOpenOptionLots(accountId), deps.now?.() ?? new Date());
   // The same day the daily trade cap counts.
   const dayStart = startOfDay().getTime();
   // Read on the first due level, so a sweep with nothing to sell adds no call.

@@ -20,6 +20,7 @@ import {
   assembleMessageText,
   truncateSafe,
 } from '../../shared/embedText.js';
+import { realizedOptionPnl } from '../dailyLoss.js';
 import { openOptionLots } from '../lots.js';
 import {
   TradeSettingsSchema,
@@ -96,6 +97,7 @@ export const firstAccountId = (userId: string): string => `account-of-${userId}`
 export const fakeAccount = (id: string, userId: string = `owner-of-${id}`): AccountRow => ({
   id,
   userId,
+  expansion: 'options',
   adapter: 'robinhood',
   institution: 'robinhood',
   externalAccountId: null,
@@ -105,17 +107,17 @@ export const fakeAccount = (id: string, userId: string = `owner-of-${id}`): Acco
   adapterData: {},
 });
 
-/** A SnapTrade paper account row of the given owner. */
-export const fakeSnapTradeAccount = (id: string, userId: string): AccountRow => ({
+export const fakeAlpacaPaperAccount = (id: string, userId: string): AccountRow => ({
   id,
   userId,
-  adapter: 'snaptrade',
+  expansion: 'options',
+  adapter: 'alpaca',
   institution: 'alpaca-paper',
-  externalAccountId: `external-${id}`,
+  externalAccountId: `alpaca-${id}`,
   label: 'Alpaca Paper',
   isPaper: true,
   needsReconnect: false,
-  adapterData: { connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: '1234' },
+  adapterData: {},
 });
 
 /** A stored broker connection, shaped like what the MCP SDK persists. */
@@ -188,6 +190,17 @@ export function createFakeDb(): FakeDb {
     calls.push({ method, scopeId });
     return value;
   };
+  const lotRows = (accountId: string) =>
+    trades
+      .filter((row) => row.accountId === accountId)
+      .map((row) => ({
+        id: row.decision.messageId,
+        messageId: row.decision.messageId,
+        action: row.decision.action,
+        authorId: messages.get(row.decision.messageId)?.authorId ?? null,
+        at: row.decision.at,
+        order: row.decision.order,
+      }));
   const decisionsFor = (accountId: string): Decision[] =>
     trades.filter((row) => row.accountId === accountId).map((row) => row.decision);
   // The selected account, or the user's oldest readable one when that
@@ -209,11 +222,11 @@ export function createFakeDb(): FakeDb {
     if (!selectedAccounts.has(created.userId)) selectedAccounts.set(created.userId, accountId);
     return created;
   };
-  // Mirrors CONNECTED in db.ts: a SnapTrade account stores no credentials.
+  // Mirrors CONNECTED in db.ts: an Alpaca account stores no credentials.
   const isConnected = (account: AccountRow): boolean =>
-    account.adapter === 'snaptrade'
-      ? !disconnected.has(account.id) && !account.needsReconnect
-      : brokerTokens.has(account.id);
+    !disconnected.has(account.id) &&
+    !account.needsReconnect &&
+    (account.adapter === 'alpaca' || brokerTokens.has(account.id));
   const feedRows = (limit: number): FakeMessageRow[] =>
     [...messages.values()]
       .filter((row) => row.disposition !== null && row.disposition !== 'recap')
@@ -313,17 +326,10 @@ export function createFakeDb(): FakeDb {
       return record('listDecisions', accountId, newestFirst.slice(0, limit));
     },
     async listOpenOptionLots(accountId) {
-      const rows = trades
-        .filter((row) => row.accountId === accountId)
-        .map((row) => ({
-          id: row.decision.messageId,
-          messageId: row.decision.messageId,
-          action: row.decision.action,
-          authorId: messages.get(row.decision.messageId)?.authorId ?? null,
-          at: row.decision.at,
-          order: row.decision.order,
-        }));
-      return record('listOpenOptionLots', accountId, openOptionLots(rows));
+      return record('listOpenOptionLots', accountId, openOptionLots(lotRows(accountId)));
+    },
+    async realizedOptionPnlSince(accountId, since) {
+      return record('realizedOptionPnlSince', accountId, realizedOptionPnl(lotRows(accountId), since));
     },
     async recordDecision(accountId, decision) {
       // Mirrors trades_account_message_uidx + ON CONFLICT DO NOTHING.
@@ -373,11 +379,11 @@ export function createFakeDb(): FakeDb {
         .digest('hex');
       return record('feedVersion', accountId, version);
     },
-    async countSubmittedSince(accountId, since) {
+    async countEntriesSince(accountId, since) {
       const count = decisionsFor(accountId).filter(
-        (d) => d.kind === 'submitted' && Date.parse(d.at) >= since.getTime()
+        (d) => d.kind === 'submitted' && d.action === 'buy' && Date.parse(d.at) >= since.getTime()
       ).length;
-      return record('countSubmittedSince', accountId, count);
+      return record('countEntriesSince', accountId, count);
     },
     async lastSubmittedAt(accountId, ticker) {
       const times = decisionsFor(accountId)
@@ -391,6 +397,8 @@ export function createFakeDb(): FakeDb {
     async saveBrokerTokens(accountId, state) {
       brokerTokens.set(accountId, state);
       disconnected.delete(accountId);
+      const account = accounts.get(accountId);
+      if (account?.needsReconnect) accounts.set(accountId, { ...account, needsReconnect: false });
       record('saveBrokerTokens', accountId, undefined);
     },
     async deleteBrokerTokens(accountId) {
@@ -401,6 +409,10 @@ export function createFakeDb(): FakeDb {
 
     // ---- Shared --------------------------------------------------------------
 
+    async markNeedsReconnect(accountId) {
+      const account = accounts.get(accountId);
+      if (account) accounts.set(accountId, { ...account, needsReconnect: true });
+    },
     async listConnectedAccounts() {
       // Tokens seeded for an account nobody registered still make it one.
       for (const accountId of brokerTokens.keys()) ensureAccount(accountId);
@@ -645,36 +657,63 @@ export function createFakeDb(): FakeDb {
           .map(({ id, label, institution, isPaper }) => ({ id, label, institution, isPaper })),
       };
     },
-    async syncSnapTradeAccounts(userId, settingsFromAccountId, rows) {
+    async ensureAlpacaPaperAccount(userId, settingsFromAccountId, ids) {
       if (accounts.get(settingsFromAccountId)?.userId !== userId) {
         throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
       }
-      const settingsOf = (accountId: string): ResolvedTradeSettings =>
-        settings.get(accountId) ?? TradeSettingsSchema.parse({});
-      const owned = (): AccountRow[] =>
-        [...accounts.values()].filter((account) => account.userId === userId && account.adapter === 'snaptrade');
-
-      let added = 0;
-      for (const row of rows) {
-        const existing = owned().find((account) => account.externalAccountId === row.externalAccountId);
-        const id = existing?.id ?? randomUUID();
-        accounts.set(id, { ...row, id, userId, adapter: 'snaptrade' });
-        if (existing === undefined) {
-          added += 1;
-          settings.set(id, { ...settingsOf(settingsFromAccountId), executionMode: 'approval' });
-        } else if (disconnected.delete(id)) {
-          settings.set(id, { ...settingsOf(id), executionMode: 'approval' });
-        }
-      }
-
-      const listed = new Set(rows.map((row) => row.externalAccountId));
-      const vanished = owned().filter(
+      const template = settings.get(settingsFromAccountId) ?? TradeSettingsSchema.parse({});
+      const existing = [...accounts.values()].find(
         (account) =>
-          !disconnected.has(account.id) &&
-          (account.externalAccountId === null || !listed.has(account.externalAccountId))
+          account.userId === userId &&
+          account.adapter === 'alpaca' &&
+          account.externalAccountId === ids.externalAccountId
       );
-      for (const account of vanished) disconnected.add(account.id);
-      return { added, updated: rows.length - added, disconnected: vanished.length };
+      const id = existing?.id ?? randomUUID();
+      const row: AccountRow = {
+        id,
+        userId,
+        adapter: 'alpaca',
+        institution: 'alpaca-paper',
+        externalAccountId: ids.externalAccountId,
+        label: ids.accountNumber === '' ? 'Alpaca Paper' : `Alpaca Paper · ${ids.accountNumber}`,
+        isPaper: true,
+        needsReconnect: false,
+        adapterData: {},
+        expansion: 'options',
+      };
+      accounts.set(id, row);
+      if (!settings.has(id)) settings.set(id, template);
+      disconnected.delete(id);
+      return row;
+    },
+    async ensureFuturesTradingAccount(userId, settingsFromAccountId, ids) {
+      if (accounts.get(settingsFromAccountId)?.userId !== userId) {
+        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
+      }
+      const template = settings.get(settingsFromAccountId) ?? TradeSettingsSchema.parse({});
+      const externalAccountId = `${ids.externalAccountId}:futures`;
+      const existing = [...accounts.values()].find(
+        (account) =>
+          account.userId === userId && account.adapter === 'alpaca' && account.externalAccountId === externalAccountId
+      );
+      const id = existing?.id ?? randomUUID();
+      const labelBase = ids.isPaper ? 'Futures Paper' : 'Futures';
+      const row: AccountRow = {
+        id,
+        userId,
+        adapter: 'alpaca',
+        institution: ids.isPaper ? 'alpaca-futures-paper' : 'alpaca-futures',
+        externalAccountId,
+        label: ids.accountNumber === '' ? labelBase : `${labelBase} · ${ids.accountNumber}`,
+        isPaper: ids.isPaper,
+        needsReconnect: false,
+        adapterData: {},
+        expansion: 'futures',
+      };
+      accounts.set(id, row);
+      if (!settings.has(id)) settings.set(id, template);
+      disconnected.delete(id);
+      return row;
     },
     async selectAccount(userId, accountId) {
       // Mirrors the real UPDATE: matched among this user's own accounts only.

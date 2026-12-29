@@ -13,6 +13,8 @@ const dummyEnvForMissingRequiredVars: Record<string, string> = {
 
 export default defineConfig({
   test: {
+    // The build compiles tests into dist/; Vitest 4 no longer skips it by default.
+    exclude: ['**/node_modules/**', 'dist/**'],
     env: Object.fromEntries(
       Object.entries(dummyEnvForMissingRequiredVars).filter(
         ([name]) => !process.env[name]?.trim()

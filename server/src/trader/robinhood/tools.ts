@@ -307,10 +307,37 @@ export class RobinhoodTools {
     const key = `${symbol}|${optionType}|${strike}|${expiration}`;
     const cached = this.optionIdCache.get(key);
     if (cached) return cached;
-    // Input schema (tools/list) is the source of truth. The empty-match *guide*
-    // names response fields (expiration_date); sending that as an argument is
-    // rejected with additionalProperties: false (-32602).
-    const instrument = await this.callTool(
+    const chains =
+      symbol.toUpperCase() === 'SPX' ? (['SPX', 'SPXW'] as const) : ([symbol] as const);
+    let lastErr: unknown;
+    for (const chainSymbol of chains) {
+      try {
+        const instrument = await this.lookupOptionInstrumentRef(
+          chainSymbol,
+          optionType,
+          strike,
+          expiration
+        );
+        this.optionIdCache.set(key, instrument);
+        return instrument;
+      } catch (err) {
+        if (err instanceof SymbolNotFoundError) {
+          lastErr = err;
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  }
+
+  private async lookupOptionInstrumentRef(
+    symbol: string,
+    optionType: OptionType,
+    strike: number,
+    expiration: string
+  ): Promise<OptionInstrumentRef> {
+    return this.callTool(
       TOOL_NAMES.optionInstruments,
       optionInstrumentLookupArgs(this.optionInstrumentSchema(), {
         symbol,
@@ -320,8 +347,6 @@ export class RobinhoodTools {
       }),
       (raw) => parseOptionInstrumentRef(raw, `${symbol} ${strike.toFixed(4)} ${optionType} ${expiration}`)
     );
-    this.optionIdCache.set(key, instrument);
-    return instrument;
   }
 
   private async requireTokenForTrade(): Promise<void> {
@@ -740,7 +765,8 @@ async function withRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
       // Deterministic answers: retrying cannot change them, only delay them.
       if (err instanceof BrokerUnavailableError || err instanceof SymbolNotFoundError) throw err;
       lastErr = err;
-      log.warn('tool call failed, will retry', {
+      // Tool and reason in the message: the log viewer shows only the message.
+      log.warn(`tool call failed, will retry: ${label} (attempt ${i + 1}/${RETRY_ATTEMPTS}): ${(err as Error).message}`, {
         label,
         attempt: i + 1,
         attempts: RETRY_ATTEMPTS,

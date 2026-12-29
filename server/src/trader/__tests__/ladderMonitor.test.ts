@@ -22,7 +22,7 @@ import { createFakeDb, fakeTokens, type FakeDb } from './fakeDb.js';
 import { makeFakeBroker, makeFakeRegistry, optionPosition } from './harness.js';
 
 const USER = 'user-1';
-const OPTION: OptionContract = { optionType: 'call', strike: 707, expiration: '2026-06-11' };
+const OPTION: OptionContract = { optionType: 'call', strike: 707, expiration: '2026-06-19' };
 const SWEEP_GAP_MS = 15_000;
 
 const QQQ_CALL: Instrument = { kind: 'option', symbol: 'QQQ', ...OPTION };
@@ -223,8 +223,8 @@ describe('ladder — a level whose sells keep dying', () => {
 
     expect(place).toHaveBeenCalledTimes(MAX_LADDER_PLACEMENTS_PER_DAY);
     expect(await ladderRows(db)).toHaveLength(MAX_LADDER_PLACEMENTS_PER_DAY);
-    // The buy and the placements, nothing more: the daily trade cap is not used up.
-    expect(await db.countSubmittedSince(USER, startOfDay())).toBe(1 + MAX_LADDER_PLACEMENTS_PER_DAY);
+    // Only the buy: ladder sells never count against the daily trade cap.
+    expect(await db.countEntriesSince(USER, startOfDay())).toBe(1);
     expect(boundLines(lines, 'lot-rejected')).toHaveLength(1);
     expect(boundLines(lines, 'lot-rejected')[0]).toMatchObject({ level: 'warn', gainPct: 25 });
   });
@@ -247,7 +247,7 @@ describe('ladder — a level whose sells keep dying', () => {
       expect(row).toMatchObject({ kind: 'execution_failed', action: 'sell', order: { status: 'failed' } });
       expect(row.reason).toContain('fetch failed');
     }
-    expect(await db.countSubmittedSince(USER, startOfDay())).toBe(1);
+    expect(await db.countEntriesSince(USER, startOfDay())).toBe(1);
     expect((await db.listOpenOptionLots(USER))[0]).toMatchObject({ openQty: 4, soldAtGain: {} });
     // A level that is left alone costs no positions read either.
     expect(positions).toHaveBeenCalledTimes(MAX_LADDER_PLACEMENTS_PER_DAY);
@@ -564,5 +564,28 @@ describe('ladder — what a placement asks of the broker and records', () => {
     } finally {
       brokerStops.enabled = false;
     }
+  });
+});
+
+describe('ladder — when it does not run', () => {
+  it('quotes and sells nothing outside regular hours', async () => {
+    const getMark = vi.fn<Broker['getMark']>(async () => 5);
+    const { db, deps, place } = setup({ trimLevels: FIRST_QUARTER, positions: [held(4)], overrides: { getMark } });
+    seedLot(db, 'lot-after-close', '2026-06-11T13:00:00.000Z', 4);
+
+    expect(await sweepLadders({ ...deps, now: () => new Date('2026-06-11T21:30:00.000Z') })).toBe(0);
+    expect(getMark).not.toHaveBeenCalled();
+    expect(place).not.toHaveBeenCalled();
+  });
+
+  it('never quotes a lot whose contract has expired', async () => {
+    const getMark = vi.fn<Broker['getMark']>(async () => 5);
+    const { db, deps, place } = setup({ trimLevels: FIRST_QUARTER, positions: [held(4)], overrides: { getMark } });
+    seedLot(db, 'lot-expired', '2026-06-11T13:00:00.000Z', 4);
+
+    // The test contract expires 2026-06-19; this is the Monday after, mid-session.
+    expect(await sweepLadders({ ...deps, now: () => new Date('2026-06-22T15:00:00.000Z') })).toBe(0);
+    expect(getMark).not.toHaveBeenCalled();
+    expect(place).not.toHaveBeenCalled();
   });
 });

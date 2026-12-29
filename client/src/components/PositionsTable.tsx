@@ -1,7 +1,7 @@
 /**
  * Positions table: one row per holding the viewed account's broker reports as
  * open. The columns are the ones a brokerage gives a position (Alpaca's
- * /v2/positions is the model). SnapTrade reports a quantity, a price and an
+ * /v2/positions is the model). The server reports a quantity, a price and an
  * average cost per unit and no totals, so the totals are worked out here.
  */
 import {
@@ -29,7 +29,7 @@ export interface PositionValue {
  * gave no price or no average cost: a total is never guessed.
  *
  * ponytail: every option counts as a standard 100-share contract. Upgrade
- * path: carry SnapTrade's `instrument.multiplier` on PerformanceRow.
+ * path: carry the contract multiplier on PerformanceRow.
  */
 export function positionValue(position: PerformanceRow): PositionValue {
   const unitsPerQuantity = position.assetType === 'option' ? OPTION_MULTIPLIER : 1

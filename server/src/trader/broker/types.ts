@@ -1,3 +1,4 @@
+import type { TradingExpansionId } from '../../shared/expansion.js';
 import type { OptionType, OrderSide } from '../../shared/types.js';
 
 /** What an order, a position or a price refers to. */
@@ -9,6 +10,13 @@ export type Instrument =
       readonly optionType: OptionType;
       readonly strike: number;
       readonly expiration: string;
+    }
+  | {
+      readonly kind: 'future';
+      /** Root symbol, e.g. MES, ES, NQ. */
+      readonly symbol: string;
+      /** ISO YYYY-MM-DD contract expiry when the broker reports one; null for continuous. */
+      readonly expiration: string | null;
     };
 
 export type OptionInstrument = Extract<Instrument, { kind: 'option' }>;
@@ -49,7 +57,7 @@ export interface BrokerOrder {
    */
   readonly fillPrice: number | null;
   /**
-   * Set by an adapter whose fill price is always per share (SnapTrade). Such a
+   * Set by an adapter whose fill price is always per share (Alpaca). Such a
    * price is stored as it stands: the scale fix would take a 25.00 premium for
    * 0.25 reported per contract.
    */
@@ -92,6 +100,11 @@ export interface Broker {
   getAccount(): Promise<BrokerAccount>;
   /** Current per-unit price. Null when this broker cannot price the instrument. */
   getMark(instrument: Instrument): Promise<number | null>;
+  /**
+   * When set, prices every ticker in one broker request. Used by the dashboard
+   * positions table so an account is not asked once per share.
+   */
+  getEquityMarks?(symbols: readonly string[]): Promise<ReadonlyMap<string, number | null>>;
   /** Rejects with SymbolNotFoundError when the broker cannot trade the instrument. */
   confirmInstrument(instrument: Instrument): Promise<void>;
   /**
@@ -111,21 +124,13 @@ export interface Broker {
 }
 
 /** How an account is reached: the adapter that opens it. */
-export type BrokerId = 'robinhood' | 'snaptrade';
-
-/** What reaching a SnapTrade account needs beyond the shared columns. */
-export interface SnapTradeAdapterData {
-  /** The brokerage connection the account came from (`connection_id`). */
-  readonly connectionId: string;
-  /** The connection's `brokerage.slug`. */
-  readonly institutionSlug: string;
-  /** Last four digits only; SnapTrade gives no full number. */
-  readonly maskedAccountNumber: string | null;
-}
+export type BrokerId = 'robinhood' | 'alpaca';
 
 interface AccountIdentity {
   readonly id: string;
   readonly userId: string;
+  /** Product line this account trades: options (default) or futures. */
+  readonly expansion: TradingExpansionId;
   /** Which broker holds it: 'robinhood', 'alpaca-paper', … */
   readonly institution: string;
   /** The broker's own account id; null on a direct Robinhood account. */
@@ -141,7 +146,7 @@ interface AccountIdentity {
  */
 export type AccountRow =
   | (AccountIdentity & { readonly adapter: 'robinhood'; readonly adapterData: Record<string, never> })
-  | (AccountIdentity & { readonly adapter: 'snaptrade'; readonly adapterData: SnapTradeAdapterData });
+  | (AccountIdentity & { readonly adapter: 'alpaca'; readonly adapterData: Record<string, never> });
 
 /**
  * One account's connection to its broker: exactly what the callers outside an

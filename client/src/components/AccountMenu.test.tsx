@@ -8,9 +8,9 @@ import { AccountMenu } from './AccountMenu'
 import type {
   AccountSummary,
   AccountsResponse,
+  AlpacaAccountSummary,
   BrokerConnectResult,
   BrokerStatus,
-  SnapTradeAccountSummary,
   UnusableAccount,
 } from '../lib/api'
 
@@ -47,7 +47,7 @@ const robinhood: AccountSummary = {
   executionMode: 'immediate',
   followedCallerCount: 2,
 }
-const paper: SnapTradeAccountSummary = {
+const paper: AlpacaAccountSummary = {
   id: 'account-paper',
   label: 'Alpaca Paper',
   institution: 'alpaca-paper',
@@ -56,8 +56,7 @@ const paper: SnapTradeAccountSummary = {
   needsReconnect: false,
   executionMode: 'approval',
   followedCallerCount: 0,
-  externalAccountId: 'snaptrade-account-1',
-  connectionId: 'connection-1',
+  externalAccountId: 'alpaca-account-1',
 }
 /** A row the server could not read: listed, with none of what a usable account reports. */
 const unreadable: UnusableAccount = {
@@ -70,9 +69,9 @@ const accounts = (selectedAccountId: string): AccountsResponse => ({
   selectedAccountId,
   brokers: [
     { adapter: 'robinhood', account: robinhood },
-    { adapter: 'snaptrade', accounts: { [paper.id]: paper } },
+    { adapter: 'alpaca', accounts: { [paper.id]: paper } },
   ],
-  canConnectSnapTrade: false,
+  canConnectAlpacaPaper: false,
 })
 
 // jsdom hides a popover like a browser does but cannot open one, so role

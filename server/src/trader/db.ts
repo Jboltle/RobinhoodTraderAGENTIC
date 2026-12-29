@@ -36,8 +36,6 @@
 import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
-import { z } from 'zod';
-
 import { config } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
 import {
@@ -73,11 +71,12 @@ import {
   trades,
   users,
 } from './db/schema.js';
-import { openOptionLots, type OpenOptionLot } from './lots.js';
+import { realizedOptionPnl } from './dailyLoss.js';
+import { applyStartupSchema } from './db/startupSchema.js';
+import { openOptionLots, type LotRow, type OpenOptionLot } from './lots.js';
 import { decryptTokens, encryptTokens } from './robinhood/tokenCrypto.js';
 import type { RecapParse, RecapParseStatus } from './recaps/parser.js';
 import type { PersistedState } from './robinhood/types.js';
-import type { SnapTradeAccountRow } from './snaptrade/sync.js';
 
 const log = createLogger('trader:db');
 
@@ -232,15 +231,6 @@ export interface AccountListings {
   readonly unusable: UnusableAccount[];
 }
 
-/** What one SnapTrade sync did to a user's accounts. */
-export interface SnapTradeSyncCounts {
-  readonly added: number;
-  /** Accounts already here that SnapTrade still lists. */
-  readonly updated: number;
-  /** Accounts SnapTrade no longer lists, marked disconnected by this sync. */
-  readonly disconnected: number;
-}
-
 /** A placed order whose broker state is not yet terminal, with the account that placed it. */
 export interface OpenOrderRow {
   readonly accountId: string;
@@ -256,6 +246,8 @@ export interface TraderDb {
   listDecisions(accountId: string, limit: number): Promise<Decision[]>;
   /** Filled option buys this account still holds, minus the sells that name them. */
   listOpenOptionLots(accountId: string): Promise<OpenOptionLot[]>;
+  /** Realized option P&L on sells filled since `since`, from the lot ledger. Negative is a loss. */
+  realizedOptionPnlSince(accountId: string, since: Date): Promise<number>;
   recordDecision(accountId: string, decision: Decision): Promise<void>;
   /**
    * Move a pending-approval row to its post-approval state, in place.
@@ -285,7 +277,7 @@ export interface TraderDb {
   feedVersion(accountId: string, limit: number): Promise<string>;
 
   /** Submitted orders since `since` — the daily cap counter. */
-  countSubmittedSince(accountId: string, since: Date): Promise<number>;
+  countEntriesSince(accountId: string, since: Date): Promise<number>;
   /** When this account last submitted an order for `ticker`; null if never. */
   lastSubmittedAt(accountId: string, ticker: string): Promise<Date | null>;
 
@@ -298,6 +290,8 @@ export interface TraderDb {
 
   /** Accounts with a connection of record — the pipeline's fan-out set. */
   listConnectedAccounts(): Promise<AccountRow[]>;
+  /** The broker refused the account's login: out of trading until its credentials are saved again. */
+  markNeedsReconnect(accountId: string): Promise<void>;
   /**
    * Every account's placed orders since `since` whose broker state is not yet
    * terminal: the fill monitor's work list. Cross-account by design (one sweep
@@ -391,21 +385,23 @@ export interface TraderDb {
    */
   selectAccount(userId: string, accountId: string): Promise<boolean>;
   /**
-   * Make the user's SnapTrade accounts match `found`, what SnapTrade lists as
-   * able to take orders right now. Safe to repeat.
-   *
-   * A new account copies the settings and followed Callers of
-   * `settingsFromAccountId` (one of the user's own), except that it starts in
-   * approval mode whatever that account is in. An account already here keeps
-   * its settings; one that was disconnected and is listed again comes back in
-   * approval mode. One that is no longer listed is marked disconnected, never
-   * deleted: its trades point at it. Accounts of other adapters are untouched.
+   * Attach the deployment's Alpaca paper account to this user, copying settings
+   * from `settingsFromAccountId`. Idempotent on the same external account id.
    */
-  syncSnapTradeAccounts(
+  ensureAlpacaPaperAccount(
     userId: string,
     settingsFromAccountId: string,
-    found: readonly SnapTradeAccountRow[]
-  ): Promise<SnapTradeSyncCounts>;
+    ids: { readonly externalAccountId: string; readonly accountNumber: string }
+  ): Promise<AccountRow>;
+  /**
+   * Attach a futures expansion account (Alpaca paper or live keys), copying
+   * settings from `settingsFromAccountId`. Idempotent on the logical external id.
+   */
+  ensureFuturesTradingAccount(
+    userId: string,
+    settingsFromAccountId: string,
+    ids: { readonly externalAccountId: string; readonly accountNumber: string; readonly isPaper: boolean }
+  ): Promise<AccountRow>;
   /** Start a session for `token` (only its hash is stored), ending at `expiresAt`. */
   createSession(userId: string, token: string, expiresAt: Date): Promise<void>;
   /** End the session for `token`, if it exists. */
@@ -423,6 +419,31 @@ const MESSAGES_CHANNEL = 'messages_captured';
 /** How long the startup probe gets to come back before notifications are written off. */
 const LISTEN_PROBE_TIMEOUT_MS = 5000;
 
+function connect(options: { max?: number } = {}): postgres.Sql {
+  const { hostname } = new URL(config.supabaseDbUrl);
+  const plaintext =
+    /^(localhost|127\.0\.0\.1|host\.docker\.internal)$/i.test(hostname) ||
+    hostname.endsWith('.railway.internal');
+  return postgres(config.supabaseDbUrl, {
+    prepare: false,
+    ssl: plaintext ? false : 'require',
+    // Pooler startups can omit public; unqualified "accounts" then
+    // fails as relation-not-exist and Drizzle reports only the SQL.
+    connection: { options: '-c search_path=public' },
+    ...options,
+  });
+}
+
+/** Apply the additive schema changes in db/startupSchema.ts, on a short-lived connection. */
+export async function ensureTraderSchema(): Promise<void> {
+  const client = connect({ max: 1 });
+  try {
+    await applyStartupSchema(client);
+  } finally {
+    await client.end({ timeout: 5 });
+  }
+}
+
 export function createTraderDb(): TraderDb {
   // prepare: false keeps the connection usable behind a transaction-mode
   // pooler, should one ever sit in front of the database.
@@ -431,17 +452,7 @@ export function createTraderDb(): TraderDb {
   // TLS stays off for local Postgres, which has none, and on Railway's private
   // network, which WireGuard already encrypts. (The Bun-era leak that first
   // forced this is in docs/reports/2026-10-20-bun-tls-upgrade-leak.md.)
-  const { hostname } = new URL(config.supabaseDbUrl);
-  const plaintext =
-    /^(localhost|127\.0\.0\.1|host\.docker\.internal)$/i.test(hostname) ||
-    hostname.endsWith('.railway.internal');
-  const client = postgres(config.supabaseDbUrl, {
-    prepare: false,
-    ssl: plaintext ? false : 'require',
-    // Pooler startups can omit public; unqualified "accounts" then
-    // fails as relation-not-exist and Drizzle reports only the SQL.
-    connection: { options: '-c search_path=public' },
-  });
+  const client = connect();
   return new DrizzleTraderDb(drizzle(client), client);
 }
 
@@ -474,6 +485,14 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async listOpenOptionLots(accountId: string): Promise<ReturnType<typeof openOptionLots>> {
+    return openOptionLots(await this.lotRows(accountId));
+  }
+
+  async realizedOptionPnlSince(accountId: string, since: Date): Promise<number> {
+    return realizedOptionPnl(await this.lotRows(accountId), since);
+  }
+
+  private async lotRows(accountId: string): Promise<LotRow[]> {
     const rows = await this.db
       .select({
         id: trades.id,
@@ -486,16 +505,14 @@ class DrizzleTraderDb implements TraderDb {
       .from(trades)
       .leftJoin(messages, eq(messages.id, trades.messageId))
       .where(eq(trades.accountId, accountId));
-    return openOptionLots(
-      rows.map((row) => ({
-        id: row.id,
-        messageId: row.messageId,
-        action: row.action,
-        authorId: row.authorId,
-        at: row.at.toISOString(),
-        order: row.order,
-      }))
-    );
+    return rows.map((row) => ({
+      id: row.id,
+      messageId: row.messageId,
+      action: row.action,
+      authorId: row.authorId,
+      at: row.at.toISOString(),
+      order: row.order,
+    }));
   }
 
   async listDecisions(accountId: string, limit: number): Promise<Decision[]> {
@@ -616,12 +633,17 @@ class DrizzleTraderDb implements TraderDb {
     return row!.version;
   }
 
-  async countSubmittedSince(accountId: string, since: Date): Promise<number> {
+  async countEntriesSince(accountId: string, since: Date): Promise<number> {
     const [row] = await this.db
       .select({ value: count() })
       .from(trades)
       .where(
-        and(eq(trades.accountId, accountId), eq(trades.kind, 'submitted'), gte(trades.timestamp, since))
+        and(
+          eq(trades.accountId, accountId),
+          eq(trades.kind, 'submitted'),
+          eq(trades.action, 'buy'),
+          gte(trades.timestamp, since)
+        )
       );
     return row?.value ?? 0;
   }
@@ -657,7 +679,7 @@ class DrizzleTraderDb implements TraderDb {
     const blob = encryptTokens(JSON.stringify(state), config.rhTokensVaultKey);
     const saved = await this.db
       .update(accounts)
-      .set({ credentials: blob.toString('base64'), disconnectedAt: null })
+      .set({ credentials: blob.toString('base64'), disconnectedAt: null, needsReconnect: false })
       .where(eq(accounts.id, accountId))
       .returning({ id: accounts.id });
     // A refreshed token that reaches no row is lost, and Robinhood has already
@@ -670,6 +692,10 @@ class DrizzleTraderDb implements TraderDb {
       .update(accounts)
       .set({ credentials: null, disconnectedAt: new Date() })
       .where(eq(accounts.id, accountId));
+  }
+
+  async markNeedsReconnect(accountId: string): Promise<void> {
+    await this.db.update(accounts).set({ needsReconnect: true }).where(eq(accounts.id, accountId));
   }
 
   async listConnectedAccounts(): Promise<AccountRow[]> {
@@ -1079,11 +1105,11 @@ class DrizzleTraderDb implements TraderDb {
     return updated.length > 0;
   }
 
-  async syncSnapTradeAccounts(
+  async ensureAlpacaPaperAccount(
     userId: string,
     settingsFromAccountId: string,
-    rows: readonly SnapTradeAccountRow[]
-  ): Promise<SnapTradeSyncCounts> {
+    ids: { readonly externalAccountId: string; readonly accountNumber: string }
+  ): Promise<AccountRow> {
     return this.db.transaction(async (tx) => {
       const [template] = await tx
         .select()
@@ -1092,8 +1118,6 @@ class DrizzleTraderDb implements TraderDb {
       if (!template) {
         throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
       }
-      // Everything that is not the row's identity or its connection is a
-      // setting, so a settings column added later is copied without a change here.
       const {
         id: _id,
         credentials: _credentials,
@@ -1103,49 +1127,101 @@ class DrizzleTraderDb implements TraderDb {
         ...settings
       } = template;
 
-      let added = 0;
-      for (const found of rows) {
-        // A plain object: the jsonb column takes any record, not the interface.
-        const row = { ...found, adapterData: { ...found.adapterData } };
-        const [written] = await tx
-          .insert(accounts)
-          .values({ ...settings, ...row, adapter: SNAPTRADE_ADAPTER, executionMode: NEW_ACCOUNT_EXECUTION_MODE })
-          .onConflictDoUpdate({
-            target: [accounts.userId, accounts.adapter, accounts.externalAccountId],
-            set: {
-              institution: row.institution,
-              label: row.label,
-              isPaper: row.isPaper,
-              needsReconnect: row.needsReconnect,
-              adapterData: row.adapterData,
-              // Coming back from disconnected is a new connection: it does not
-              // resume placing orders on its own in the mode it was left in.
-              executionMode: sql`case when ${accounts.disconnectedAt} is null then ${accounts.executionMode} else ${NEW_ACCOUNT_EXECUTION_MODE} end`,
-              disconnectedAt: null,
-            },
-          })
-          // xmax is 0 on a row this statement inserted, and set on one it updated.
-          .returning({ inserted: sql<boolean>`xmax = 0` });
-        if (written?.inserted) added += 1;
+      const label =
+        ids.accountNumber === '' ? 'Alpaca Paper' : `Alpaca Paper · ${ids.accountNumber}`;
+      const [written] = await tx
+        .insert(accounts)
+        .values({
+          ...settings,
+          userId,
+          adapter: ALPACA_ADAPTER,
+          institution: 'alpaca-paper',
+          externalAccountId: ids.externalAccountId,
+          label,
+          isPaper: true,
+          needsReconnect: false,
+          adapterData: {},
+          executionMode: settings.executionMode,
+          credentials: null,
+          disconnectedAt: null,
+        })
+        .onConflictDoUpdate({
+          target: [accounts.userId, accounts.adapter, accounts.externalAccountId],
+          set: {
+            institution: 'alpaca-paper',
+            label,
+            isPaper: true,
+            needsReconnect: false,
+            adapterData: {},
+            disconnectedAt: null,
+          },
+        })
+        .returning(accountColumns);
+      if (!written) throw new Error('Alpaca paper account upsert returned no row');
+      return toAccount(written);
+    });
+  }
+
+  async ensureFuturesTradingAccount(
+    userId: string,
+    settingsFromAccountId: string,
+    ids: { readonly externalAccountId: string; readonly accountNumber: string; readonly isPaper: boolean }
+  ): Promise<AccountRow> {
+    return this.db.transaction(async (tx) => {
+      const [template] = await tx
+        .select()
+        .from(accounts)
+        .where(and(eq(accounts.id, settingsFromAccountId), eq(accounts.userId, userId)));
+      if (!template) {
+        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
       }
+      const {
+        id: _id,
+        credentials: _credentials,
+        disconnectedAt: _disconnectedAt,
+        createdAt: _createdAt,
+        updatedAt: _updatedAt,
+        ...settings
+      } = template;
 
-      const listed = rows.map((row) => row.externalAccountId);
-      const disconnected = await tx
-        .update(accounts)
-        .set({ disconnectedAt: new Date() })
-        .where(
-          and(
-            eq(accounts.userId, userId),
-            eq(accounts.adapter, SNAPTRADE_ADAPTER),
-            isNull(accounts.disconnectedAt),
-            listed.length === 0
-              ? undefined
-              : or(isNull(accounts.externalAccountId), notInArray(accounts.externalAccountId, listed))
-          )
-        )
-        .returning({ id: accounts.id });
+      const logicalExternalId = `${ids.externalAccountId}:futures`;
+      const institution = ids.isPaper ? 'alpaca-futures-paper' : 'alpaca-futures';
+      const labelBase = ids.isPaper ? 'Futures Paper' : 'Futures';
+      const label =
+        ids.accountNumber === '' ? labelBase : `${labelBase} · ${ids.accountNumber}`;
 
-      return { added, updated: rows.length - added, disconnected: disconnected.length };
+      const [written] = await tx
+        .insert(accounts)
+        .values({
+          ...settings,
+          userId,
+          adapter: ALPACA_ADAPTER,
+          expansion: 'futures',
+          institution,
+          externalAccountId: logicalExternalId,
+          label,
+          isPaper: ids.isPaper,
+          needsReconnect: false,
+          adapterData: { brokerageAccountId: ids.externalAccountId },
+          executionMode: settings.executionMode,
+          credentials: null,
+          disconnectedAt: null,
+        })
+        .onConflictDoUpdate({
+          target: [accounts.userId, accounts.adapter, accounts.externalAccountId],
+          set: {
+            expansion: 'futures',
+            institution,
+            label,
+            isPaper: ids.isPaper,
+            needsReconnect: false,
+            adapterData: { brokerageAccountId: ids.externalAccountId },
+            disconnectedAt: null,
+          },
+        })
+        .returning(accountColumns);
+      if (!written) throw new Error('futures account upsert returned no row');
+      return toAccount(written);
     });
   }
 
@@ -1205,19 +1281,18 @@ const DIRECT_ROBINHOOD_ACCOUNT = {
   label: 'Robinhood',
 } as const;
 
-const SNAPTRADE_ADAPTER = 'snaptrade';
-/** Every newly connected account waits for approval, a paper one included. */
-const NEW_ACCOUNT_EXECUTION_MODE: ExecutionMode = 'approval';
+const ALPACA_ADAPTER = 'alpaca';
+
+/** Adapters reached by the deployment's own key, so their accounts store no credentials. */
+const ADAPTERS_WITHOUT_STORED_CREDENTIALS: AccountRecord['adapter'][] = [ALPACA_ADAPTER];
 
 /**
  * Whether an account has a connection of record: what the account list shows
- * and what the pipeline fans out over. A SnapTrade account stores no
- * credentials (the deployment's key reaches it), so it is connected until a
- * sync finds it gone (disconnected_at) or its brokerage login broken
- * (needs_reconnect). Every other account is connected while it has stored
- * credentials.
+ * and what the pipeline fans out over. One rule for every adapter: not
+ * disconnected, not refused by its broker (needs reconnect), and holding
+ * credentials unless its adapter stores none.
  */
-const CONNECTED = sql<boolean>`case when ${accounts.adapter} = ${SNAPTRADE_ADAPTER} then ${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} else ${accounts.credentials} is not null end`;
+const CONNECTED = sql<boolean>`(${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} and (${accounts.credentials} is not null or ${inArray(accounts.adapter, ADAPTERS_WITHOUT_STORED_CREDENTIALS)}))`;
 
 /**
  * Every accounts column except the credentials: what a settings read and an
@@ -1234,16 +1309,19 @@ const SELECTED_ACCOUNT_FIRST = [
   asc(accounts.id),
 ];
 
-const SnapTradeAdapterDataSchema = z.object({
-  connectionId: z.string(),
-  institutionSlug: z.string(),
-  maskedAccountNumber: z.string().nullable(),
-});
-
 /** The columns an AccountRow is read from. */
 export type AccountIdentityRecord = Pick<
   AccountRecord,
-  'id' | 'userId' | 'adapter' | 'institution' | 'externalAccountId' | 'label' | 'isPaper' | 'needsReconnect' | 'adapterData'
+  | 'id'
+  | 'userId'
+  | 'adapter'
+  | 'expansion'
+  | 'institution'
+  | 'externalAccountId'
+  | 'label'
+  | 'isPaper'
+  | 'needsReconnect'
+  | 'adapterData'
 >;
 
 /** Account ids already reported unreadable, so a row read on every request is logged once per process. */
@@ -1280,6 +1358,7 @@ function toAccount(row: AccountIdentityRecord): AccountRow {
   const identity = {
     id: row.id,
     userId: row.userId,
+    expansion: row.expansion ?? 'options',
     institution: row.institution,
     externalAccountId: row.externalAccountId,
     label: row.label,
@@ -1289,12 +1368,12 @@ function toAccount(row: AccountIdentityRecord): AccountRow {
   switch (row.adapter) {
     case 'robinhood':
       return { ...identity, adapter: 'robinhood', adapterData: {} };
-    case 'snaptrade':
-      return {
-        ...identity,
-        adapter: 'snaptrade',
-        adapterData: SnapTradeAdapterDataSchema.parse(row.adapterData),
-      };
+    case 'alpaca':
+      return { ...identity, adapter: 'alpaca', adapterData: {} };
+    default: {
+      const unknown: never = row.adapter;
+      throw new Error(`unknown adapter ${String(unknown)} on account ${row.id}`);
+    }
   }
 }
 
@@ -1319,6 +1398,8 @@ function toSettings(row: AccountRecord): ResolvedTradeSettings {
     followedCallerIds: row.followedCallerIds,
     maxLossPct: row.maxLossPct,
     maxLossUsd: row.maxLossUsd,
+    maxDailyLossPct: row.maxDailyLossPct,
+    maxDailyLossUsd: row.maxDailyLossUsd,
     exitMode: row.exitMode,
     trimLevels: row.trimLevels,
   };

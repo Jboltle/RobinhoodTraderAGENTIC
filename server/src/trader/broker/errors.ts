@@ -4,7 +4,17 @@
  * from a broker that answered — callers must never read this as "bad ticker".
  */
 export class BrokerUnavailableError extends Error {
-  override readonly name = 'BrokerUnavailableError';
+  override readonly name: string = 'BrokerUnavailableError';
+}
+
+/**
+ * The broker refused the account's login: only the user reconnecting fixes
+ * it, so the registry marks the account needing reconnect and it stops
+ * trading. Any adapter raises it for a definite refusal, never for a timeout
+ * or an outage.
+ */
+export class BrokerAuthRefusedError extends BrokerUnavailableError {
+  override readonly name = 'BrokerAuthRefusedError';
 }
 
 /**

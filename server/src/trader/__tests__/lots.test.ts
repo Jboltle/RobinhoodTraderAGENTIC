@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { allocateFifo, contractsAtLevel, entryMismatch, heldByLot, openOptionLots, stopTrigger, type LotRow } from '../lots.js';
+import { allocateFifo, contractsAtLevel, entryMismatch, heldByLot, liveLots, lotExpired, openOptionLots, stopTrigger, type LotRow } from '../lots.js';
 import type { SubmittedOrder } from '../../shared/types.js';
 import type { BrokerPosition } from '../broker/types.js';
 
@@ -73,6 +73,36 @@ describe('open lots', () => {
     ]);
   });
 
+  it('a buy cancelled after a partial fill is a lot of what filled', () => {
+    const cancelled = buy('partial', 'swift', 10, '2026-10-21T14:00:00.000Z');
+    const [lot] = openOptionLots([{ ...cancelled, order: { ...cancelled.order!, status: 'cancelled', filledQuantity: 4 } }]);
+    expect(lot?.openQty).toBe(4);
+  });
+
+  it('a sell parked for approval leaves the lot whole', () => {
+    const parked: LotRow = {
+      id: 'parked',
+      messageId: 'parked',
+      action: 'sell',
+      authorId: 'swift',
+      at: '2026-10-21T15:00:00.000Z',
+      order: {
+        symbol: 'QQQ',
+        side: 'sell',
+        assetType: 'option',
+        quantity: 2,
+        orderType: 'market',
+        limitPrice: null,
+        option: OPTION,
+        orderId: null,
+        status: null,
+        lots: [{ lotId: 'swift', quantity: 2 }],
+      },
+    };
+    const [lot] = openOptionLots([buy('swift', 'swift', 3, '2026-10-21T14:00:00.000Z'), parked]);
+    expect(lot?.openQty).toBe(3);
+  });
+
   it('allocates oldest first inside one caller', () => {
     const lots = openOptionLots([
       buy('second', 'swift', 1, '2026-10-21T15:00:00.000Z'),
@@ -132,5 +162,19 @@ describe('heldByLot', () => {
     expect(heldQty()).toEqual({ old: 0, new: 0 });
     expect(heldQty(position(5, 708))).toEqual({ old: 0, new: 0 });
     expect(heldQty(position(0))).toEqual({ old: 0, new: 0 });
+  });
+});
+
+describe('lotExpired', () => {
+  const lot = { option: { optionType: 'put' as const, strike: 737, expiration: '2026-12-01' } };
+
+  it('is live through its expiration day in New York', () => {
+    // 23:30 ET on the expiration day is already Dec 2 in UTC.
+    expect(lotExpired(lot, new Date('2026-12-02T04:30:00.000Z'))).toBe(false);
+  });
+
+  it('is expired from the next New York day', () => {
+    expect(lotExpired(lot, new Date('2026-12-02T14:30:00.000Z'))).toBe(true);
+    expect(liveLots([lot], new Date('2026-12-02T14:30:00.000Z'))).toEqual([]);
   });
 });

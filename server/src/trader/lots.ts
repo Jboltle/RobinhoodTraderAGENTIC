@@ -60,16 +60,17 @@ const PREMIUM_BAND = 0.3;
 
 const DEAD_SELL = new Set(['cancelled', 'canceled', 'rejected', 'failed', 'expired']);
 
+/** A sell parked for approval (no order id yet) holds nothing back: Max Loss and later exits still see the contracts. */
 function countsAsSold(order: SubmittedOrder): boolean {
+  if (!order.orderId) return false;
   const status = order.status?.toLowerCase() ?? '';
   return !DEAD_SELL.has(status);
 }
 
+/** A buy cancelled or expired after a partial fill still holds what filled. */
 function buyFilledQty(order: SubmittedOrder): number {
-  const status = order.status?.toLowerCase() ?? '';
-  if (status !== 'filled' && status !== 'partially_filled') return 0;
   if (order.filledQuantity != null && order.filledQuantity > 0) return Math.floor(order.filledQuantity);
-  return status === 'filled' ? Math.floor(order.quantity) : 0;
+  return order.status?.toLowerCase() === 'filled' ? Math.floor(order.quantity) : 0;
 }
 
 /** Open option lots for one user, oldest first. */
@@ -136,6 +137,14 @@ export function allocateFifo(lots: readonly OpenOptionLot[], quantity: number): 
     left -= take;
   }
   return links;
+}
+
+/** A parked sell's links, each cut to what its lot still holds; lots already gone drop out. */
+export function stillHeld(links: readonly LotLink[], lots: readonly OpenOptionLot[]): LotLink[] {
+  return links.flatMap((link) => {
+    const quantity = Math.min(link.quantity, lots.find((lot) => lot.lotId === link.lotId)?.openQty ?? 0);
+    return quantity < 1 ? [] : [{ ...link, quantity }];
+  });
 }
 
 /**
@@ -254,4 +263,29 @@ export function stopTrigger(fill: number, maxLossPct: number): number {
 /** True when this exit closes the position rather than trimming it. */
 export function isFullClose(exitPortion: ExitPortion | null | undefined, tickerOnlyExit: boolean | undefined): boolean {
   return tickerOnlyExit === true || exitPortion?.kind === 'all';
+}
+
+/** Today's date in New York, as YYYY-MM-DD: the calendar an option expires on. */
+export function newYorkDate(now: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+}
+
+/**
+ * True once the contract's expiration day has passed in New York. The ledger
+ * never closes a lot that expired unsold, so without this every monitor kept
+ * quoting dead contracts every sweep, forever: each quote failed and was
+ * retried three times, which is the after-hours retry storm in production.
+ */
+export function lotExpired(lot: Pick<OpenOptionLot, 'option'>, now: Date): boolean {
+  return lot.option.expiration < newYorkDate(now);
+}
+
+/** The lots a monitor should still watch: open and not yet expired. */
+export function liveLots<T extends Pick<OpenOptionLot, 'option'>>(lots: readonly T[], now: Date): T[] {
+  return lots.filter((lot) => !lotExpired(lot, now));
 }

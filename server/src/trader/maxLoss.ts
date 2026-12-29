@@ -16,14 +16,13 @@ import {
 import { brokerStops } from './brokerStops.js';
 import type { TraderDb } from './db.js';
 import type { TraderEvents } from './events.js';
-import { allocateFifo, sameOption, type OpenOptionLot } from './lots.js';
+import { allocateFifo, liveLots, sameOption, type OpenOptionLot } from './lots.js';
 import { submitOrder } from './pipeline/execute.js';
 import { isRegularUsTradingHours } from './pipeline/riskFilter.js';
 import { BrokerUnavailableError, BrokerWritesDisabledError } from './broker/errors.js';
 import { instrumentKey, instrumentOf } from './broker/instrument.js';
 import { markFor, type QuoteSource } from './broker/quotes.js';
 import { supportedAccounts, type McpRegistry } from './broker/registry.js';
-import { isRequestMetered } from './broker/requestBudget.js';
 import type {
   AccountRow,
   Broker,
@@ -134,9 +133,6 @@ export function startMaxLossMonitor(deps: MaxLossDeps): () => void {
       log.error('max-loss sweep failed', errorFields(err))
     );
   };
-  void warnOfUnprotectedAccounts(deps).catch((err: unknown) =>
-    log.error('could not list the accounts left out of Max Loss', errorFields(err))
-  );
   tick();
   const timer = setInterval(tick, MAX_LOSS_INTERVAL_MS);
   timer.unref();
@@ -155,11 +151,7 @@ export async function sweepMaxLoss(
   await Promise.all(
     accounts.map((account) =>
       deps
-        .enqueue(account.id, () =>
-          isRequestMetered(account)
-            ? scanMeteredAccount(account, deps, flattening, now)
-            : scanAccount(account, deps, flattening, now, entries)
-        )
+        .enqueue(account.id, () => scanAccount(account, deps, flattening, now, entries))
         .catch((err: unknown) =>
           log.warn('max-loss account scan failed', {
             accountId: account.id,
@@ -168,30 +160,6 @@ export async function sweepMaxLoss(
         )
     )
   );
-}
-
-/**
- * Said once per account when the monitor starts, on a deployment where no
- * connected session prices options (staging has no Robinhood login): a
- * request-metered account (SnapTrade) is priced by the shared quote source
- * alone, so until one connects it has no Max Loss and no own-target exit,
- * whatever its settings ask for, and closes only on the Caller's exits.
- */
-export async function warnOfUnprotectedAccounts(
-  deps: Pick<MaxLossDeps, 'db' | 'brokers' | 'quotes'>
-): Promise<void> {
-  const metered = (await supportedAccounts(deps.db, deps.brokers)).filter(isRequestMetered);
-  if (metered.length === 0 || (await deps.quotes.broker()) !== null) return;
-  for (const account of metered) {
-    const settings = await deps.db.getSettings(account.id);
-    log.warn('account trades without Max Loss or own targets: no connected session prices options for it', {
-      accountId: account.id,
-      adapter: account.adapter,
-      maxLossPct: settings.maxLossPct,
-      maxLossUsd: settings.maxLossUsd,
-      exitMode: settings.exitMode,
-    });
-  }
 }
 
 async function scanAccount(
@@ -230,6 +198,8 @@ async function scanAccount(
 
   for (const position of positions) {
     const { instrument } = position;
+    // ponytail: Max Loss watches stocks and options only; no adapter reports futures yet.
+    if (instrument.kind === 'future') continue;
     const key = instrumentKey(instrument);
     if (position.quantity > 0) openKeys.add(`${accountId}:${key}`);
     // An unreadable ledger is not an empty one. Pricing an option from broker
@@ -292,80 +262,6 @@ async function scanAccount(
     }
   }
 
-  return null;
-}
-
-/**
- * Max Loss for a request-metered account (SnapTrade). Its 10 requests a minute
- * rule out reading its positions and orders every sweep, and its broker prices
- * no option. So a breach is looked for where it costs the account nothing: its
- * own open lots, priced by the shared quote source. Its positions are read
- * only once a contract is in breach, so the close sells no more than the
- * account still holds, and the close names its lots so the ledger closes with it.
- *
- * Option lots only: an equity position the account holds is not watched.
- * ponytail: a close the broker keeps refusing is re-sent every sweep, two
- * requests each, as for any account. Upgrade path: back off per contract.
- */
-async function scanMeteredAccount(
-  account: AccountRow,
-  deps: MaxLossDeps,
-  flattening: Map<string, number>,
-  now: Date
-): Promise<null> {
-  const accountId = account.id;
-  const settings = await deps.db.getSettings(accountId);
-  if (!lossEnabled(settings.maxLossPct, settings.maxLossUsd)) return null;
-
-  const userBroker = deps.brokers.for(account);
-  try {
-    await userBroker.session.ensureReady();
-  } catch (err) {
-    if (err instanceof BrokerUnavailableError) return null;
-    throw err;
-  }
-
-  const lotsByContract = new Map<string, OpenOptionLot[]>();
-  for (const lot of await deps.db.listOpenOptionLots(accountId)) {
-    if (!(lot.entryPrice > 0)) continue;
-    const key = instrumentKey(instrumentOf({ symbol: lot.symbol, assetType: 'option', option: lot.option }));
-    lotsByContract.set(key, [...(lotsByContract.get(key) ?? []), lot]);
-  }
-
-  for (const [key, lots] of lotsByContract) {
-    const { symbol, option } = lots[0]!;
-    const instrument = instrumentOf({ symbol, assetType: 'option', option });
-    const contracts = lots.reduce((sum, lot) => sum + lot.openQty, 0);
-    await considerPosition({
-      accountId,
-      ownerUserId: account.userId,
-      deps,
-      flattening,
-      now,
-      broker: userBroker.broker,
-      settings,
-      key,
-      symbol,
-      quantity: contracts,
-      assetType: 'option',
-      option,
-      entry: lots.reduce((sum, lot) => sum + lot.entryPrice * lot.openQty, 0) / contracts,
-      mark: await markFor(userBroker, deps.quotes, instrument).catch(() => null),
-      multiplier: OPTION_MULTIPLIER,
-      lots,
-      heldAtBroker: async () =>
-        (await userBroker.broker.getPositions('option'))
-          .filter((position) => instrumentKey(position.instrument) === key)
-          .reduce((sum, position) => sum + position.quantity, 0),
-    });
-  }
-
-  // As in scanAccount: a close whose lots are gone has completed.
-  for (const inflight of flattening.keys()) {
-    if (inflight.startsWith(`${accountId}:`) && !lotsByContract.has(inflight.slice(accountId.length + 1))) {
-      flattening.delete(inflight);
-    }
-  }
   return null;
 }
 
@@ -533,12 +429,50 @@ async function considerPosition(args: ConsiderArgs): Promise<void> {
       return;
     }
     flattening.delete(inflight);
-    log.warn('max-loss flatten failed', {
+    const error = err instanceof Error ? err.message : String(err);
+    // The reason goes in the message itself: the log viewer shows the message,
+    // and a stop that keeps failing has to be readable at a glance.
+    log.warn(`max-loss flatten failed: ${args.symbol} ${key}: ${error}`, {
       accountId,
       key,
-      error: err instanceof Error ? err.message : String(err),
+      error,
     });
+    await reportFlattenFailure(args, error).catch((reportErr: unknown) =>
+      log.warn('could not record the failed max-loss close', {
+        accountId,
+        key,
+        error: reportErr instanceof Error ? reportErr.message : String(reportErr),
+      })
+    );
   }
+}
+
+/**
+ * A failed close is retried every sweep, but it used to leave no trace outside
+ * the process log: the dashboard showed nothing while a losing position sat
+ * unprotected. The first failure, and then one every FLATTEN_RETRY_MS while it
+ * keeps failing, is recorded as an execution_failed row with the broker's
+ * reason, so it shows on the feed and in the trades table.
+ */
+async function reportFlattenFailure(args: ConsiderArgs, error: string): Promise<void> {
+  // Kept beside the in-flight closes, under a prefix the prune never matches.
+  const reportedKey = `failure-reported:${args.accountId}:${args.key}`;
+  const nowMs = args.now.getTime();
+  const last = args.flattening.get(reportedKey);
+  if (last !== undefined && nowMs - last < FLATTEN_RETRY_MS) return;
+  args.flattening.set(reportedKey, nowMs);
+  const decision: Decision = {
+    at: args.now.toISOString(),
+    messageId: `max-loss-failed:${args.ownerUserId}:${args.key}:${nowMs}`,
+    kind: 'execution_failed',
+    code: 'execution_error',
+    reason: `Max Loss could not close ${args.symbol}: ${error}. Retrying every sweep.`,
+    ticker: args.symbol,
+    action: 'sell',
+    order: null,
+  };
+  await args.deps.db.recordDecision(args.accountId, decision);
+  args.deps.events.emitDecision(args.accountId, decision);
 }
 
 export function lossEnabled(maxLossPct: number | null, maxLossUsd: number | null): boolean {

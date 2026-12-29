@@ -341,6 +341,52 @@ describe('fan-out — TRIM exit', () => {
     expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
+  describe('an entry still working when the caller exits', () => {
+    const seedWorkingEntry = (db: FakeDb) => {
+      db.seedMessage({ messageId: 'buy-working', sentAt: new Date().toISOString(), authorId: 'test-author' });
+      db.seedDecision(USER, {
+        at: new Date().toISOString(),
+        messageId: 'buy-working',
+        kind: 'submitted',
+        code: null,
+        reason: 'working',
+        ticker: 'QQQ',
+        action: 'buy',
+        order: {
+          symbol: 'QQQ',
+          side: 'buy',
+          assetType: 'option',
+          quantity: 5,
+          orderType: 'limit',
+          limitPrice: 1,
+          option: { optionType: 'call', strike: 707, expiration: '2026-06-11' },
+          orderId: 'entry-working',
+          status: 'accepted',
+        },
+      });
+    };
+
+    it('is cancelled, so it cannot fill after the caller is out', async () => {
+      const { db, deps, broker } = setup(TRIM_QQQ_FIRST.expectedCallout, { positions: [] });
+      seedWorkingEntry(db);
+
+      await createMessageProcessor(deps).process(envelopeFromFixture(TRIM_QQQ_FIRST));
+
+      expect(broker.cancelOrder).toHaveBeenCalledExactlyOnceWith('entry-working');
+      expect(placedOrders(broker, 'option')).toHaveLength(0);
+    });
+
+    it('is left alone on an account that approves its trades', async () => {
+      const { db, deps, broker } = setup(TRIM_QQQ_FIRST.expectedCallout, { positions: [] });
+      db.seedSettings(USER, { ...TRADING_SETTINGS, executionMode: 'approval' });
+      seedWorkingEntry(db);
+
+      await createMessageProcessor(deps).process(envelopeFromFixture(TRIM_QQQ_FIRST));
+
+      expect(broker.cancelOrder).not.toHaveBeenCalled();
+    });
+  });
+
   it("with broker-side stops on, cancels a stop resting on the caller's lot, then places the sell", async () => {
     brokerStops.enabled = true;
     const { db, deps, broker } = setup(TRIM_QQQ_FIRST.expectedCallout);
@@ -677,6 +723,66 @@ describe('fan-out — approval mode', () => {
   });
 });
 
+describe('fan-out — daily loss limit', () => {
+  const lossyDay = (db: FakeDb, filledAt: string): void => {
+    const option = { optionType: 'put' as const, strike: 650, expiration: '2026-12-04' };
+    const base = { symbol: 'QQQ', assetType: 'option' as const, orderType: 'limit' as const, option, orderId: 'x' };
+    db.seedDecision(USER, {
+      at: filledAt,
+      messageId: 'loss-buy',
+      kind: 'submitted',
+      code: null,
+      reason: 'seeded',
+      ticker: 'QQQ',
+      action: 'buy',
+      order: { ...base, side: 'buy', quantity: 31, limitPrice: 1.3, status: 'filled', averageFillPrice: 1.3 },
+    });
+    db.seedDecision(USER, {
+      at: filledAt,
+      messageId: 'loss-sell',
+      kind: 'submitted',
+      code: null,
+      reason: 'seeded',
+      ticker: 'QQQ',
+      action: 'sell',
+      order: {
+        ...base,
+        side: 'sell',
+        quantity: 31,
+        limitPrice: null,
+        status: 'filled',
+        averageFillPrice: 0.55,
+        filledAt,
+        lots: [{ lotId: 'loss-buy', quantity: 31 }],
+      },
+    });
+  };
+
+  it('refuses a new entry once today\'s realized loss reaches the dollar limit', async () => {
+    const { db, deps, broker } = setup(BTO_QQQ_PUT.expectedCallout);
+    db.seedSettings(USER, { ...TRADING_SETTINGS, maxDailyLossUsd: 2_000 });
+    lossyDay(db, new Date().toISOString()); // -$2,325 realized today
+
+    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
+
+    const decision = (await db.listDecisions(USER, 10)).find((d) => d.messageId === envelopeFromFixture(BTO_QQQ_PUT).messageId)!;
+    expect(decision.kind).toBe('risk_rejected');
+    expect(decision.code).toBe('daily_loss_limit');
+    expect(decision.reason).toMatch(/down \$2325\.00 today \(limit \$2000\.00\)/);
+    expect(placedOrders(broker, 'option')).toHaveLength(0);
+  });
+
+  it('still enters while the loss is under the limit, and ignores earlier days', async () => {
+    const { db, deps, broker } = setup(BTO_QQQ_PUT.expectedCallout);
+    db.seedSettings(USER, { ...TRADING_SETTINGS, maxDailyLossUsd: 2_000 });
+    lossyDay(db, new Date(Date.now() - 3 * 86_400_000).toISOString());
+
+    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
+
+    expect(placedOrders(broker, 'option')).toHaveLength(1);
+  });
+});
+
 describe('fan-out — error paths', () => {
   it('records parser_error when the LLM throws', async () => {
     const { decision, db } = await runWith(
@@ -727,12 +833,29 @@ describe('fan-out — error paths', () => {
       }
     );
 
-    expect(decision.kind).toBe('pending_approval');
+    expect(decision.kind).toBe('risk_rejected');
     expect(decision.code).toBe('price_mismatch');
     expect(decision.reason).toMatch(/no such contract/);
     expect(placedOrders(broker, 'option')).toHaveLength(0);
     expect(markReads(broker, 'option')).toHaveLength(0);
     expect(broker.getAccount).not.toHaveBeenCalled();
+  });
+
+  it('rejects a contract not on the chain even in approval mode, rather than asking for an approval that can only fail', async () => {
+    const callout: Callout = { ...BTO_QQQ_PUT.expectedCallout, ticker: 'MAMD' };
+    const { db, deps, broker } = setup(callout, {
+      overrides: {
+        confirmInstrument: vi.fn().mockRejectedValue(new SymbolNotFoundError('no option instrument matched MAMD')),
+      },
+    });
+    db.seedSettings(USER, { ...TRADING_SETTINGS, executionMode: 'approval' });
+
+    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
+
+    const [decision] = await db.listDecisions(USER, 10);
+    expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'price_mismatch' });
+    expect(decision!.reason).toMatch(/no such contract/);
+    expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
   // The entry check borrows whichever connected session is ready, so one
@@ -778,7 +901,7 @@ describe('fan-out — error paths', () => {
 
     expect(brokerByUser.get(USER)!.confirmInstrument).not.toHaveBeenCalled();
     const [decision] = await db.listDecisions(OTHER_USER, 10);
-    expect(decision!.kind).toBe('pending_approval');
+    expect(decision!.kind).toBe('risk_rejected');
     expect(decision!.code).toBe('price_mismatch');
     expect(decision!.reason).toMatch(/no such contract/);
     expect(placedOrders(brokerByUser.get(OTHER_USER)!, 'option')).toHaveLength(0);
@@ -1042,7 +1165,7 @@ describe('fan-out — which session checks the entry', () => {
         },
       },
       asked: ['getMark', 'confirmInstrument'],
-      outcome: { kind: 'pending_approval', code: 'price_mismatch' },
+      outcome: { kind: 'risk_rejected', code: 'price_mismatch' },
     },
     {
       // The strike was already read against spot (150), and that verdict stands.
@@ -1458,7 +1581,7 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
 
   const ENTRY = "I'm Entering\n**Option:** QQQ 707 C 6/11\n**Entry:** 0.97";
 
-  it('trades a confident Buy at the template price, and parks a 0.6-0.8 one even in immediate mode', async () => {
+  it('trades a confident Buy at the template price, and submits a 0.75 in immediate mode when minConfidence allows', async () => {
     const confident = setupJev(verdict('BUY', 0.9));
     await createMessageProcessor(confident.deps).process(message(ENTRY));
     expect((await confident.db.listDecisions(USER, 10))[0]).toMatchObject({
@@ -1468,10 +1591,22 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
 
     const unsure = setupJev(verdict('BUY', 0.75));
     await createMessageProcessor(unsure.deps).process(message(ENTRY));
-    const [parked] = await unsure.db.listDecisions(USER, 10);
+    const [traded] = await unsure.db.listDecisions(USER, 10);
+    expect(traded).toMatchObject({
+      kind: 'submitted',
+      order: { symbol: 'QQQ', side: 'buy', orderType: 'limit', limitPrice: 0.97 },
+    });
+    expect(placedOrders(unsure.broker, 'option')).toHaveLength(1);
+  });
+
+  it('still parks a sub-0.8 Jev Buy when the account is in approval mode', async () => {
+    const { db, deps, broker } = setupJev(verdict('BUY', 0.75));
+    db.seedSettings(USER, { ...TRADING_SETTINGS, executionMode: 'approval' });
+    await createMessageProcessor(deps).process(message(ENTRY));
+    const [parked] = await db.listDecisions(USER, 10);
     expect(parked).toMatchObject({ kind: 'pending_approval' });
     expect(parked!.reason).toMatch(/^Jev BUY 0\.75 .* is below 0\.8\. Approval required: BUY/);
-    expect(placedOrders(unsure.broker, 'option')).toHaveLength(0);
+    expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
   it('skips a lotto entry as lotto_blocked until the user turns lotto trades on', async () => {
@@ -1489,10 +1624,11 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
     expect((await on.db.listDecisions(USER, 10))[0]).toMatchObject({ kind: 'submitted', order: { quantity: 2 } });
   });
 
-  it("uses Jev's cutoffs instead of the user's minConfidence", async () => {
-    const { db, deps } = setupJev(verdict('BUY', 0.85), {}, { minConfidence: 0.9 });
+  it("respects the user's minConfidence on the Jev path", async () => {
+    const { db, deps, broker } = setupJev(verdict('BUY', 0.85), {}, { minConfidence: 0.9 });
     await createMessageProcessor(deps).process(message(ENTRY));
-    expect((await db.listDecisions(USER, 10))[0]!.kind).toBe('submitted');
+    expect((await db.listDecisions(USER, 10))[0]).toMatchObject({ kind: 'risk_rejected', code: 'low_confidence' });
+    expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
   it('never trades an Average and writes no trade rows', async () => {
@@ -1543,7 +1679,7 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
     expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
-  it("sends an exit to approval when the Caller has several live entries in the ticker", async () => {
+  it("rejects an exit in immediate mode when the Caller has several live entries in the ticker", async () => {
     const { db, deps, broker } = setupJev(verdict('SELL', 0.95), holding(710, 3));
     const entryAt = (strike: number, sentAt: string) =>
       db.seedMessage({
@@ -1565,7 +1701,7 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
     await createMessageProcessor(deps).process(message('Out of QQQ'));
 
     const [decision] = await db.listDecisions(USER, 10);
-    expect(decision).toMatchObject({ kind: 'pending_approval', code: 'ambiguous_exit', order: null });
+    expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'ambiguous_exit', order: null });
     expect(decision!.reason).toMatch(/Bishop has 2 open QQQ entries/);
     expect(decision!.reason).toMatch(/707C/);
     expect(decision!.reason).toMatch(/710C/);
@@ -1609,6 +1745,44 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
       option: { strike: 707 },
       lots: [{ lotId: 'buy-1', quantity: 1 }],
     });
+    expect(placedOrders(broker, 'option')).toHaveLength(1);
+  });
+
+  it('ignores the caller’s expired lots when resolving a ticker-less trim', async () => {
+    const { db, deps, broker } = setupJev(verdict('TRIM', 0.95), holding(707, 2));
+    const buy = (messageId: string, strike: number, expiration: string) => {
+      db.seedMessage({ messageId, sentAt: '2026-06-01T13:00:00.000Z', authorId: CALLER });
+      db.seedDecision(USER, {
+        at: '2026-06-01T13:00:00.000Z',
+        messageId,
+        kind: 'submitted',
+        code: null,
+        reason: 'filled',
+        ticker: 'QQQ',
+        action: 'buy',
+        order: {
+          symbol: 'QQQ',
+          side: 'buy',
+          assetType: 'option',
+          quantity: 2,
+          orderType: 'limit',
+          limitPrice: 1,
+          option: { optionType: 'call', strike, expiration },
+          orderId: messageId,
+          status: 'filled',
+          filledQuantity: 2,
+          averageFillPrice: 1,
+        },
+      });
+    };
+    buy('buy-expired', 690, '2026-06-02');
+    buy('buy-1', 707, '2026-06-11');
+
+    await createMessageProcessor(deps).process(message('.96 - 1st trim'));
+
+    const sell = (await db.listDecisions(USER, 10)).find((row) => row.action === 'sell');
+    expect(sell?.kind).toBe('submitted');
+    expect(sell?.order).toMatchObject({ symbol: 'QQQ', option: { strike: 707 }, lots: [{ lotId: 'buy-1' }] });
     expect(placedOrders(broker, 'option')).toHaveLength(1);
   });
 

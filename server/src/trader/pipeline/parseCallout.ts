@@ -654,6 +654,19 @@ function lastFridayOfDecember(year: number): Date {
   return date;
 }
 
+const YEAR_ROLL_MIN_DAYS_PAST = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * A yearless date well behind the message means next year ("1/15" posted in
+ * December). One only days behind is a stale or mistyped date: it stays in
+ * the past so the contract check refuses it, rather than becoming a real
+ * contract a year out.
+ */
+function meansNextYear(date: Date, reference: Date): boolean {
+  return utcDateOnly(reference).getTime() - date.getTime() > YEAR_ROLL_MIN_DAYS_PAST * DAY_MS;
+}
+
 /**
  * Resolve an expiration token to ISO YYYY-MM-DD against the message timestamp.
  * Understands the same aliases the old prompt taught the model: 0DTE/today,
@@ -722,7 +735,7 @@ function resolveDeterministicExpiration(raw: string, referenceTimestamp: string)
       : reference.getUTCFullYear();
     let date = new Date(Date.UTC(year, monthIndex, day));
     if (date.getUTCMonth() !== monthIndex || date.getUTCDate() !== day) return null;
-    if (!monthDay[3] && date.getTime() < utcDateOnly(reference).getTime()) {
+    if (!monthDay[3] && meansNextYear(date, reference)) {
       date = new Date(Date.UTC(year + 1, monthIndex, day));
     }
     return toIsoDate(date);
@@ -744,6 +757,9 @@ function resolveDeterministicExpiration(raw: string, referenceTimestamp: string)
     date.getUTCDate() !== day
   ) {
     return null;
+  }
+  if (!parts[3] && meansNextYear(date, reference)) {
+    return toIsoDate(new Date(Date.UTC(year + 1, month - 1, day)));
   }
 
   return toIsoDate(date);
@@ -1164,7 +1180,7 @@ const FORMAT_TEMPLATES: readonly FormatTemplate[] = [
 
 // "<contract> @ <price>" lines (Rowdy, Demon). Tried after every fixed format.
 const CONTRACT_AT_PRICE = new RegExp(
-  String.raw`^.*?(?:\$?(?<ticker>[A-Z]{1,6})\s+)?${STRIKE_GROUP}(?<cp>[CPcp])\b(?:\s+${SLASH_DATE_GROUP})?\s*@\s*(?<price>${NUM})`,
+  String.raw`^.*?(?:\$?(?<ticker>[A-Za-z]{1,6})\s+)?${STRIKE_GROUP}(?<cp>[CPcp])\b(?:\s+${SLASH_DATE_GROUP})?\s*@\s*(?<price>${NUM})`,
   'm'
 );
 // Status words anywhere, quoted "> $100 gain" lines included, disarm the "@ price" shape.
@@ -1443,7 +1459,9 @@ function fromFormatGroups(
   opts: { ownWords: string; timestamp: string; impliedSameDay: boolean; price: number | null }
 ): PatternFields {
   const cp = (groups.cp ?? '').toUpperCase();
-  const ticker = groups.ticker ? groups.ticker.toUpperCase() : null;
+  const rawTicker = groups.ticker;
+  const ticker =
+    rawTicker && !LOTTO_WORD.test(rawTicker) ? rawTicker.toUpperCase() : null;
   const dateToken = groups.date?.replace('.', '/');
   const expiration = dateToken
     ? resolveDeterministicExpiration(dateToken, opts.timestamp)
@@ -1461,7 +1479,7 @@ function fromFormatGroups(
   return {
     read,
     pattern,
-    contractLabel: [groups.ticker, `${groups.strike}${cp}`, groups.date].filter(Boolean).join(' '),
+    contractLabel: [ticker, `${groups.strike}${cp}`, groups.date].filter(Boolean).join(' '),
     ticker,
     option: option?.success ? option.data : null,
     limitPrice: read === 'BUY' ? opts.price : null,

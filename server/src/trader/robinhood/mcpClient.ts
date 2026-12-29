@@ -7,7 +7,7 @@ import type { OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
 
 import { config } from '../../shared/config.js';
 import { createLogger } from '../../shared/logger.js';
-import { BrokerUnavailableError } from '../broker/errors.js';
+import { BrokerAuthRefusedError, BrokerUnavailableError } from '../broker/errors.js';
 import { awaitAuthorizationCode } from './oauthCallback.js';
 import { SupabaseOAuthProvider } from './oauthProvider.js';
 import type { BrokerTokenStore, CallToolResult, TokenStatus, ToolInputSchema } from './types.js';
@@ -117,7 +117,7 @@ export class RobinhoodMcpClient {
   async ensureReady(timeoutMs: number = READY_TIMEOUT_MS): Promise<void> {
     if (this.client) return;
     if (this.pendingAuthUrl) {
-      throw new BrokerUnavailableError(
+      throw new BrokerAuthRefusedError(
         'Robinhood authorization required — reconnect Robinhood in Settings'
       );
     }
@@ -137,7 +137,7 @@ export class RobinhoodMcpClient {
       poll = setInterval(() => {
         if (this.pendingAuthUrl && !this.client) {
           reject(
-            new BrokerUnavailableError(
+            new BrokerAuthRefusedError(
               'Robinhood authorization required — reconnect Robinhood in Settings'
             )
           );
