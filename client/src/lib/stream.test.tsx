@@ -6,8 +6,10 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { useTraderStream } from './stream'
 
+const reportUnauthorized = vi.hoisted(() => vi.fn())
 vi.mock('./api', () => ({
   TRADER_URL: '',
+  reportUnauthorized,
   authHeaders: () => ({ authorization: 'Bearer a-token' }),
 }))
 
@@ -111,6 +113,19 @@ test('a frame still arriving on the closed stream never reaches the cache', asyn
   // The new stream's frame has been applied, so the old one has been read too.
   await waitFor(() => expect(queryClient.getQueryData(['trade-stage'])).toMatchObject({ ticker: 'TSLA' }))
   expect(queryClient.getQueryData(['decisions'])).toBeUndefined()
+})
+
+test('a stream the server refuses signs this browser out; any other failure only retries', async () => {
+  const refusal = vi.fn(async () => new Response(null, { status: 502 }))
+  vi.stubGlobal('fetch', refusal)
+  const { unmount } = renderStream({ enabled: true, viewedAccountId: 'account-robinhood' })
+  await waitFor(() => expect(refusal).toHaveBeenCalled())
+  unmount()
+  expect(reportUnauthorized).not.toHaveBeenCalled()
+
+  refusal.mockResolvedValue(new Response(null, { status: 401 }))
+  renderStream({ enabled: true, viewedAccountId: 'account-robinhood' })
+  await waitFor(() => expect(reportUnauthorized).toHaveBeenCalledTimes(1))
 })
 
 test('a failed positions read keeps the last positions and says why; the next good read clears it', async () => {
