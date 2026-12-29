@@ -5,18 +5,16 @@
  *
  *   node capture-api-endpoints.mjs     # credentials from .env, see .env.example
  *
- * Writes out/relaydesk-api-<timestamp>.json. Tokens and emails are redacted, but
- * the file still holds account data and paid-room content: do not commit it.
+ * Writes out/relaydesk-api-<timestamp>.json. Credentials and emails are redacted,
+ * but the file still holds account data and paid-room content: do not commit it.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
 import { getFromRelayDesk, RELAYDESK_ORIGIN, resolveSocketUrl } from "./access-policy.mjs";
 import { readEnv, resolveAccessToken } from "./firebase-auth.mjs";
-import { parseJson, redact, redactSocketMessage, redactText, redactUrl } from "./redact.mjs";
+import { writeCapture } from "./output.mjs";
+import { parseJson, redact, REDACTED, redactSocketMessage, redactText, redactUrl } from "./redact.mjs";
 
-const OUTPUT_DIR = join(dirname(fileURLToPath(import.meta.url)), "out");
 const REST_PATHS = [
   "/api/profile",
   "/api/bots",
@@ -28,9 +26,12 @@ const MAX_TEXT_BODY_CHARS = 50_000;
 const MAX_FRAME_CHARS = 100_000;
 const DEFAULT_WS_SECONDS = 15;
 
+/** The run knows its own token, so it is removed exactly and not only by pattern. */
+const withoutToken = (text, token) => text.replaceAll(token, REDACTED);
+
 async function captureEndpoint(path, options) {
   const res = await getFromRelayDesk(path, options);
-  const text = await res.text();
+  const text = withoutToken(await res.text(), options.token);
   return {
     status: res.status,
     headers: {
@@ -42,17 +43,21 @@ async function captureEndpoint(path, options) {
   };
 }
 
-export async function captureRest(options) {
-  const capturedAt = new Date().toISOString();
+export async function captureEndpoints(paths, options) {
   const endpoints = {};
-  for (const path of REST_PATHS) {
+  for (const path of paths) {
     try {
       endpoints[path] = await captureEndpoint(path, options);
     } catch (err) {
-      endpoints[path] = { error: redactText(String(err.cause ?? err)) };
+      endpoints[path] = { error: redactText(withoutToken(String(err.cause ?? err), options.token)) };
     }
   }
-  return { capturedAt, base: RELAYDESK_ORIGIN, endpoints };
+  return endpoints;
+}
+
+export async function captureRest(options) {
+  const capturedAt = new Date().toISOString();
+  return { capturedAt, base: RELAYDESK_ORIGIN, endpoints: await captureEndpoints(REST_PATHS, options) };
 }
 
 async function captureWebSocket({ wsUrl, token, seconds }) {
@@ -66,10 +71,10 @@ async function captureWebSocket({ wsUrl, token, seconds }) {
     const socket = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${token}` } });
     socket.on("open", () => record("open"));
     socket.on("message", (data, isBinary) => {
-      const payload = redactSocketMessage(isBinary ? data : data.toString(), { isSent: false });
+      const payload = redactSocketMessage(isBinary ? data : withoutToken(data.toString(), token), { isSent: false });
       record("message", { payload: payload.slice(0, MAX_FRAME_CHARS) });
     });
-    socket.on("error", (err) => record("error", { message: redactText(String(err)) }));
+    socket.on("error", (err) => record("error", { message: redactText(withoutToken(String(err), token)) }));
     setTimeout(() => {
       socket.terminate();
       resolve({ url: redactUrl(wsUrl), seconds, frames });
@@ -92,9 +97,8 @@ async function main() {
     seconds: Number(env.RELAYDESK_WS_SECONDS || DEFAULT_WS_SECONDS),
   });
 
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-  const outPath = join(OUTPUT_DIR, `relaydesk-api-${rest.capturedAt.replace(/[:.]/g, "-")}.json`);
-  writeFileSync(outPath, JSON.stringify({ rest, websocket }, null, 2));
+  const fileName = `relaydesk-api-${rest.capturedAt.replace(/[:.]/g, "-")}.json`;
+  const outPath = writeCapture(fileName, { rest, websocket });
 
   console.log("REST summary:");
   for (const [path, row] of Object.entries(rest.endpoints)) {

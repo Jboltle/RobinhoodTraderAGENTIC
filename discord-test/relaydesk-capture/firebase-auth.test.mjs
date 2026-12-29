@@ -56,6 +56,26 @@ test("refreshing requires the API key from the environment", async () => {
   assert.equal(requests.length, 0);
 });
 
+test("a token with a line break is refused without quoting it or sending anything", async () => {
+  for (const name of ["RELAYDESK_BEARER", "RELAYDESK_FIREBASE_REFRESH_TOKEN"]) {
+    const { requests, resolve } = fakeFirebase();
+    await assert.rejects(resolve({ ...REFRESH_CREDENTIALS, [name]: "invented-start\ninvented-tail" }), ({ message }) => {
+      assert.match(message, new RegExp(name));
+      assert.doesNotMatch(message, /invented/);
+      return true;
+    });
+    assert.equal(requests.length, 0);
+  }
+});
+
+test("a refresh that never answers times out", async (t) => {
+  const keepAlive = setTimeout(() => {}, 5_000);
+  t.after(() => clearTimeout(keepAlive));
+  const fetchImpl = (_url, { signal }) =>
+    new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+  await assert.rejects(resolveAccessToken(REFRESH_CREDENTIALS, { fetchImpl, now: NOW, timeoutMs: 20 }), /timeout/);
+});
+
 test("missing or expired credentials stop the run", async () => {
   await assert.rejects(fakeFirebase().resolve({}), /Set RELAYDESK_BEARER/);
   await assert.rejects(fakeFirebase().resolve({ RELAYDESK_BEARER: EXPIRED }), /has expired/);

@@ -14,7 +14,7 @@ It covers capture scripts, workers and code review, whichever repository they li
 | `GET /api/trades?limit=N` | Corroboration and fill display |
 | `GET /api/profile`, `GET /api/bots` | Research or UI parity only; not needed for trading ingest |
 | `GET /api/signals/{id}/history` | Research only. This path was inferred, and no response has been observed yet. |
-| WebSocket on `wss://` at `relaydesk.io` | Sign in, then read `signalEvents`, as an open tab does |
+| WebSocket on `wss://` at `relaydesk.io` | Sign in with `signalEvents: true`, then read signal messages such as `signal_received`, as an open tab does |
 
 **Cadence:** poll `GET /api/activity` no more than once every 30 seconds.
 

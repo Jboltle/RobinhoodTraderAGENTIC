@@ -48,7 +48,7 @@ Sign in in the opened Chrome window, visit **Bots**, **Signals**, and **Activity
 2. **DevTools → Network** → filter `api` or `WS`.
 3. Open **Bots** / **Signals**; watch for WebSocket frames and XHR/fetch.
 4. Right-click → **Save all as HAR with content** (do not share HAR publicly; it contains session tokens).
-5. `node parse-har.mjs <file.har> --out relaydesk-signals-summary.json` writes a summary to `out/`, whatever directory you run it from. Without `--out` it prints the summary instead.
+5. `node parse-har.mjs <file.har> --out relaydesk-signals-summary.json` writes a summary to `out/`, whatever directory you run it from. Without `--out` it prints the summary instead. For each WebSocket it keeps the first 20 messages and every signal message, and `omittedCount` says how many it left out.
 
 ## Option D — `reverse-api-engineer` (client codegen)
 
@@ -70,7 +70,9 @@ reverse-api-engineer agent -p "List every API and WebSocket message used on the 
 
 ## What is redacted
 
-`parse-har.mjs`, `intercept.mjs`, `capture-api-endpoints.mjs` and `poll-activity.mjs` remove tokens, API keys and email addresses from URLs, headers and bodies, and replace WebSocket sign-in messages whole. Message text, names, ids and account data stay, so **never commit a capture or summary**. A HAR file and the `browser-console-dump.js` output are not redacted at all.
+`parse-har.mjs`, `intercept.mjs`, `capture-api-endpoints.mjs` and `poll-activity.mjs` remove tokens, API keys, one-time codes, webhook URLs and email addresses from URLs, headers and responses. Request bodies and sent WebSocket messages, including the sign-in message, keep only their field names and message type. The rules match known patterns, so read a capture before you share it.
+
+Message text, names, ids, phone numbers and other account data stay, so **never commit a capture or summary**. A HAR file is not redacted at all, and `browser-console-dump.js` removes only the token it used.
 
 ## Legal / ToS
 

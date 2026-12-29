@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
 
+import { REQUEST_TIMEOUT_MS } from "./access-policy.mjs";
 import { redactText } from "./redact.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
@@ -29,6 +30,20 @@ export function readEnv(dir = SCRIPT_DIR, shellEnv = process.env) {
   return env;
 }
 
+/**
+ * `fetch` quotes a header it rejects, so a token pasted with a line break would be
+ * printed. Refusing it here names the setting and never the value.
+ */
+function requireUnbroken(name, value) {
+  if (!/^[\w.~+/=:-]*$/.test(value)) {
+    throw new Error(`${name} contains a space, line break or other character a token cannot have. Paste it again as one line.`);
+  }
+  return value;
+}
+
+const readCredential = (env, name) =>
+  requireUnbroken(name, (env[name] ?? "").trim().replace(/^Bearer\s+/i, ""));
+
 /** 0 when the token does not say. */
 function expiresAtMs(token) {
   try {
@@ -39,34 +54,38 @@ function expiresAtMs(token) {
   }
 }
 
-async function refreshIdToken({ apiKey, refreshToken, fetchImpl }) {
+async function refreshIdToken({ apiKey, refreshToken, fetchImpl, timeoutMs }) {
   if (!apiKey) {
     throw new Error("Set RELAYDESK_FIREBASE_API_KEY as well: RELAYDESK_FIREBASE_REFRESH_TOKEN needs it.");
   }
   const res = await fetchImpl(`${FIREBASE_TOKEN_URL}?key=${encodeURIComponent(apiKey)}`, {
     method: "POST",
+    signal: AbortSignal.timeout(timeoutMs),
     body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }),
   });
   const data = await res.json().catch(() => null);
   if (!res.ok || !data?.id_token) {
     throw new Error(`Firebase refresh failed (${res.status}): ${redactText(data?.error?.message ?? "no ID token")}`);
   }
-  return data.id_token;
+  return requireUnbroken("The refreshed ID token", data.id_token);
 }
 
 /**
  * RELAYDESK_BEARER is used only while it is known to be valid. Otherwise a
  * refreshed token replaces it for the whole run.
  */
-export async function resolveAccessToken(env, { fetchImpl = fetch, now = Date.now() } = {}) {
-  const bearer = env.RELAYDESK_BEARER?.trim().replace(/^Bearer\s+/i, "");
+export async function resolveAccessToken(
+  env,
+  { fetchImpl = fetch, now = Date.now(), timeoutMs = REQUEST_TIMEOUT_MS } = {},
+) {
+  const bearer = readCredential(env, "RELAYDESK_BEARER");
   const expiresAt = bearer ? expiresAtMs(bearer) : 0;
   if (expiresAt > now + MIN_TOKEN_LIFE_MS) return bearer;
 
-  const refreshToken = env.RELAYDESK_FIREBASE_REFRESH_TOKEN?.trim();
+  const refreshToken = readCredential(env, "RELAYDESK_FIREBASE_REFRESH_TOKEN");
   if (refreshToken) {
-    const apiKey = env.RELAYDESK_FIREBASE_API_KEY?.trim();
-    return refreshIdToken({ apiKey, refreshToken, fetchImpl });
+    const apiKey = readCredential(env, "RELAYDESK_FIREBASE_API_KEY");
+    return refreshIdToken({ apiKey, refreshToken, fetchImpl, timeoutMs });
   }
 
   if (!bearer) {

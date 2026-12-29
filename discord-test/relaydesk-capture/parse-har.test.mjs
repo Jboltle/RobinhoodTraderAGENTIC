@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { summarizeHar } from "./parse-har.mjs";
 
 const SCRIPT = fileURLToPath(new URL("parse-har.mjs", import.meta.url));
 const OUTPUT_NAME = `relaydesk-signals-test-${process.pid}.json`;
@@ -46,7 +48,7 @@ const HAR = {
 };
 
 const workDir = mkdtempSync(join(tmpdir(), "parse-har-"));
-const harPath = join(workDir, "invented.har");
+const harPath = join(workDir, `${EMAIL}.har`);
 writeFileSync(harPath, JSON.stringify(HAR));
 after(() => {
   rmSync(workDir, { recursive: true });
@@ -77,7 +79,23 @@ test("--out writes the redacted summary to the ignored out/ folder and not to st
   assert.equal(status, 0, stderr);
   assert.equal(stdout, "");
   assertUsefulAndClean(readFileSync(OUTPUT_PATH, "utf8"));
+  assert.equal(statSync(OUTPUT_PATH).mode & 0o777, 0o600);
   assert.equal(spawnSync("git", ["check-ignore", "-q", OUTPUT_PATH], { cwd: join(SCRIPT, "..") }).status, 0);
+});
+
+test("keeps late signal messages and counts the ones it leaves out", () => {
+  const messages = Array.from({ length: 60 }, (_, i) => ({
+    type: "receive",
+    time: i,
+    opcode: 1,
+    data: JSON.stringify(i === 59 ? { event: "signal_received", data: { symbol: "ZZZZ" } } : { type: "position_update" }),
+  }));
+  const [socket] = summarizeHar({
+    log: { entries: [{ _resourceType: "websocket", request: { url: "wss://app.relaydesk.io/ws" }, _webSocketMessages: messages }] },
+  }).websockets;
+  assert.equal(socket.messageCount, 60);
+  assert.equal(socket.omittedCount, 39);
+  assert.match(socket.samples.at(-1).data, /ZZZZ/);
 });
 
 test("does not quote a HAR it cannot parse", () => {

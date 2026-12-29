@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { redact, redactSocketMessage, redactText, redactUrl } from "./redact.mjs";
+import { parseJson, redact, redactSentBody, redactSocketMessage, redactText, redactUrl } from "./redact.mjs";
 
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
 const ID_TOKEN = `${encode({ alg: "none" })}.${encode({ sub: "invented" })}.inventedsignature`;
@@ -53,6 +53,111 @@ test("removes credentials from text that is not valid JSON", () => {
   assertClean(redactText(`42["auth",{"token":"${OPAQUE}"}]`));
 });
 
+test("removes webhook URLs, which work as passwords, and keeps webhookKind", () => {
+  const discordUrl = `https://discord.com/api/webhooks/123456/${OPAQUE}`;
+  const output = redact({
+    webhookKind: "exact_contract",
+    discordWebhookUrl: discordUrl,
+    webhookUrl: `https://app.relaydesk.io/api/hooks/${OPAQUE}`,
+    webhookId: OPAQUE,
+    webhook: { url: `https://hooks.example.test/${OPAQUE}` },
+    summary: `Send to ${discordUrl} or https://app.relaydesk.io/webhook/${OPAQUE} today`,
+  });
+  assertClean(output);
+  assert.equal(output.webhookKind, "exact_contract");
+  assert.match(output.summary, /^Send to .* or .* today$/);
+  assertClean(redactUrl(`https://app.relaydesk.io/webhook/${OPAQUE}`));
+  assertClean(redactText(`{"summary":"https:\\/\\/ptb.discord.com\\/api\\/v10\\/webhooks\\/1\\/${OPAQUE}`));
+  const truncated = redactText(`{"webhookKind":"exact_contract","webhookUrl":"https://hooks.example.test/${OPAQUE}`);
+  assertClean(truncated);
+  assert.match(truncated, /exact_contract/);
+});
+
+test("keeps contracts and prices written with @", () => {
+  for (const text of [
+    "BTO XYZ 500c@1.25 exp 1/18",
+    "XYZ@250.50",
+    "100P@0.45",
+    "avg@2.10",
+    "10c@.85",
+    "BTO XYZ 500c@1.25.SL 1.00",
+    "XYZ 100P@2.Stop 1",
+    "XYZ 5/16 100P@0.45each, ping @Caller.name",
+  ]) {
+    assert.equal(redactText(text), text);
+    assert.deepEqual(redact({ messagePreview: text }), { messagePreview: text });
+  }
+});
+
+test("removes emails however they are written", () => {
+  for (const email of [
+    "josé@example.test",
+    "jose\u0301@example.test",
+    "josé.garcía@example.test",
+    "jane.doe@exämple.test",
+    "pat.o'brien@example.test",
+    "jane.doe%40example.test",
+    "jane.doe%2540example.test",
+    "jane.doe&#64;example.test",
+    "jane.doe@[10.0.0.1]",
+    "jane.doe@163.com",
+    "jane2c@example.test",
+    "jane.doe@mail.xn--exmple-cua.test",
+  ]) {
+    assert.equal(redactText(`ask ${email} now`), "ask REDACTED now");
+  }
+});
+
+test("removes one-time codes from any URL in text or headers", () => {
+  assertClean(
+    redact({
+      location: `/api/oauth/cb?code=${OPAQUE}&state=1`,
+      referer: `https://app.relaydesk.io/bots?ticket=${OPAQUE}`,
+      avatar: `https://cdn.example.test/a.png?w=1&sig=${OPAQUE}`,
+      link: `https://app.relaydesk.io/x#code=${OPAQUE}`,
+    }),
+  );
+});
+
+test("keeps only the field names of a request body", () => {
+  assert.equal(
+    redactSentBody(JSON.stringify({ code: OPAQUE, nested: { password: OPAQUE, remember: true }, list: [1] })),
+    '{"code":"REDACTED","nested":{"password":"REDACTED","remember":true},"list":["REDACTED"]}',
+  );
+  assertClean(redactSentBody(`--b\r\nContent-Disposition: form-data; name="password"\r\n\r\n${OPAQUE}\r\n--b--`));
+  assertClean(redactSentBody(`code=${OPAQUE}&state=1`));
+  assert.equal(redactSentBody(null), null);
+});
+
+test("removes less common credential shapes", () => {
+  assertClean(
+    redact({
+      privateKey: OPAQUE,
+      signature: OPAQUE,
+      sid: OPAQUE,
+      "x-auth": OPAQUE,
+      "x-csrf": OPAQUE,
+      headers: [{ name: "Authorization", value: OPAQUE }],
+    }),
+  );
+  assertClean(redactText(`Authorization: Basic ${OPAQUE}`));
+  assertClean(redactText(`token: ${OPAQUE}`));
+  assertClean(redactText(`{'token':'${OPAQUE}'}`));
+  assertClean(redactText(`{"tokens":["${OPAQUE}"],"x":[`));
+  assertClean(redactText(`{"credentials":{"a":{"b":1},"c":"${OPAQUE}"},"x":[`));
+  assertClean(redactText(`{"password":"ab\\"${OPAQUE}","x":[`));
+  assert.doesNotMatch(redactText('{"password":987654321,"x":['), /987654321/);
+  assertClean(redactText(ID_TOKEN.replaceAll(".", "%2E")));
+});
+
+test("keeps harmless fields that resemble credentials", () => {
+  const cursor = encode({ offset: 1, id: "invented" });
+  const body = { emailNotifications: { on: true, perDay: 5 }, tokenCount: 3, nextCursor: cursor };
+  assert.deepEqual(redact(body), body);
+  assert.equal(redactText('{"id":1234567890123456789}'), '{"id":1234567890123456789}');
+  assert.equal(JSON.stringify(redact(parseJson('{"id":1234567890123456789}'))), '{"id":1234567890123456789}');
+});
+
 test("leaves callout-like text alone", () => {
   const text = "Bought ZZZZ 10c @ 1.25, bearer of good news. Trim half @everyone";
   assert.equal(redactText(text), text);
@@ -63,15 +168,22 @@ test("leaves callout-like text alone", () => {
   });
 });
 
-test("replaces sign-in messages whole, whatever the token field is called", () => {
+test("removes the token from sign-in messages, whatever its field is called", () => {
   for (const message of [
     { type: "auth", token: ID_TOKEN, signalEvents: true },
     { type: "auth", t: OPAQUE },
+    { type: "authentication", value: OPAQUE },
+    { action: "auth", value: OPAQUE },
+    { data: { type: "auth", t: OPAQUE } },
     { event: "login", data: { value: OPAQUE } },
     ["auth", OPAQUE],
   ]) {
     assertClean(redactSocketMessage(JSON.stringify(message), { isSent: true }));
   }
+  assert.equal(
+    redactSocketMessage(JSON.stringify({ type: "auth", token: ID_TOKEN, signalEvents: true }), { isSent: true }),
+    '{"type":"auth","token":"REDACTED","signalEvents":true}',
+  );
   assertClean(redactSocketMessage(OPAQUE, { isSent: true }));
   assertClean(redactSocketMessage(Buffer.from(`{"token":"${OPAQUE}"}`), { isSent: true }));
 });
@@ -83,7 +195,7 @@ test("keeps received alerts readable", () => {
 
 test("handles long unbroken text quickly", () => {
   const startedAt = performance.now();
-  for (const filler of ["a", '"', "\\", "token", "a.", "%"]) {
+  for (const filler of ["a", '"', "\\", "token", "a.", "%", "a@", "a@a.", "/hooks/", "eyJ", '"token":"', "&code="]) {
     redactText(filler.repeat(Math.floor(200_000 / filler.length)));
   }
   assert.ok(performance.now() - startedAt < 5_000);

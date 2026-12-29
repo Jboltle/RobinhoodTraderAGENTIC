@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 
 import { getFromRelayDesk, RELAYDESK_ORIGIN, resolveAllowedUrl, resolveSocketUrl } from "./access-policy.mjs";
-import { captureRest } from "./capture-api-endpoints.mjs";
+import { captureEndpoints, captureRest } from "./capture-api-endpoints.mjs";
 
 const TOKEN = "invented-token";
 
@@ -48,6 +50,8 @@ test("refuses other paths and other hosts", () => {
     "/api/community-bots/installed-overview",
     "/api/broker-connections",
     "/api/activity/../broker-connections",
+    "/api/bots?action=delete",
+    "/api/activity?limit=100000",
     "/api/activity/%2e%2e/broker-connections",
     "/ingest/e",
     "https://relaydesk.example.test/api/activity",
@@ -79,15 +83,71 @@ test("the REST capture stays on the allowlist and redacts what it saves", async 
   assert.doesNotMatch(JSON.stringify(report), /invented\.person|invented-token/);
 });
 
-test("the pasted console dump stays on the allowlist", async () => {
+test("one endpoint that never answers does not lose the others", async (t) => {
+  const keepAlive = setTimeout(() => {}, 5_000);
+  t.after(() => clearTimeout(keepAlive));
+  const fetchImpl = async (url, { signal }) =>
+    url.pathname === "/api/bots"
+      ? new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)))
+      : Response.json({ ok: true });
+  const endpoints = await captureEndpoints(["/api/bots", "/api/profile"], { token: TOKEN, fetchImpl, timeoutMs: 20 });
+  assert.match(endpoints["/api/bots"].error, /timeout/);
+  assert.equal(endpoints["/api/profile"].status, 200);
+});
+
+test("the token never reaches the results, even when a response or error repeats it", async () => {
+  const replies = {
+    "/api/bots": () => new Response(`bad header authorization: Bearer ${TOKEN}`, { status: 400 }),
+    "/api/profile": () => Response.json({ note: `you sent ${TOKEN}` }),
+    "/api/activity": () => Promise.reject(new TypeError(`"Bearer ${TOKEN}" is an invalid header value.`)),
+  };
+  const endpoints = await captureEndpoints(Object.keys(replies), {
+    token: TOKEN,
+    fetchImpl: async (url) => replies[url.pathname](),
+  });
+  assert.doesNotMatch(JSON.stringify(endpoints), /invented-token/);
+});
+
+test("a badly pasted token is not printed", () => {
+  for (const script of ["capture-api-endpoints.mjs", "poll-activity.mjs"]) {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL(script, import.meta.url))], {
+      env: { ...process.env, RELAYDESK_BEARER: "invented-start\ninvented-tail" },
+      encoding: "utf8",
+    });
+    assert.equal(status, 1, script);
+    assert.doesNotMatch(stdout + stderr, /invented-(start|tail)/, script);
+    assert.match(stderr, /RELAYDESK_BEARER/, script);
+  }
+});
+
+/** The two IndexedDB calls the dump makes, over the records Firebase would have stored. */
+function fakeFirebaseStorage(records) {
+  const respond = (result) => {
+    const request = { result };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  };
+  const store = { getAll: () => respond(records) };
+  return { open: () => respond({ transaction: () => ({ objectStore: () => store }), close() {} }) };
+}
+
+test("the pasted console dump signs in with the page's token, stays on the allowlist and hides the token", async () => {
   const { requests, fetchImpl } = recordingFetch();
+  const printed = [];
   const source = readFileSync(new URL("browser-console-dump.js", import.meta.url), "utf8");
   await runInNewContext(source, {
     location: { origin: RELAYDESK_ORIGIN },
-    fetch: fetchImpl,
-    console: { log() {} },
+    fetch: async (url, init) => {
+      await fetchImpl(url, init);
+      return Response.json({ echoed: init.headers.authorization });
+    },
+    indexedDB: fakeFirebaseStorage([{ value: { stsTokenManager: { accessToken: TOKEN } } }]),
+    AbortSignal,
+    console: { log: (line) => printed.push(line) },
   });
   assertAllAllowed(requests);
+  assert.ok(requests.every(({ init }) => init.headers.authorization === `Bearer ${TOKEN}`));
+  assert.doesNotMatch(printed.join(), /invented-token/);
 });
 
 test("the token is only sent to a RelayDesk socket over TLS", () => {

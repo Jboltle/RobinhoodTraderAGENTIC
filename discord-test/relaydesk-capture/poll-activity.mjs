@@ -9,29 +9,22 @@
  *   export RELAYDESK_BEARER='eyJ...'
  *   node poll-activity.mjs
  */
-import { getFromRelayDesk } from "./access-policy.mjs";
-import { parseJson, redact, redactText } from "./redact.mjs";
+import { captureEndpoints } from "./capture-api-endpoints.mjs";
+import { readEnv, resolveAccessToken } from "./firebase-auth.mjs";
 
-const paths = [
+const PATHS = [
   "/api/activity",
   "/api/activity/summary",
   "/api/bots",
   "/api/trades?limit=20",
 ];
 
-const token = process.env.RELAYDESK_BEARER?.trim();
-if (!token) {
-  console.error(
-    "Set RELAYDESK_BEARER to a Firebase ID token from your logged-in session (see file header).",
-  );
-  process.exit(1);
+try {
+  const token = await resolveAccessToken(readEnv());
+  const endpoints = await captureEndpoints(PATHS, { token });
+  const results = Object.entries(endpoints).map(([path, result]) => ({ path, ...result }));
+  console.log(JSON.stringify({ at: new Date().toISOString(), results }, null, 2));
+} catch (err) {
+  console.error(err.message);
+  process.exitCode = 1;
 }
-
-async function get(path) {
-  const res = await getFromRelayDesk(path, { token });
-  const text = await res.text();
-  return { path, status: res.status, body: redact(parseJson(text)) ?? redactText(text) };
-}
-
-const results = await Promise.all(paths.map(get));
-console.log(JSON.stringify({ at: new Date().toISOString(), results }, null, 2));

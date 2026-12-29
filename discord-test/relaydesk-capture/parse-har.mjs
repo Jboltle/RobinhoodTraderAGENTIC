@@ -5,18 +5,19 @@
  *   node parse-har.mjs /path/to/export.har
  *   node parse-har.mjs /path/to/export.har --out relaydesk-signals-summary.json
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { readFileSync } from "node:fs";
+import { basename } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
+import { writeCapture } from "./output.mjs";
 import { parseJson, redact, redactSocketMessage, redactText, redactUrl } from "./redact.mjs";
 
-const OUTPUT_DIR = join(dirname(fileURLToPath(import.meta.url)), "out");
 const INTEREST =
   /\/api\/(activity|bots|trades|signals|community-bots|discord|partner-access|dashboard)/i;
 const MAX_BODY_CHARS = 4000;
-const MAX_SAMPLES_PER_SOCKET = 20;
+/** Signal messages are always kept; this limits the rest. */
+const FIRST_SAMPLES_PER_SOCKET = 20;
 const MAX_SAMPLE_CHARS = 2000;
 const BINARY_OPCODE = 2;
 
@@ -34,6 +35,20 @@ function readSocketMessage({ type, time, opcode, data }) {
   return { type, time, data: text.slice(0, MAX_SAMPLE_CHARS) };
 }
 
+function isSignalMessage({ type, data }) {
+  const message = type === "receive" ? parseJson(String(data ?? "")) : null;
+  return /signal|alert/i.test(message?.event ?? message?.type ?? "");
+}
+
+function sampleSocket(messages) {
+  const samples = messages.filter((message, i) => i < FIRST_SAMPLES_PER_SOCKET || isSignalMessage(message));
+  return {
+    messageCount: messages.length,
+    omittedCount: messages.length - samples.length,
+    samples: samples.map(readSocketMessage),
+  };
+}
+
 /** Redacts before truncating, so a cut-off token cannot slip past the patterns. */
 export function summarizeHar(har) {
   const http = [];
@@ -45,12 +60,7 @@ export function summarizeHar(har) {
 
     const url = redactUrl(rawUrl);
     if (entry._resourceType === "websocket" || rawUrl.startsWith("wss://")) {
-      const messages = entry._webSocketMessages ?? [];
-      websockets.push({
-        url,
-        messageCount: messages.length,
-        samples: messages.slice(0, MAX_SAMPLES_PER_SOCKET).map(readSocketMessage),
-      });
+      websockets.push({ url, ...sampleSocket(entry._webSocketMessages ?? []) });
     } else if (INTEREST.test(rawUrl)) {
       const { status, content } = entry.response ?? {};
       http.push({
@@ -83,18 +93,14 @@ function main() {
 
   const [harPath] = positionals;
   const summary = {
-    harFile: basename(harPath),
+    harFile: redactText(basename(harPath)),
     parsedAt: new Date().toISOString(),
     ...summarizeHar(readHar(harPath)),
   };
   const text = JSON.stringify(summary, null, 2);
 
   if (values.out) {
-    // Only out/ is sure to be gitignored, whatever directory this runs from.
-    const outPath = join(OUTPUT_DIR, basename(values.out));
-    mkdirSync(OUTPUT_DIR, { recursive: true });
-    writeFileSync(outPath, text);
-    console.error(`Wrote ${outPath}`);
+    console.error(`Wrote ${writeCapture(basename(values.out), text)}`);
   } else {
     console.log(text);
   }

@@ -11,18 +11,16 @@
  * 3. Wait for live alerts or scroll history.
  * 4. Press Ctrl+C in this terminal — writes out/relaydesk-capture-*.json
  *
- * Tokens and emails are redacted in the output file. Account data and paid-room
- * content are not: do not commit it.
+ * Credentials and emails are redacted in the output file, and request bodies keep
+ * only their field names. Account data and paid-room content are not redacted: do
+ * not commit it.
  */
 
 import { chromium } from "playwright";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 
-import { redact, redactSocketMessage, redactText, redactUrl } from "./redact.mjs";
+import { writeCapture } from "./output.mjs";
+import { redact, redactSentBody, redactSocketMessage, redactText, redactUrl } from "./redact.mjs";
 
-const OUTPUT_DIR = join(dirname(fileURLToPath(import.meta.url)), "out");
 const START_URL = "https://app.relaydesk.io/login?next=/bots";
 const captures = [];
 const startedAt = new Date().toISOString();
@@ -61,7 +59,7 @@ page.on("request", (req) => {
     url: redactUrl(url),
     resourceType: req.resourceType(),
     headers: redact(req.headers()),
-    postData: redact(req.postData()),
+    postData: redactSentBody(req.postData()),
   });
 });
 
@@ -123,12 +121,11 @@ console.log(
 );
 
 async function shutdown() {
-  mkdirSync(OUTPUT_DIR, { recursive: true });
-  const file = join(OUTPUT_DIR, `relaydesk-capture-${Date.now()}.json`);
-  writeFileSync(
-    file,
-    JSON.stringify({ startedAt, endedAt: new Date().toISOString(), captures }, null, 2),
-  );
+  const file = writeCapture(`relaydesk-capture-${Date.now()}.json`, {
+    startedAt,
+    endedAt: new Date().toISOString(),
+    captures,
+  });
   console.log(`Wrote ${file} (${captures.length} events)`);
   await browser.close();
   process.exit(0);
