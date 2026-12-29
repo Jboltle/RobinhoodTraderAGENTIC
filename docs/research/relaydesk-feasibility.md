@@ -4,7 +4,7 @@ Phase 0 checklist. Prepared Dec 29, 2026. All times UTC.
 
 | | |
 | --- | --- |
-| **Decision** | **TBD.** No go until checks 1 to 3 pass. That now waits only on the capture and live-run results. RelayDesk has given [written permission](#terms-of-service) to use its API. |
+| **Decision** | **TBD.** No go until checks 1 to 3 pass. That now waits only on the analysis of the Dec 29 capture and the [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27) live run. RelayDesk has given [written permission](#terms-of-service) to use its API. |
 | Decided by / date | TBD |
 | Capture file (JSONL or HAR) behind the decision | TBD |
 
@@ -12,7 +12,7 @@ Phase 0 checklist. Prepared Dec 29, 2026. All times UTC.
 
 - **Entries look usable.** RelayDesk's activity feed returns option entries with ticker, expiry, strike, call or put, and price in separate fields or one fixed-format string.
 - **Exits are the biggest known risk.** No exit or trim event has been seen. Without them we could copy a Caller in but not out.
-- **Live delivery is unproven.** Nothing yet shows a callout arriving while we were listening, and the WebSocket has never been connected.
+- **Live delivery is unproven.** Nothing yet shows a callout arriving while we were listening. PR #27 reports that its first live run signed in to the WebSocket, but not that any callout arrived on it.
 
 ## Evidence
 
@@ -23,13 +23,15 @@ Phase 0 checklist. Prepared Dec 29, 2026. All times UTC.
 
 The capture's JSONL is gitignored and was last seen on that agent's machine. This document was written from the agent's printed output, not from the file, so **Seen** findings are second-hand until someone reruns them on the file. There is no HAR.
 
+**The Dec 29 JSONL can't support any claim about coverage or delay.** The old capture script followed `nextCursor` on every poll, so after the first page of each run it paged backward through history and missed new alerts. The time it saved a row is when it reached that page, not when the alert arrived. The file can still answer questions about fields and ids. Only the [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27) run can answer coverage and delay. This comes from reading the script; the file itself has not been checked for it yet.
+
 | Status | Meaning |
 | --- | --- |
 | **Seen** | Appeared in the capture. Not a pass. |
 | **Partial** | Some evidence, not enough to answer |
 | **TBD** | No evidence yet |
 
-"Settled by" says what is still needed: **JSONL** means the existing file should answer it, **new run** means a corrected capture during market hours ([fixes first](#fix-the-capture-script-before-the-next-run)).
+"Settled by" says what is still needed: **JSONL** means the existing file should answer it, **live run** means a PR #27 listener run during market hours ([how to read it](#the-live-run)).
 
 ## 1. Coverage
 
@@ -39,10 +41,10 @@ Proposed N: **120 seconds**, end to end. The trader already records anything old
 
 | # | Question | Status | What we know | Settled by |
 | --- | --- | --- | --- | --- |
-| 1.1 | Every callout on screen is in `GET /api/activity` | TBD | 846 captured rows carry a contract (rows, not distinct callouts). Never compared with the screen. | New run, with a list of on-screen callouts and times |
-| 1.2 | Every callout on screen is on the WebSocket | TBD | Never connected | New run or HAR |
-| 1.3 | REST delay is within N | TBD | Compare `at` (when we read it) with `occurredAt`, only for callouts posted during the run | JSONL if it holds any, otherwise new run |
-| 1.4 | WebSocket delay is within N | TBD | | New run |
+| 1.1 | Every callout on screen is in `GET /api/activity` | TBD | Never compared with the screen. The JSONL can't show this. | Live run, with a list of on-screen callouts and times |
+| 1.2 | Every callout on screen is on the WebSocket | TBD | Sign-in works, per PR #27. No callout seen on it yet. | Live run |
+| 1.3 | REST delay is within N | TBD | Compare when we read it with `occurredAt`, only for callouts posted during the run. The JSONL can't show this. | Live run |
+| 1.4 | WebSocket delay is within N | TBD | | Live run |
 | 1.5 | Exits and trims are delivered as events | Partial, looks like a gap | Event types seen: `entry`, `source_message`, `unknown`. Some source messages are titled "Existing position message", which may be where exits land. | JSONL: read those rows and the `unknown` ones |
 
 ## 2. Structure
@@ -57,10 +59,10 @@ The field names and formats below are from the capture. **The example contract, 
 | 2.2 | Strike, expiry, call or put | `contract`: `"ACME 2030-01-18 125 CALL"`; `direction`: `"call"` | Seen | Share of entries that parse; puts, decimal strikes, multi-leg | JSONL |
 | 2.3 | Entry price | `alertPrice`: `"4.50"` (a string) | Seen | How often it is missing (`alertPriceMissingReason` exists); what `alertPriceHigh` means | JSONL |
 | 2.4 | Side: Buy | `eventType`: `"entry"` | Seen | Whether an **Average** also arrives as `entry`. We never copy an Average, so one read as a Buy opens a position we should not have. | JSONL, checked against the Caller's posts |
-| 2.5 | Side: Trim or Sell, and how much | None seen | TBD | Same gap as 1.5 | JSONL, then new run |
+| 2.5 | Side: Trim or Sell, and how much | None seen | TBD | Same gap as 1.5 | JSONL, then live run |
 | 2.6 | Size | None seen | Partial | Not a blocker: `Callout` allows no size, and an option with none is sized as `small` | JSONL |
 | 2.7 | Caller id | `signalId`, `signalName`: `"Example Alerts"` | Partial | No Discord author id seen, and Following matches on that id. Needs a `signalId` to Caller mapping, and proof that one signal is one Caller. | JSONL |
-| 2.8 | Time posted | `occurredAt` | Seen | Whether it is the Discord post time or RelayDesk's processing time | New run |
+| 2.8 | Time posted | `occurredAt` | Seen | Whether it is the Discord post time or RelayDesk's processing time | Live run, compared with the Discord post time |
 
 ## 3. Stability
 
@@ -71,8 +73,8 @@ Is there one permanent id per alert, so that nothing trades twice?
 | 3.1 | Every item has an id | Seen | `signal:<uuid>` on entries, `source:production:source-message:<hash>` on messages | JSONL: count missing ids |
 | 3.2 | The id stays the same between reads | Partial | Ids recur in the capture logs, but nobody has compared the two runs | JSONL: the file holds both |
 | 3.3 | One callout has exactly one entry id | TBD | An edited or repeated post could produce a second one | JSONL: look for repeats of Caller, contract and time |
-| 3.4 | An item's content is final once it appears | TBD | `state` and `counts` look like they change. The script stores only the first sighting. | New run |
-| 3.5 | REST and WebSocket use the same id | TBD | Required if REST is to fill WebSocket gaps | New run |
+| 3.4 | An item's content is final once it appears | TBD | `state` and `counts` look like they change. The old script stored only the first sighting. | Live run on `19aa82e` or later; earlier commits do not record changes |
+| 3.5 | REST and WebSocket use the same id | TBD | Required if REST is to fill WebSocket gaps | Live run |
 
 ## 4. Auth
 
@@ -80,18 +82,18 @@ Can a server stay signed in without a browser?
 
 | # | Question | Status | What we know | Settled by |
 | --- | --- | --- | --- | --- |
-| 4.1 | A refresh token can be exchanged for a new ID token | Seen | Worked at 17:29 through `securetoken.googleapis.com`, valid for 3,600 seconds. An earlier attempt failed with `INVALID_REFRESH_TOKEN`. | Done once; repeat in new run |
-| 4.2 | Refresh runs unattended | Partial | The capture was still writing at 19:26, almost an hour after that token expired, so it probably refreshed itself. No log line confirms it. | `rth-listen.log` beside the JSONL |
-| 4.3 | How long the refresh token lasts, and what ends it | TBD | Sign-out, password change and two-factor are untested | Multi-day run |
-| 4.4 | WebSocket sign-in works from a server | TBD | The web client sends `{type: "auth", token, signalEvents: true}` as its first message | New run |
+| 4.1 | A refresh token can be exchanged for a new ID token | Seen | Worked at 17:29 through `securetoken.googleapis.com`, valid for 3,600 seconds. An earlier attempt failed with `INVALID_REFRESH_TOKEN`. | Done once; repeat with the worker in [PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31) |
+| 4.2 | Refresh runs unattended | Partial | The capture was still writing at 19:26, almost an hour after that token expired, so it probably refreshed itself. No log line confirms it. | `rth-listen.log` beside the JSONL, then a full session of the PR #31 worker. The live run can't show this: its token is pasted in by hand. |
+| 4.3 | How long the refresh token lasts, and what ends it | TBD | Sign-out, password change and two-factor are untested | Multi-day run of the PR #31 worker |
+| 4.4 | WebSocket sign-in works outside a browser | Partial | PR #27 reports it worked, sending `{type: "auth", token, signalEvents: true}` first as the web client does. Not repeated here. | Live run log |
 
 ## 5. Rate limits
 
 | # | Question | Status | What we know | Settled by |
 | --- | --- | --- | --- | --- |
-| 5.1 | Limit for signed-in REST calls | Partial | A signed-out request returned `ratelimit-policy: 1000;w=900`, or 1,000 requests per 15 minutes. If the same applies signed in, our 30-second poll uses about 36 of them. | New run |
-| 5.2 | Any `429` or `Retry-After` | TBD | None seen, but the script does not log a `429` while listening, so this proves nothing | New run |
-| 5.3 | WebSocket connection or message limits | TBD | | New run |
+| 5.1 | Limit for signed-in REST calls | Partial | A signed-out request returned `ratelimit-policy: 1000;w=900`, or 1,000 requests per 15 minutes. If the same applies signed in, a 30-second poll uses about 30 of them, plus any extra pages. | Live run, once the listener saves `ratelimit-*` headers |
+| 5.2 | Any `429` or `Retry-After` | TBD | None seen, but the old script did not log a `429` while listening, so this proves nothing | Live run |
+| 5.3 | WebSocket connection or message limits | TBD | | Live run |
 
 ## 6. Go / no-go
 
@@ -109,7 +111,7 @@ From the Phase 0 plan: if any of checks 1 to 3 fails, the new build is blocked o
 
 ### Terms of Service
 
-RelayDesk has given written permission to build on its existing API and to use it now. Official access is expected within about a month. The account holder shared the message on Dec 29, 2026; it is kept out of this public repo.
+RelayDesk has given written permission to build on its existing API and to use it now. Official access is being arranged and can take up to a month. The account holder shared the message on Dec 29, 2026; it is kept out of this public repo.
 
 The message does not mention these three things. The account holder confirmed on Dec 29 that RelayDesk agreed to them:
 
@@ -127,23 +129,25 @@ This section is not legal advice.
 
 ### Risk: official access may change the API
 
-Official access may come with different endpoints or a different sign-in from the ones described here. Keep the RelayDesk client easy to swap: hold its URLs, sign-in and response parsing in one module, so the code that builds a `Callout` does not depend on them.
+Official access may come with different endpoints or a different sign-in from the ones described here. Keep the RelayDesk client easy to swap: hold its URLs, sign-in and response parsing apart from the code that builds a `Callout`. [PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31) keeps them in `activityClient.ts`, `auth.ts`, `signalSocket.ts` and `types.ts`.
 
-## Fix the capture script before the next run
+## The live run
 
-These are problems in [`capture-api-endpoints.mjs`](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/fadc14228db895a72d2c60156659ba9b3aeaddf4/discord-test/relaydesk-capture/capture-api-endpoints.mjs). Without these fixes, another session leaves the same rows TBD.
+Use `listen-signals.mjs` from [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27), not the old [`capture-api-endpoints.mjs`](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/fadc14228db895a72d2c60156659ba9b3aeaddf4/discord-test/relaydesk-capture/capture-api-endpoints.mjs). The new listener reads the newest page on every poll, logs failed requests, records items that change, and signs in to the WebSocket.
 
-| Problem | Effect | Fix |
+At commit `19aa82e`, its saved records are usable but some of its own totals are not:
+
+| Problem | Effect | Until it is fixed |
 | --- | --- | --- |
-| Each poll follows `nextCursor` from the one before | It probably walks back through history and misses new callouts. The second run logged about 5,000 rows in two hours, far more than live traffic would explain. | Read the first page on every poll; use the cursor only for backfill |
-| Listening ignores any status except 200 and 401 | A `429` leaves no trace | Log every status, with `ratelimit-*` and `retry-after`. The script looks for `x-ratelimit-*`, which is not what the server sent. |
-| Only the first sighting of an id is stored | Changes to an item are invisible (3.4) | Store a new row when the content changes |
-| The WebSocket sends its token as a header only | It will probably never be authenticated | Send the auth message from 4.4, then a ping every 25 seconds as the web client does |
+| `liveCoverage` ignores whether each transport was connected | An outage counts as missed callouts | Rebuild coverage from the saved events and the connect and disconnect records |
+| WebSocket `lagMs` can use the frame's send time (`ts`) instead of `occurredAt` | The WebSocket looks almost instant | Work out delay from `occurredAt` in the saved `raw` event |
+| A failed catch-up is not retried, and a known item on the newest page ends the catch-up early | Some callouts may never be saved, and the second case leaves no record | Treat a `possible_gap` record as missing data. Check any callout missing from REST by hand before counting it against RelayDesk. |
+| It reads `x-ratelimit-remaining`, but RelayDesk sent `ratelimit-*`, and only on errors | 5.1 stays open | Fix before relying on the run for 5.1 |
 
 ## Closing this out
 
 1. Run the **JSONL** rows against the existing file. No new RelayDesk traffic is needed.
-2. Fix the script and record one full regular session (14:30 to 21:00), noting each on-screen callout and its time.
+2. Record one full regular session (14:30 to 21:00) with the PR #27 listener, noting each on-screen callout and its time.
 3. Replace each status here with the result and the file it came from, then fill in the decision at the top.
 
 Never commit the JSONL, a HAR or a token. They hold account data and other people's messages.
