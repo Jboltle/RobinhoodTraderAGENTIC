@@ -83,9 +83,10 @@ payload's fields in
   assumed to be an entry.
 - **An entry that states no price is a `callout` marked `unpriced`.** The
   verdict is shared by every account, so it records what the alert said and
-  each account decides what to do about it. Until the trader supports that, it
-  stays `failed` with `missing_price`. A price that is present but unreadable,
-  zero or negative is always `failed`.
+  each account decides what to do about it. A price that is present but
+  unreadable, zero or negative is `failed`. No mapped callout may reach the
+  trader until all three checks against a buy without a price are in: the stored
+  Callout, `submitOrder` and the database.
 - **An exit is copied from the message text when it is clear which trade it
   means** (owner's decision, Dec 29, 2026). The message has to announce a trim
   or an exit, and name one of these:
@@ -130,6 +131,9 @@ payload's fields in
   disposition, one work row for every account in scope, and `processed_at`. A
   crash before the commit leaves nothing behind, so judging again is safe. A
   crash after it loses no account. If the write fails, nothing trades.
+- **An item nobody can trade gets one record, its verdict.** `not_callout`,
+  `failed` and an entry that is late when judged create no work rows, however
+  many accounts follow the Caller.
 - **Following decides who buys, holding decides who sells.** A buy is in scope
   for accounts that follow the Caller. A trim or sell is also in scope for
   accounts that still hold something bought from them. A buy whose order has not
@@ -196,7 +200,8 @@ payload's fields in
   between steps 1 and 3, the row says sent but has no broker answer. It counts
   as a working order while the trader looks for it at the broker.
   - Alpaca can look an order up by our id. The Robinhood adapter cannot, so
-    there it is matched by contract, side, quantity and time.
+    there it is matched by contract, side, quantity and limit price, if exactly
+    one order fits and it was created within 30 seconds of sending.
   - "Not found" counts only after two good reads, both at least 30 seconds after
     sending, because an order can take time to show up.
   - "This id was already used" means the order arrived, not that it failed.
@@ -204,6 +209,10 @@ payload's fields in
     timeout or an answer it can't read as unknown. If it resent by itself, a
     later refusal could hide a first order that arrived.
   - If none of this settles it, the user is told to check.
+- **Proposed: a buy that seems never to have arrived stays open as "not
+  found"**, until the broker shows it or the contract expires. It is never sent
+  again. If it turns up, it becomes an ordinary purchase with its exits. #18 has
+  the steps, under "A buy that arrives late".
 - **A sale that seems never to have arrived waits for approval as the same
   sale.** Its first order may still arrive, for example from a trader that froze
   before sending. So until the broker shows that order, or clearly refused it:
@@ -223,11 +232,12 @@ payload's fields in
   even with no broker order id yet. No lock is held during a broker call.
 - **"Nothing to sell" is never concluded from our records alone.** Fills reach
   us late. An exit first reads each unsettled purchase from the broker, and its
-  work row stays open until every one is settled.
+  work row stays open until every one is settled or "not found".
 - **A cancel is only a request.** The buy an exit wants to cancel may refuse, or
   fill meanwhile. The result is read from the order itself. The exit sells what
-  has filled, and anything that fills later gets one more sale. #18 has the
-  table, under "When the buy has to be cancelled".
+  has filled. What fills later gets one more sale after a Sell. After a Trim it
+  joins what is left, for the next trim. #18 has the table, under "When the buy
+  has to be cancelled".
 - **When several exits fire at once, the first to reserve the contracts sells
   them**, and the next is sized from what is left. An exit that closes the whole
   purchase, such as a stop or a Caller's Sell, first cancels an unfilled limit
@@ -309,9 +319,8 @@ record.
 - **Mark late exits `missed`, like late buys.** This is what the poller does
   now. The user keeps a position its Caller has left, and we keep no contract
   to offer for sale.
-- **Judge an unpriced entry `failed` for everyone.** Simpler, and what happens
-  until the trader supports the setting, but one shared verdict would then
-  overrule the accounts that chose to buy.
+- **Judge an unpriced entry `failed` for everyone.** Simpler, but one shared
+  verdict would then overrule the accounts that chose to buy.
 - **Migrate the live trader's database in place**, as
   [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16) drafted. The
   new version gets its own database instead, so the live trader keeps running
@@ -354,8 +363,10 @@ record.
   and Alpaca's sends no id.
 - #23 has the tables and checks this needs, as of `26d0fea`, except
   `caller_signals`, the feed and the "Sold X of Y" numbers on each event,
-  `caller_trims` and `closeOrTrimPct`.
-- #21 has to read messages. As of `4e3825c` it judges all of them `failed`.
+  `caller_trims` and `closeOrTrimPct`. The proposal for late buys also needs a
+  "not found" mark and the broker's order id, unique per account.
+- #21 reads trims and exits from messages, as of `976e1bc`. Its rules have not
+  been run on the captured messages yet, and nothing calls it.
 - In market hours, a callout the socket doesn't announce waits up to 5 seconds
   for the next check, plus the fetch. Outside them a check runs every 4 minutes,
   which also keeps #30's alert for 5 minutes without a read quiet. #31 does
@@ -363,8 +374,9 @@ record.
 - #31 stores no Caller yet, as of `eea6ddc`. Until it does, nothing it stores
   can be followed or sold.
 - Not every exit is copied. About one in ten is flagged instead, and more for
-  Callers who write in their own words. A purchase on the Caller's exits alone,
-  without a Max Loss, then stays open until the user acts.
+  Callers who write in their own words. A purchase on the Caller's exits alone
+  then stays open until the user acts or Max Loss fires. So every live account
+  needs a Max Loss, whatever its exit choice (owner's decision, Dec 29, 2026).
 - After downtime, late buys land as `missed` and late exits wait for approval.
   Nothing late trades on its own, so an exit can sit until the user acts.
 - New events don't wait for a catch-up, so they can be judged before older ones.
@@ -382,8 +394,8 @@ first:
 1. **Exits.** All 3,870 messages about open positions in the capture are text,
    with no contract in a fixed field. A full session of messages, checked by
    hand, must show no sale of the wrong contract, and nothing read as an exit
-   that wasn't one. If it fails, exits are not copied live, and live accounts
-   need own exits, or both, with a Max Loss.
+   that wasn't one. If it fails, exits are not copied live, and every live
+   account and open purchase needs own exits, or both.
 2. **Averages.** No field separates one from a new entry, and an Average must
    never be copied. So a second entry from the same feed waits for approval
    while the account still holds that contract from it.
