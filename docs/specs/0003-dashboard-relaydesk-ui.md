@@ -1582,7 +1582,7 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 
 ### What the schema needs
 
-The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `26d0fea`, except three that follow from later decisions: `entry_pct` with its check, the feed on each event, and a mark on a sale the broker has no trace of.
+The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `26d0fea`, except five that follow from later decisions: `entry_pct` with its check, `close_or_trim_pct` with its check and in `exit_rules`, each feed with its Caller, the feed on each event, and a mark on a sale the broker has no trace of.
 
 | Addition | For |
 | --- | --- |
