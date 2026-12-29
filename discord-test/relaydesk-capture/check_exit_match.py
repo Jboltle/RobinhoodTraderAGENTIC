@@ -10,12 +10,14 @@ usage: check_exit_match.py <any mix of *.jsonl captures and relaydesk-api-*.json
 import bisect, collections, datetime, json, re, sys
 
 sys.dont_write_bytecode = True
-from check_management import CHOICE, HOW_MUCH, classify, clean, detail_level, load, parse_contract, read_trade, seconds
+from check_management import CHOICE, HOW_MUCH, classify, clean, detail_level, family_word, load, parse_contract, read_trade, seconds
 
 C, DD, I = collections.Counter, collections.defaultdict, re.I
 NEW_YORK_OFFSET = -5 * 3600  # Every item falls in standard time.
 NEAR_ENTRY = 60
 NEAR_AVERAGE = 300
+SAME_CLOSE = 120  # A close is often posted as two cards; a later message about it is a repeat.
+MENTION = re.compile(r"<(?:@|#|a?:)[^>]*>|@(?:everyone|here)\b")
 
 # The bot cards the repository's parser already knows (FORMAT_TEMPLATES in parseCallout.ts).
 SOLD_OF = re.compile(r"\bsold\s+(\d+)\s+of\s+(\d+)\b", I)
@@ -32,6 +34,7 @@ OUTLINE_WORDS = set("trim trimming trimmed close closed closing or and set sl st
 
 
 def message_kind(text):
+    text = MENTION.sub(" ", text)
     head = next((line for line in text.split("\n") if line.strip()), "")
     sold = SOLD_OF.search(text)
     if AVERAGE_HEAD.search(head):
@@ -54,7 +57,7 @@ def amount(text):
     sold = SOLD_OF.search(text)
     if sold:
         return "sold X of Y"
-    if SOLD_ALL_HEAD.search(text) or POSITION_CLOSED.search(text):
+    if re.search(r"\bSOLD ALL\b", text) or POSITION_CLOSED.search(text):
         return "all"
     return next((name for name, pattern in HOW_MUCH.items() if pattern.search(text)), "not stated")
 
@@ -73,14 +76,21 @@ def tier(name):
     return next((t for t in ("High Risk", "Speculative") if name.endswith(t)), "none")
 
 
-def match_exit(text, when, own, known):
+def match_exit(text, when, own, known, closed):
     """How surely this message picks one of its Caller's unexpired entries."""
     tickers, strike, option, date = read_trade(text, known, when)
     level = detail_level(tickers, strike, option, date)
     live = {r["contract"]: r["trade"] for r in own if r["at"] <= when and r["trade"] and r["trade"]["expires"] >= when}
+    last_entry = {r["contract"]: r["at"] for r in own if r["at"] <= when}
+    done = {c for c in live if last_entry[c] < closed.get(c, 0) < when - SAME_CLOSE}
     ticker = next(iter(tickers)) if len(tickers) == 1 else None
     fits = [c for c, t in live.items() if (ticker is None or t["ticker"] == ticker) and (strike is None or t["strike"] == strike)
             and (option is None or t["kind"] == option) and (date is None or t["date"] == date)]
+    if level == "full contract" and fits and fits[0] in done:
+        return "repeat: names the whole contract, but the Caller already closed it", level, fits, live
+    if level != "full contract":
+        fits = [c for c in fits if c not in done]
+        live = {c: t for c, t in live.items() if c not in done}
     if level == "full contract":
         if fits:
             return "certain: names the whole contract, one entry has it", level, fits, live
@@ -109,15 +119,19 @@ def main():
     posts = sorted((i for i in items if i.get("kind") == "source_observation" and seconds(i.get("occurredAt"))), key=lambda i: i["occurredAt"])
     known = {str(i.get("symbol")).upper() for i in entries + trades if i.get("symbol")}
     rows = [{"at": seconds(e["occurredAt"]), "contract": e.get("contract"), "trade": parse_contract(e), "signal": e.get("signalId"), "item": e} for e in entries]
-    by_signal = DD(list)
+    by_signal, by_family = DD(list), DD(list)
+    family_of = {r["signal"]: family_word(name(r["item"])) for r in rows}
     for r in rows:
         by_signal[r["signal"]].append(r)
+        by_family[family_of[r["signal"]]].append(r)
     start = rows[0]["at"]
 
     # 1. Exits ------------------------------------------------------------------
     kinds, outlines, results, by_caller, amounts, tie = DD(C), DD(C), DD(C), DD(C), DD(C), C()
     guess, repeats, tags_by_tier, tags_by_caller, average_near = C(), DD(int), DD(C), DD(C), C()
-    first_week = C()
+    first_week, link, closed, close_cards = C(), DD(C), DD(dict), DD(list)
+    unmatched, matched_contracts = DD(set), DD(set)
+    everyone = {(r["trade"]["ticker"], r["trade"]["strike"], r["trade"]["kind"], r["trade"]["date"]) for r in rows if r["trade"]}
     for p in posts:
         text, when, reason = clean(p.get("messagePreview")), seconds(p["occurredAt"]), str(p.get("reasonCode"))
         kind = message_kind(text)
@@ -125,9 +139,17 @@ def main():
         if reason != "management":
             continue
         outlines[kind][outline(text)] += 1
-        own = by_signal.get(p.get("signalId"), [])
-        result, level, fits, live = match_exit(text, when, own, known)
+        family = family_of.get(p.get("signalId"))
+        own = by_family.get(family, [])
+        result, level, fits, live = match_exit(text, when, own, known, closed[family])
         group = kind.split(":")[0]
+        if level == "full contract":
+            tickers, *rest = read_trade(text, known, when)
+            (matched_contracts if fits else unmatched)[name(p)].add((next(iter(tickers)), *rest))
+        if group == "exit" and level == "full contract" and fits:
+            before = closed[family].get(fits[0], 0)
+            close_cards["gap"].append(when - before) if before else None
+            closed[family][fits[0]] = when
         if group in COPYABLE or group == "milestone":
             results[group][result] += 1
             results[f"{group} | by kind: {kind}"][result.split(":")[0]] += 1
@@ -137,12 +159,14 @@ def main():
             if result.startswith("no match") and when - start < 7 * 86400:
                 first_week[f"{group}: within 7 days of the first captured entry"] += 1
         if level == "full contract" and fits:
-            repeats[(p.get("signalId"), fits[0], group)] += 1
+            repeats[(family, fits[0], group)] += 1
             matched = [r for r in own if r["contract"] == fits[0] and r["at"] <= when]
+            ids = {r["signal"] for r in matched}
+            link[group]["an entry has the message's own signalId" if p.get("signalId") in ids else "entries only under the Caller's other signalIds"] += 1
             tie["entries behind a certain match: " + ("one" if len(matched) == 1 else "more than one")] += 1
             found = [t for t, pattern in TAGS.items() if pattern.search(text)] or ["no tag"]
             for t in found:
-                tags_by_tier[tier(name(matched[-1]["item"]))][t] += 1
+                tags_by_tier[" and ".join(sorted({tier(name(r["item"])) for r in matched}))][t] += 1
                 tags_by_caller[name(p)][t] += 1
             if group in COPYABLE:
                 ticker = live[fits[0]]["ticker"]
@@ -168,18 +192,21 @@ def main():
         text = clean(p.get("messagePreview"))
         if message_kind(text).startswith("average"):
             tickers, strike, option, _ = read_trade(text, known, seconds(p["occurredAt"]))
-            average_posts[p.get("signalId")].append((seconds(p["occurredAt"]), tickers, strike, option))
+            average_posts[family_of.get(p.get("signalId"))].append((seconds(p["occurredAt"]), tickers, strike, option))
     repeat_entries, seen = C(), {}
     for r in rows:
         if not r["trade"]:
             continue
-        key = (r["signal"], r["contract"])
+        key = (family_of[r["signal"]], r["contract"])
         if key in seen:
-            t, near = r["trade"], [a for a in average_posts[r["signal"]] if abs(a[0] - r["at"]) <= NEAR_AVERAGE]
+            t, near = r["trade"], [a for a in average_posts[family_of[r["signal"]]] if abs(a[0] - r["at"]) <= NEAR_AVERAGE]
             repeat_entries["repeat entries"] += 1
+            repeat_entries["within 60 s of the last one"] += r["at"] - seen[key][0] <= NEAR_ENTRY
+            repeat_entries["from the same signalId"] += seen[key][1] == r["signal"]
+            repeat_entries["after the Caller had closed it"] += seen[key][0] < closed[key[0]].get(r["contract"], 0) < r["at"]
             repeat_entries["an Average message from the Caller within 5 min"] += bool(near)
             repeat_entries["an Average message for the same contract within 5 min"] += any(t["ticker"] in a[1] and a[2] in (None, t["strike"]) for a in near)
-        seen[key] = r["at"]
+        seen[key] = (r["at"], r["signal"])
 
     # 2. Entries without a contract or price ------------------------------------
     bare_signals = {r["signal"] for r in rows if not r["contract"]}
@@ -200,7 +227,8 @@ def main():
             "entries": len(own), "with a contract": sum(bool(r["contract"]) for r in own), "messages from the same signal": posts_by_signal[signal],
             "states": dict(C(r["item"].get("state") for r in own)), "bots listed": sum(bool(r["item"].get("bots")) for r in own),
             "a contract entry from anyone within 60s": sum(map(near_priced, at)), "same 60s, times shifted one hour": sum(near_priced(t + 3600) for t in at),
-            "under 60s after its own last entry": sum(b - a < 60 for a, b in zip(at, at[1:])), "days active": len({int((t + NEW_YORK_OFFSET) // 86400) for t in at}),
+            "under 60s after its own last entry": sum(b - a < 60 for a, b in zip(at, at[1:])), "bot reason codes": dict(C(str(b.get("reasonCode")) for r in own for b in r["item"].get("bots") or [])), "bots that traded": sum(bool(b.get("tradeId")) for r in own for b in r["item"].get("bots") or []),
+            "days active": len({int((t + NEW_YORK_OFFSET) // 86400) for t in at}),
             "New York hour": dict(sorted(C(int((t + NEW_YORK_OFFSET) % 86400 // 3600) for t in at).items())),
             "summary text": dict(C(mask_ui(r["item"].get("summary")) for r in own).most_common(3)),
             "trades in /api/trades naming the signal": dict(trades_by_signal.get(name(own[0]["item"]), {})),
@@ -236,6 +264,9 @@ def main():
         "management_kinds": dict(kinds["management"].most_common()),
         "same_kinds_under_other_reason_codes": dict(kinds["other reason codes"].most_common()),
         "match": table(results), "match_by_caller": table(by_caller), "amount": table(amounts),
+        "how_a_certain_match_is_linked": table(link), "seconds_between_close_messages_for_one_contract": quantiles(close_cards["gap"]),
+        "close_messages_within_120s_of_another": sum(g <= SAME_CLOSE for g in close_cards["gap"]),
+        "distinct_contracts_in_messages": {k: {"with an entry": len(matched_contracts[k]), "without": len(unmatched[k] - matched_contracts[k]), "without, but another Caller has an entry": len((unmatched[k] - matched_contracts[k]) & everyone)} for k in set(matched_contracts) | set(unmatched)},
         "no_match_early_in_the_capture": dict(first_week), "certain_match_detail": dict(tie),
         "messages_per_matched_contract_quantiles": {k: quantiles(v) for k, v in per_contract.items()},
         "if_the_contract_had_been_missing": dict(guess),
@@ -247,7 +278,7 @@ def main():
         "tier_facts": {k: {f: {"n": len(v), "quantiles": quantiles(v)} for f, v in facts.items()} for k, facts in tier_facts.items()},
         "same_day_same_contract_in_several_tiers": sum(len(v) > 1 for v in contracts_by_tier.values()),
         "message_tags_by_tier_of_matched_entry": table(tags_by_tier), "message_tags_by_caller": table(tags_by_caller),
-        "outlines": {k: dict(v.most_common(6)) for k, v in sorted(outlines.items(), key=lambda p: -sum(p[1].values()))},
+        "outlines": {k: dict(v.most_common(3)) for k, v in sorted(outlines.items(), key=lambda p: -sum(p[1].values()))},
     }, indent=1, ensure_ascii=False))
 
 
