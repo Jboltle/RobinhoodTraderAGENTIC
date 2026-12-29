@@ -10,7 +10,8 @@ that trader.
 
 The Discord user token behind the Listener was invalidated, so nothing writes
 `messages` any more. The same room's callouts still reach us through
-RelayDesk, entries in fixed fields and exits as text. RelayDesk becomes the only source.
+RelayDesk, entries in fixed fields and exits as text. RelayDesk becomes the only
+source.
 
 We keep ADR-0001's rule, that the database is the entire interface between
 capture and trading, and replace the table it runs through. A RelayDesk worker
@@ -94,7 +95,7 @@ payload's fields in
 
   It is then a `callout`, a Trim or a Sell, that names the contract, so every
   account sells the same one. No approval is needed, unless the account asks
-  before every trade or the exit is late.
+  before every trade, the exit is late, or the market is closed.
 - **An open trade here is the Caller's, not the user's**: a contract that any of
   their feeds entered, that has not expired, and that no Sell has closed since.
   The trader looks it up in the transaction that writes the verdict. Proposed: a
