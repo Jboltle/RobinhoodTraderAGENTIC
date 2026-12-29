@@ -4,15 +4,17 @@ Phase 0 checklist. Prepared Dec 29, 2026. All times UTC.
 
 | | |
 | --- | --- |
-| **Verdict** | **Provisional: not a go yet.** REST works as the source for entries, on a small sample. Exits are not met, and full coverage is unknown. The larger capture analysis is still to come. |
+| **Verdict** | **Provisional: not a go yet.** Entries are usable. Exits and ids fail the strict check, but each has a workable fallback. Full coverage, unattended sign-in and rate limits are still unknown. Stays provisional until the [Dec 30 listening test](#dec-30-listening-test). |
 | Decided by / date | TBD |
-| Evidence behind the verdict | The [Dec 29 live run](#live-run-dec-29) and the Dec 29 capture, both reported by the agents that ran them |
+| Evidence behind the verdict | The [Dec 29 live run](#live-run-dec-29) and the [capture analysis](#capture-analysis), both reported by the agents that ran them |
 
 **Where it stands**
 
-- **REST delivers in time.** The 15 live items arrived 3.8 to 30.5 seconds after RelayDesk's timestamp, against a limit of 120.
-- **The WebSocket can't be the alert source.** Its signal frames have no contract, price, Caller or alert id. Build ingest on REST polling.
-- **Exits are the biggest problem.** Trims, Sells and Averages came only as text messages with no contract. Without structured exits we could copy a Caller in but not out.
+- **Entries work.** 1,102 of the 1,107 entries that name a contract have everything we need. Another 633 name no contract, so there is nothing to copy.
+- **Exits come only as text.** 86% of trims and exits can be matched to one trade with certainty, and about 90% under the [rule below](#fallback-for-exits). The rest need review.
+- **Ids don't stop double trades.** The same call sometimes arrives twice, seconds apart, with different ids.
+- **A signal is not a Caller.** One Caller can have up to three signals, so we need our own list of which signals belong to whom.
+- **REST is fast enough and is the only full source.** The 15 live items arrived 3.8 to 30.5 seconds after RelayDesk's timestamp, against a limit of 120. WebSocket signal frames have no contract, price, Caller or alert id, so at most they can prompt a read.
 - **Coverage is unproven.** Nobody has compared REST with everything the Callers posted.
 
 ## Evidence
@@ -20,12 +22,12 @@ Phase 0 checklist. Prepared Dec 29, 2026. All times UTC.
 | Source | What it supports |
 | --- | --- |
 | Live run, Dec 29, 20:25:27 to 21:05:07, REST and WebSocket together, by the agent behind [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27) | Delivery, delay and what each transport carries |
-| Signed-in REST capture, Dec 29, 13:44 to 19:26 with gaps, by the agent behind [PR #16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16) | Fields and ids |
+| Signed-in REST capture, Dec 29, 13:44 to 19:26 with gaps, by the agent behind [PR #16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16) | Fields, ids, exits and Callers |
 | [`APP-ARCHITECTURE.md`](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/17de169540f55ad7c9f0f1689fb6fc4e5367ba1f/docs/reference/relaydesk/APP-ARCHITECTURE.md) ([PR #15](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/15)) | What RelayDesk's web client is built to do, read from its public code. Not proof of what the server sends. |
 
-Both raw files stay out of this repo and were not available here, so these findings are second-hand. There is no HAR.
+The raw files and the full reports stay out of this repo because they name sources and hold Caller messages. I worked from the reports, not the raw files.
 
-**The Dec 29 JSONL can't support any claim about coverage or delay.** The old capture script followed `nextCursor` on every poll, so after the first page of each run it paged backward through history and missed new alerts. The time it saved a row is when it reached that page, not when the alert arrived. The file can still answer questions about fields and ids. Only a PR #27 listener run can answer coverage and delay. This comes from reading the script; the file itself has not been checked for it yet.
+**The Dec 29 capture can't support any claim about coverage or delay.** The old script paged backward through history after its first read and missed new alerts. The item dates confirm it: they run from Nov 12 to Dec 29. It can answer questions about fields, ids and exits.
 
 ### Live run, Dec 29
 
@@ -39,18 +41,30 @@ Both raw files stay out of this repo and were not available here, so these findi
 
 **Two entries is a small sample.** The run also can't show whether REST has every alert Callers posted, whether items change under one id, or how we recover from a disconnect or an expired token. The listener's own coverage totals are invalid for this run, so they are not used here.
 
+### Capture analysis
+
+It covers 7,790 distinct items dated Nov 12 to Dec 29, including the live run.
+
+| | Count |
+| --- | --- |
+| Entries | 1,740 |
+| Entries that name a contract, all of them options | 1,107 |
+| Entries ready to trade: contract and price | 1,102 |
+| Position messages (trims, exits, Averages, price updates), all text only | 3,870 |
+| Position messages that announce a trim or exit | 1,925 |
+
 ### How items are marked
 
 | Status | Meaning |
 | --- | --- |
-| **Met** | The evidence so far supports it. It can still change with the capture analysis or a longer run. |
-| **Not met** | The evidence so far is against it |
+| **Met** | The evidence so far supports it |
+| **Not met** | The evidence so far is against it. A fallback may still make it workable. |
 | **Unknown** | Not enough evidence either way |
 
 "Settled by" says what is still needed:
 
-- **JSONL:** the analysis of the Dec 29 capture file
-- **Longer run:** a full session with the PR #27 listener ([which version](#the-next-run))
+- **Listening test:** the full-day run on Dec 30 ([what it can show](#dec-30-listening-test))
+- **REST session:** a full session reading REST regularly, compared with a list of what Callers posted
 - **Worker:** a full session of the [PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31) ingest worker
 
 ## 1. Coverage
@@ -61,12 +75,14 @@ Proposed N: **120 seconds**, end to end. The trader already records anything old
 
 | # | Question | Status | What we know | Settled by |
 | --- | --- | --- | --- | --- |
-| 1.1 | Every callout Callers post is in `GET /api/activity` | Unknown | Never compared with the posts | Longer run, with a list of posted callouts and times |
-| 1.2 | Every callout is on the WebSocket | Not met | The socket was up for 13 of the 15 live items, and at least 10 of them got no signal frame. The frames probably report bot activity, not alerts. | Nothing more needed: use REST |
-| 1.3 | REST delay is within N | Met | 30.5 s at worst with a 30-second poll. Measured from `occurredAt`, so it leaves out any delay before RelayDesk sets that time (2.8). | Longer run, for more entries |
-| 1.4 | WebSocket delay is within N | Not met | Can't be measured: the frames have no `occurredAt` and match no alert | Nothing more needed |
-| 1.5 | Exits and trims are delivered as events | Not met | None on REST. A loose word search found them only in `source_message` items marked `management`, with no ticker or contract. | JSONL: look for any structured exit |
+| 1.1 | Every callout Callers post is in `GET /api/activity` | Unknown | Never compared with the posts | REST session |
+| 1.2 | The WebSocket announces every callout | Not met | It probably announces only entries that reach one of the account's bots. Of two live entries, the one with bots got frames and the one without got none. 35% of captured entries had no bot. | Listening test |
+| 1.3 | REST delay is within N | Met | 30.5 s at worst with a 30-second poll. Measured from `occurredAt`, so it leaves out any delay before RelayDesk sets that time (2.8). | REST session, for more entries |
+| 1.4 | WebSocket announcements arrive within N | Unknown | Frames have no `occurredAt` or alert id. For the one entry that got frames, they came at almost the same moment as the callout. | Listening test |
+| 1.5 | Exits and trims are delivered as structured events | Not met | None. All 3,870 position messages lack a ticker, contract and `alertId`, and nothing links them to a trade. | Settled. See the [fallback](#fallback-for-exits). |
 | 1.6 | Nothing is lost after a disconnect or expired token | Unknown | Neither happened in the live run | Worker, with a forced disconnect |
+
+**Read past the first page.** A page holds 25 items, and the busiest 30 seconds had 35.
 
 ## 2. Structure
 
@@ -76,14 +92,42 @@ The field names and formats below are from the capture. **The example contract, 
 
 | # | We need | RelayDesk field | Status | Still open | Settled by |
 | --- | --- | --- | --- | --- | --- |
-| 2.1 | Ticker | `symbol`: `"ACME"` | Met | How often it is null on an entry | JSONL |
-| 2.2 | Strike, expiry, call or put | `contract`: `"ACME 2030-01-18 125 CALL"`; `direction`: `"call"` | Met | Share of entries that parse; puts, decimal strikes, multi-leg | JSONL |
-| 2.3 | Entry price | `alertPrice`: `"4.50"` (a string) | Met | How often it is missing (`alertPriceMissingReason` exists); what `alertPriceHigh` means | JSONL |
-| 2.4 | Side: Buy | `eventType`: `"entry"` | Met | In the live run, **Averages** came as messages, not as `entry`. If one ever arrives as `entry`, we would open a position we should not have. | JSONL, checked against the Caller's posts |
-| 2.5 | Side: Trim or Sell, and how much | None: text messages only | Not met | Same gap as 1.5 | JSONL |
-| 2.6 | Size | None seen | Unknown | Not a blocker: `Callout` allows no size, and an option with none is sized as `small` | JSONL |
-| 2.7 | Caller id | `signalId`, `signalName`: `"Example Alerts"` | Unknown | No Discord author id seen, and Following matches on that id. Needs a `signalId` to Caller mapping, and proof that one signal is one Caller. | JSONL |
-| 2.8 | Time posted | `occurredAt` | Unknown | Whether it is the Discord post time or RelayDesk's processing time | Longer run, compared with the Discord post time |
+| 2.1 | Ticker | `symbol`: `"ACME"` | Met | Missing only on the 633 entries with no contract | Settled |
+| 2.2 | Strike, expiry, call or put | `contract`: `"ACME 2030-01-18 125 CALL"`; `direction`: `"call"` | Met | 633 of 1,740 entries have no contract. They come from seven signals that never send one, so reject them. | Settled |
+| 2.3 | Entry price | `alertPrice`: `"4.50"` (a string) | Met | Missing on 5 of the 1,107 entries with a contract. The values fit an option premium. What `alertPriceHigh` means is unknown. | Settled for `alertPrice` |
+| 2.4 | Side: Buy | `eventType`: `"entry"` | Met | See 2.9 for Averages | Settled |
+| 2.5 | Side: Trim or Sell, and how much | None: text messages only | Not met | Most trims say "Sold X of Y". Whether X is a running total is unknown. If it is, selling X/Y each time sells too much. | A check of trim messages in the capture |
+| 2.6 | Size | None | Not met | Not a blocker: size comes from our own settings. Some signals carry a risk label in their name, and that is the only risk marker on an entry. | Settled |
+| 2.7 | Caller id | `signalId`, `signalName`: `"Example Alerts"` | Not met | One Caller can have up to three signals, with all of their messages under one of them. For 47% of matched exits, the entry was under a different `signalId`. Needs our own signal-to-Caller list. | Owner confirms the list |
+| 2.8 | Time posted | `occurredAt` | Unknown | Whether it is the Discord post time or RelayDesk's processing time | REST session, compared with the Discord post time |
+| 2.9 | Averages can be told apart from Buys | None | Unknown | 133 Averages came as messages. But Callers also entered the same contract again 103 times, and not all of those are explained. Safe rule: skip a second entry while the Caller's trade in that contract is open. | Checking the repeats against the Caller's posts |
+
+### Fallback for exits
+
+Copy a trim or exit from its text only when it does one of these:
+
+- names the full contract, and the Caller has an entry in it
+- names a ticker in which the Caller has exactly one open trade
+
+Send everything else to review.
+
+| Match for the 1,925 trims and exits | Share |
+| --- | --- |
+| Certain: full contract, with an entry from that Caller | 86.4% |
+| Likely: contract not fully named, one open trade fits | 4.4% |
+| Ambiguous: several open trades fit | 2.4% |
+| No captured entry fits | 6.4% |
+| Repeat of a trade already closed | 0.4% |
+
+It depends heavily on the Caller: automated cards almost always name the contract, and people writing in their own words rarely do.
+
+The fallback also needs these rules:
+
+- **Don't sell on automatic "Close or trim" price updates.** There are 1,707 of them, nearly as many as the real trims and exits. Most name a contract we could match, so matching alone won't stop them. This is issue E7 in the [October forensics report](../reports/2026-10-13-trading-forensics.md).
+- **Match by Caller, not by `signalId`** (2.7).
+- **Don't fall back to the Caller's newest trade.** It was the right one only 45% of the time.
+- **Make a second close do nothing.** 231 closing messages came within two minutes of another for the same contract.
+- **Don't filter on `reasonCode: management` alone.** Another 190 trims and exits have other codes.
 
 ## 3. Stability
 
@@ -91,11 +135,11 @@ Is there one permanent id per alert, so that nothing trades twice?
 
 | # | Question | Status | What we know | Settled by |
 | --- | --- | --- | --- | --- |
-| 3.1 | Every item has an id | Unknown | Every item checked so far has one: `signal:<uuid>` on entries, `source:production:source-message:<hash>` on messages | JSONL: count missing ids |
-| 3.2 | The id stays the same between reads | Met | The same items kept their ids across 79 polls | JSONL, for longer gaps |
-| 3.3 | One callout has exactly one entry id | Unknown | No two items shared an `alertId`: 7 checked in the live run, 1,744 in the capture. An edited or repeated post could still produce a second one. | JSONL: look for repeats of Caller, contract and time |
-| 3.4 | An item's content is final once it appears | Unknown | The live run's version did not record changes. In the capture, 350 ids came up more than once with no field changed, but those were mostly old items. | Longer run |
-| 3.5 | REST and WebSocket use the same id | Not met | Signal frames have no alert id, and nothing in them matches a REST id | Nothing more needed: not required if REST is the only source |
+| 3.1 | Every item has an id | Unknown | Every saved item has one, but the old script skipped items without an id, so the capture can't show any that lack it | Any new run that counts them |
+| 3.2 | The id stays the same between reads | Met | 350 ids were seen more than once, 325 of them about four hours apart | Settled |
+| 3.3 | One callout has exactly one entry id | Not met | 49 calls came twice within 20 seconds, from two feeds of the same Caller, each with its own `id` and `alertId`. Treating the same contract from the same Caller within 60 seconds as one call would catch them all. | Settled: needs that rule |
+| 3.4 | An item's content is final once it appears | Unknown | No field changed on the 350 repeated ids. The live run's version did not record changes. | REST session |
+| 3.5 | REST and WebSocket use the same id | Not met | Signal frames have no alert id, and nothing in them matches a REST id | Settled: match by reading REST after a frame |
 
 ## 4. Auth
 
@@ -103,8 +147,8 @@ Can a server stay signed in without a browser?
 
 | # | Question | Status | What we know | Settled by |
 | --- | --- | --- | --- | --- |
-| 4.1 | A refresh token can be exchanged for a new ID token | Met | Worked at 17:29 through `securetoken.googleapis.com`, valid for 3,600 seconds. An earlier attempt failed with `INVALID_REFRESH_TOKEN`. | Done once; repeat with the worker |
-| 4.2 | Refresh runs unattended | Unknown | The capture was still writing at 19:26, almost an hour after that token expired, so it probably refreshed itself. No log line confirms it. | `rth-listen.log` beside the JSONL, then the worker. The PR #27 listener can't show this: its token is pasted in by hand. |
+| 4.1 | A refresh token can be exchanged for a new ID token | Met | Worked at 17:29 through `securetoken.googleapis.com`, valid for 3,600 seconds. An earlier attempt failed with `INVALID_REFRESH_TOKEN`. | Settled |
+| 4.2 | Refresh runs unattended | Unknown | One renewal is confirmed. Repeated renewals over a full day are not, and neither is whether an open socket accepts a renewed login. | Listening test, which renews its own login |
 | 4.3 | How long the refresh token lasts, and what ends it | Unknown | Sign-out, password change and two-factor are untested | Worker, over several days |
 | 4.4 | WebSocket sign-in works outside a browser | Met | Signed in within a second and stayed connected for 39.7 minutes | Nothing more needed |
 
@@ -112,9 +156,9 @@ Can a server stay signed in without a browser?
 
 | # | Question | Status | What we know | Settled by |
 | --- | --- | --- | --- | --- |
-| 5.1 | Limit for signed-in REST calls | Unknown | A signed-out request returned `ratelimit-policy: 1000;w=900`, or 1,000 requests per 15 minutes. If the same applies signed in, a 30-second poll uses about 30 of them, plus any extra pages. The live run did not save these headers. | Longer run |
-| 5.2 | A full session with no `429` | Unknown | None in 40 minutes at a 30-second poll | Longer run |
-| 5.3 | WebSocket connection or message limits | Unknown | One connection held for 39.7 minutes | Only matters if we use the socket |
+| 5.1 | Limit for signed-in REST calls | Unknown | A signed-out request returned `ratelimit-policy: 1000;w=900`, or 1,000 requests per 15 minutes. If the same applies signed in, the [PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31) worker's 5-second check uses 18% of it. | REST session or worker |
+| 5.2 | A full session with no `429` | Unknown | None in 40 minutes at a 30-second poll. A 5-second check is untested. | Worker |
+| 5.3 | WebSocket connection or message limits | Unknown | One connection held for 39.7 minutes | Listening test |
 
 ## 6. Go / no-go
 
@@ -123,14 +167,19 @@ From the Phase 0 plan: if any of checks 1 to 3 fails, the new build is blocked o
 | Check | Needed for a go | Today | If it fails |
 | --- | --- | --- | --- |
 | 1. Coverage | Every posted entry reaches us within N on at least one transport | **Unknown.** Delay is met on REST; completeness is untested. | No-go. There is no second source for these callouts. |
-| 2. Structure, entries | Every entry either maps fully or is rejected with a reason; no Average is read as a Buy | **Unknown.** Both live entries were complete, but two is too few. | Read the message text (`messagePreview`, which RelayDesk can truncate), or skip those callouts |
-| 2. Structure, exits | Trims and Sells arrive in a form we can map | **Not met** | Own exits only: `exitMode: 'ladder'` plus Max Loss. This changes the product, so the owner decides. |
-| 3. Stability | One permanent id per callout | **Unknown.** Ids hold between reads; one id per callout is untested. | Build a key from `signalId`, `contract` and `occurredAt`, if those prove stable |
-| 4. Auth | Unattended refresh for a full session | **Unknown** | Manual sign-in; not suitable for 24/5 |
+| 2. Structure, entries | Every entry either maps fully or is rejected with a reason | **Met.** 1,102 map. The other 638 are rejected: 633 have no contract, 5 have no price. | Not needed |
+| 2. Structure, Averages | No Average is read as a Buy | **Unknown** | Skip a second entry while the Caller's trade in that contract is open |
+| 2. Structure, exits | Trims and Sells arrive in a form we can map | **Not met** | Read exits from text under the [rules above](#fallback-for-exits), which covers about 90%, and send the rest to review. Or use own exits only: `exitMode: 'ladder'` plus Max Loss. The owner decides. |
+| 3. Stability | One permanent id per callout | **Not met.** Ids are stable, but one call can arrive under two. | Treat the same contract from the same Caller within 60 seconds as one call |
+| 4. Auth | Unattended refresh for a full session | **Unknown.** One renewal is confirmed. | Manual sign-in; not suitable for 24/5 |
 | 5. Rate limits | A full session with no `429` | **Unknown.** None in 40 minutes. | Poll less often, still within N |
 | Terms of Service | Permission covers automated trading, other users' accounts and the community's callouts | **Met**, partly on the account holder's word. RelayDesk gave written permission to use its API. The account holder confirmed the three uses on Dec 29, but the message does not spell them out. | No-go for whatever it does not cover |
 
-**What a final verdict needs:** the capture analysis, a full session on REST compared with the posted callouts, a full worker session, and the owner's decision on exits if no structured ones turn up.
+**What a final verdict needs:**
+
+1. The Dec 30 listening test.
+2. A full REST session compared with the posted callouts. The listening test can't replace this.
+3. The owner's decision on exits: read them from text, or use only our own.
 
 ### Terms of Service
 
@@ -154,18 +203,26 @@ This section is not legal advice.
 
 Official access may come with different endpoints or a different sign-in from the ones described here. Keep the RelayDesk client easy to swap: hold its URLs, sign-in and response parsing apart from the code that builds a `Callout`. [PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31) keeps them in `activityClient.ts`, `auth.ts`, `signalSocket.ts` and `types.ts`.
 
-## The next run
+## Dec 30 listening test
 
-Use `listen-signals.mjs` from [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27) at commit `3659285` or later, not the old [`capture-api-endpoints.mjs`](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/fadc14228db895a72d2c60156659ba9b3aeaddf4/discord-test/relaydesk-capture/capture-api-endpoints.mjs).
+A full-day run of `listen-only.mjs` from [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27). It reads REST only at the start, after a WebSocket signal, after a reconnect, and once through the whole day at the end.
 
-The Dec 29 run used the listener's first commit, `894d6df`. Later commits record changed items and rate-limit headers, retry gaps in REST history, and fix the coverage totals and WebSocket delay. They have only run against a fake server so far.
+| It can show | It can't show |
+| --- | --- |
+| What share of entries the socket announces, with and without a bot | Whether RelayDesk has every callout posted in Discord |
+| Whether any exit or other message is announced | Whether regular polling stays under the rate limit |
+| How soon after a callout the announcement and the details arrive | How another account would behave |
+| Whether login renewal works all day | |
+
+If it misses entries or exits, the socket is only a prompt to read REST early, and exits depend on regular polling.
 
 ## Closing this out
 
-1. Finish the **JSONL** analysis. No new RelayDesk traffic is needed.
-2. Get the owner's decision on exits if the analysis finds no structured ones.
-3. Record one full regular session (14:30 to 21:00) with the listener, noting each posted callout and its time.
-4. Run the worker for a full session, including a forced disconnect and a token refresh.
-5. Replace each status here with the result, then make the verdict final.
+1. Run the listening test and update 1.2, 1.4, 4.2 and 5.3.
+2. Get the owner's decision on exits, and a confirmed list of which signals belong to which Caller.
+3. Check whether "Sold X of Y" is a running total.
+4. Run a full REST session (14:30 to 21:00) with a list of every posted callout and its time.
+5. Run the worker for a full session, including a forced disconnect.
+6. Make the verdict final.
 
 Never commit the JSONL, a HAR or a token. They hold account data and other people's messages.
