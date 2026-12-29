@@ -202,7 +202,7 @@ If the broker's position less its working sales is lower, the lower number count
 
 **So two quick updates never count the same contracts twice.** The trim's sale is saved before the lock is released, and the second update waits for that lock. With 10 contracts and 25%, the first saves a sale of 2. The second then counts 8, even if the first has not filled. If the first sale fails later, the second is not worked out again. The next update counts those 2 as left.
 
-**When the % is not a whole number of contracts**, whole contracts are sold, and the fraction is carried to that purchase's next trim, as own targets do today. **A trim never sells more than all but one.** If the share and the carried fraction, or a setting of 100%, would take the last contract too, the trim leaves it and drops the fraction. Without this, 3 contracts at 25% would never be trimmed.
+**When the % is not a whole number of contracts**, whole contracts are sold, and the fraction is carried to that purchase's next trim, as own targets do today. Otherwise 3 contracts at 25% would never be trimmed. **A trim never sells more than all but one.** If the share and the carried fraction, or a setting of 100%, would take the last contract too, the trim leaves it and drops the fraction.
 
 | Bought, at 25% | Sold by each update | Then |
 | --- | --- | --- |
