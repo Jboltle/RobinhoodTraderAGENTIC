@@ -55,14 +55,15 @@ describe('ping URLs', () => {
 describe('the stale threshold', () => {
   it.each([
     ['', 60],
+    ['5', 5],
     ['90', 90],
-    ['500', 500],
+    ['390', 390],
   ])('reads "%s" as %d minutes', (value, expected) => {
     vi.stubEnv('INGEST_STALE_AFTER_MINUTES', value);
     expect(ingestAlertSettings().staleAfterMs).toBe(minutes(expected));
   });
 
-  it.each(['0', '-5', 'soon', 'Infinity'])('falls back to the default for %s and says so', (value) => {
+  it.each(['0', '-5', 'soon', 'Infinity', '0.5', '391', '3600'])('falls back to the default for %s and says so', (value) => {
     vi.stubEnv('INGEST_STALE_AFTER_MINUTES', value);
     expect(ingestAlertSettings().staleAfterMs).toBe(minutes(60));
     expect(stderr).toContain('INGEST_STALE_AFTER_MINUTES');

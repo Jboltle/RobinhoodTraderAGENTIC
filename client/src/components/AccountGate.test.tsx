@@ -30,7 +30,17 @@ const pendingOn = (accountId: string): Decision => ({
   reason: `parked on ${accountId}`,
   ticker: 'QQQ',
   action: 'buy',
-  order: null,
+  order: {
+    symbol: 'NVDA',
+    side: 'buy',
+    assetType: 'equity',
+    quantity: 1,
+    orderType: 'market',
+    limitPrice: null,
+    option: null,
+    orderId: null,
+    status: null,
+  },
 })
 
 /** One request the page made: its path and the account it named, if any. */

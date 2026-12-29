@@ -620,11 +620,59 @@ describe('/api/settings', () => {
     expect(response.statusCode).toBe(400);
     expect(response.json()).toMatchObject({ error: 'invalid settings' });
   });
+
+  // Settings and the Callers page both save to this row. A save that does not
+  // mention Following must not stop (or restart) copying anyone.
+  it.each([{ followed: ['demon', 'bob'] }, { followed: null }, { followed: [] }])(
+    'PUT without followedCallerIds keeps the saved list ($followed)',
+    async ({ followed }) => {
+      await send('PUT', '/api/settings', { followedCallerIds: followed });
+
+      const put = await send('PUT', '/api/settings', { maxTradesPerDay: 2 });
+
+      const expected = { followedCallerIds: followed, maxTradesPerDay: 2 };
+      expect(put.json()).toMatchObject({ settings: expected });
+      expect((await get('/api/settings')).json()).toMatchObject({ settings: expected });
+    }
+  );
+
+  it('PUT /following writes the list and nothing else', async () => {
+    await send('PUT', '/api/settings', { maxTradesPerDay: 1, maxLossPct: 20 });
+
+    const put = await send('PUT', '/api/settings/following', { followedCallerIds: ['demon'] });
+
+    expect(put.statusCode).toBe(200);
+    const expected = { followedCallerIds: ['demon'], maxTradesPerDay: 1, maxLossPct: 20 };
+    expect(put.json()).toMatchObject({ settings: expected });
+    expect((await get('/api/settings')).json()).toMatchObject({ settings: expected });
+  });
+
+  it('PUT /following refuses a body without a list, and other settings', async () => {
+    await send('PUT', '/api/settings/following', { followedCallerIds: ['demon'] });
+    for (const body of [{}, { followedCallerIds: 'demon' }, { followedCallerIds: [], maxTradesPerDay: 9 }]) {
+      expect((await send('PUT', '/api/settings/following', body)).statusCode).toBe(400);
+    }
+    expect((await get('/api/settings')).json()).toMatchObject({ settings: { followedCallerIds: ['demon'] } });
+  });
 });
 
 // ---------------------------------------------------------------------------
 // Feed
 // ---------------------------------------------------------------------------
+
+/** Two trades waiting for approval, behind `newer` decisions made after them. */
+function seedWaitingBehind(newer: number): void {
+  const at = (minute: number): string => new Date(Date.UTC(2026, 6, 14, 14, minute)).toISOString();
+  for (const n of [1, 2]) {
+    harness.db.seedDecision(
+      ACCOUNT_ID,
+      decisionFixture(`waiting-${n}`, { at: at(n), kind: 'pending_approval', reason: `waiting ${n}` })
+    );
+  }
+  for (let n = 0; n < newer; n += 1) {
+    harness.db.seedDecision(ACCOUNT_ID, decisionFixture(`newer-${n}`, { at: at(10 + n), kind: 'risk_rejected' }));
+  }
+}
 
 describe('GET /api/decisions', () => {
   it('returns the caller\u2019s decisions newest-first', async () => {
@@ -649,6 +697,24 @@ describe('GET /api/decisions', () => {
 
   it('returns an empty feed for a user who has never traded', async () => {
     expect((await get('/api/decisions')).json()).toEqual({ decisions: [] });
+  });
+
+  it('always includes every trade waiting for approval, however old', async () => {
+    seedWaitingBehind(60);
+
+    const { decisions } = (await get('/api/decisions?limit=50')).json() as { decisions: Decision[] };
+
+    expect(decisions).toHaveLength(52);
+    expect(decisions.slice(-2).map((d) => d.messageId)).toEqual(['waiting-2', 'waiting-1']);
+  });
+
+  it('keeps showing an old waiting trade once it is answered, so its outcome is seen', async () => {
+    seedWaitingBehind(60);
+
+    await send('POST', '/api/trades/waiting-1/reject', {});
+
+    const { decisions } = (await get('/api/decisions')).json() as { decisions: Decision[] };
+    expect(decisions.find((d) => d.messageId === 'waiting-1')?.kind).toBe('rejected');
   });
 });
 
@@ -1589,6 +1655,31 @@ describe('GET /api/stream', () => {
     }
   }, 10_000);
 
+  it('sends every trade waiting for approval, however many decisions came after it', async () => {
+    seedWaitingBehind(60);
+    await harness.app.listen({ port: 0, host: '127.0.0.1' });
+    const { port } = harness.app.server.address() as { port: number };
+    const abort = new AbortController();
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/stream`, {
+        signal: abort.signal,
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      const reader = response.body!.getReader();
+      let buffer = '';
+      while (!/event: decisions\ndata: .*\n\n/.test(buffer)) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error('stream ended early');
+        buffer += new TextDecoder().decode(value);
+      }
+      expect(buffer).toContain('"reason":"waiting 1"');
+      expect(buffer).toContain('"reason":"waiting 2"');
+    } finally {
+      abort.abort();
+      await harness.app.close();
+    }
+  }, 10_000);
+
   describe('performance ticks', () => {
     // setInterval is faked once the server listens, so each test fires the
     // 10s performance timer and the 60s connection check by hand.
@@ -1641,7 +1732,8 @@ describe('GET /api/stream', () => {
         await stream.readUntil('"currentPrice":150');
         await stream.readUntil('event: decisions');
         expect(reads('getBrokerTokens')).toBe(1);
-        expect(reads('listDecisions')).toBe(2);
+        expect(reads('listDecisions')).toBe(1);
+        expect(reads('listDecisionsToShow')).toBe(1);
 
         for (const next of [151, 152, 153]) {
           await vi.advanceTimersByTimeAsync(TICK_MS);
@@ -1649,7 +1741,8 @@ describe('GET /api/stream', () => {
         }
         expect(markReads(harness.fakeBroker(ACCOUNT_ID), 'equity')).toHaveLength(4);
         expect(reads('getBrokerTokens')).toBe(1);
-        expect(reads('listDecisions')).toBe(2);
+        expect(reads('listDecisions')).toBe(1);
+        expect(reads('listDecisionsToShow')).toBe(1);
 
         // A logged decision pushes its snapshot now and re-reads both on the next tick.
         harness.db.seedDecision(ACCOUNT_ID, decisionFixture('live', { reason: 'live-push' }));
@@ -1658,7 +1751,8 @@ describe('GET /api/stream', () => {
         await vi.advanceTimersByTimeAsync(TICK_MS);
         await stream.readUntil('"currentPrice":154');
         expect(reads('getBrokerTokens')).toBe(2);
-        expect(reads('listDecisions')).toBe(4);
+        expect(reads('listDecisions')).toBe(2);
+        expect(reads('listDecisionsToShow')).toBe(2);
       } finally {
         await stream.close();
       }

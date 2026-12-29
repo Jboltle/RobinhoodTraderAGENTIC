@@ -325,7 +325,7 @@ Production configuration lives only in Railway variables; no `.env` file ships i
 
 | Service | Variables |
 | --- | --- |
-| trader + Listener | `SUPABASE_DB_URL`, `RH_TOKENS_VAULT_KEY`, `DISCORD_USER_TOKEN`, `DISCORD_ALLOWED_CHANNEL_IDS`, `DISCORD_ALLOWED_AUTHOR_IDS`, `DISCORD_RECAP_CHANNEL_IDS`, `JEV_API_KEY`, `LLM_MODEL`, `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`), `TRADE_EXECUTION_MODE`, `NODE_ENV=production`; optional `LOG_LEVEL`, `JEV_MODEL`, `DECISION_ENGINE`, `KEEP_ALIVE_URL`, `FILL_LOOKBACK_DAYS`, and `HEALTHCHECKS_INGEST_URL`, `HEALTHCHECKS_WORKER_URL`, `HEALTHCHECKS_NOTICE_URL`, `INGEST_STALE_AFTER_MINUTES` for the [ingest health alerts](docs/ops/ingest-health-alerts.md) |
+| trader + Listener | `SUPABASE_DB_URL`, `RH_TOKENS_VAULT_KEY`, `DISCORD_USER_TOKEN`, `DISCORD_ALLOWED_CHANNEL_IDS`, `DISCORD_ALLOWED_AUTHOR_IDS`, `DISCORD_RECAP_CHANNEL_IDS`, `JEV_API_KEY`, `LLM_MODEL`, `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`), `TRADE_EXECUTION_MODE`, `NODE_ENV=production`; optional `LOG_LEVEL`, `JEV_MODEL`, `DECISION_ENGINE`, `KEEP_ALIVE_URL`, `FILL_LOOKBACK_DAYS`. Leave the `HEALTHCHECKS_*` variables unset here: the [ingest health alerts](docs/ops/ingest-health-alerts.md) belong on `callout-trader` |
 | dashboard | `API_URL` only. It is read at runtime by `client/server.ts`; nothing is baked into the bundle, and no secret belongs on this service. |
 
 ### Accounts migration (production)
@@ -465,7 +465,7 @@ cd server && SUPABASE_DB_URL=postgresql://postgres@127.0.0.1:54342/staging TRADE
 
 ## Risk controls
 
-Per user, not per environment. Each user owns one row in `settings`, edited from the dashboard's Settings page; the defaults below live in `TradeSettingsSchema` ([`server/src/shared/types.ts`](server/src/shared/types.ts)) and are the only source. There is no env or file layer behind them.
+Per user, not per environment. Each user owns one row in `settings`, edited from the dashboard's Settings page (whom it follows can also be changed on the Callers page, so a settings save that leaves the followed list out keeps it); the defaults below live in `TradeSettingsSchema` ([`server/src/shared/types.ts`](server/src/shared/types.ts)) and are the only source. There is no env or file layer behind them.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |

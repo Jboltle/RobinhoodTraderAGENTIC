@@ -174,7 +174,7 @@ export function createFakeDb(): FakeDb {
   /** Accounts whose row cannot be read (corruptAccount). */
   const unreadable = new Set<string>();
   const settings = new Map<string, ResolvedTradeSettings>();
-  const trades: Array<{ accountId: string; decision: Decision }> = [];
+  const trades: Array<{ accountId: string; decision: Decision; approvedAt?: string }> = [];
   const brokerTokens = new Map<string, PersistedState>();
   /** Accounts with disconnected_at set: disconnected here, or found gone by a sync. */
   const disconnected = new Set<string>();
@@ -204,12 +204,15 @@ export function createFakeDb(): FakeDb {
     accountId: string,
     messageId: string,
     from: (decision: Decision) => boolean,
-    { kind, code, reason, order }: ApprovalOutcome
+    { kind, code, reason, order, approvedAt }: ApprovalOutcome
   ): boolean => {
     const row = trades.find(
       (r) => r.accountId === accountId && r.decision.messageId === messageId && from(r.decision)
     );
-    if (row) row.decision = { ...row.decision, kind, code, reason, order };
+    if (row) {
+      row.decision = { ...row.decision, kind, code, reason, order };
+      row.approvedAt = approvedAt;
+    }
     return row !== undefined;
   };
 
@@ -344,13 +347,31 @@ export function createFakeDb(): FakeDb {
       return record('getSettings', accountId, settings.get(accountId) ?? TradeSettingsSchema.parse({}));
     },
     async saveSettings(accountId, value) {
-      const parsed = TradeSettingsSchema.parse(value);
+      const saved = settings.get(accountId) ?? TradeSettingsSchema.parse({});
+      const parsed = TradeSettingsSchema.parse({ followedCallerIds: saved.followedCallerIds, ...value });
       settings.set(accountId, parsed);
       return record('saveSettings', accountId, parsed);
+    },
+    async saveFollowing(accountId, followedCallerIds) {
+      const saved = settings.get(accountId) ?? TradeSettingsSchema.parse({});
+      const updated = { ...saved, followedCallerIds };
+      settings.set(accountId, updated);
+      return record('saveFollowing', accountId, updated);
     },
     async listDecisions(accountId, limit) {
       const newestFirst = [...decisionsFor(accountId)].sort((a, b) => b.at.localeCompare(a.at));
       return record('listDecisions', accountId, newestFirst.slice(0, limit));
+    },
+    async listDecisionsToShow(accountId, limit) {
+      const own = trades.filter((r) => r.accountId === accountId);
+      const waiting = own.filter((r) => r.decision.kind === 'pending_approval');
+      const shownFrom = (r: (typeof own)[number]): string => r.approvedAt ?? r.decision.at;
+      const latest = own
+        .filter((r) => r.decision.kind !== 'pending_approval')
+        .sort((a, b) => shownFrom(b).localeCompare(shownFrom(a)))
+        .slice(0, limit);
+      const shown = [...waiting, ...latest].map((r) => r.decision);
+      return record('listDecisionsToShow', accountId, shown.sort((a, b) => b.at.localeCompare(a.at)));
     },
     async listOpenOptionLots(accountId) {
       return record('listOpenOptionLots', accountId, openOptionLots(lotRows(accountId)));

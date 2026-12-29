@@ -7,7 +7,15 @@ import {
 import { useQuery } from '@tanstack/react-query'
 import { TanStackRouterDevtoolsPanel } from '@tanstack/react-router-devtools'
 import { TanStackDevtools } from '@tanstack/react-devtools'
-import { CalendarDays, ChartColumn, LayoutDashboard, Search, Settings } from 'lucide-react'
+import {
+  Activity,
+  CalendarDays,
+  ChartColumn,
+  LayoutDashboard,
+  Search,
+  Settings,
+  Users,
+} from 'lucide-react'
 
 import TanStackQueryDevtools from '../integrations/tanstack-query/devtools'
 
@@ -63,6 +71,15 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
 
 const navLinkClass =
   'flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-ink-400 transition-colors hover:bg-ink-700/60 hover:text-white [&.active]:bg-brand/8 [&.active]:text-brand'
+
+const NAV_ITEMS = [
+  { to: '/', label: 'Dashboard', shortLabel: 'Dashboard', Icon: LayoutDashboard },
+  { to: '/activity', label: 'Activity', shortLabel: 'Activity', Icon: Activity },
+  { to: '/callers', label: 'Callers', shortLabel: 'Callers', Icon: Users },
+  { to: '/recaps', label: 'Recaps', shortLabel: 'Recaps', Icon: CalendarDays },
+  { to: '/performance', label: 'Performance & Metrix', shortLabel: 'Performance', Icon: ChartColumn },
+  { to: '/settings', label: 'Settings', shortLabel: 'Settings', Icon: Settings },
+] as const
 
 function RootDocument({ children }: { children: React.ReactNode }) {
   return (
@@ -140,22 +157,12 @@ function SideNav() {
       </div>
 
       <nav className="flex flex-col gap-1">
-        <Link to="/" className={navLinkClass}>
-          <LayoutDashboard className="size-4" />
-          Dashboard
-        </Link>
-        <Link to="/recaps" className={navLinkClass}>
-          <CalendarDays className="size-4" />
-          Recaps
-        </Link>
-        <Link to="/performance" className={navLinkClass}>
-          <ChartColumn className="size-4" />
-          Performance &amp; Metrix
-        </Link>
-        <Link to="/settings" className={navLinkClass}>
-          <Settings className="size-4" />
-          Settings
-        </Link>
+        {NAV_ITEMS.map(({ to, label, Icon }) => (
+          <Link key={to} to={to} className={navLinkClass}>
+            <Icon className="size-4" />
+            {label}
+          </Link>
+        ))}
       </nav>
 
       <div className="mt-auto">
@@ -213,25 +220,18 @@ function TopHeader() {
       <span className="text-sm font-medium text-ink-400 md:hidden">
         RH TRADER
       </span>
-      {/* At phone width the four links are wider than the header, so they
+      {/* At phone width the links are wider than the header, so they
           scroll inside the nav and the account menu stays on screen. The
           padding (cancelled by the margin) keeps a link's focus outline from
           being clipped by the scroll box.
           ponytail: the last links need a sideways swipe there. Upgrade path:
           a phone-sized nav of its own (icons, or a bar under the header). */}
       <nav className="flex gap-1 max-sm:-m-1 max-sm:min-w-0 max-sm:overflow-x-auto max-sm:p-1 max-sm:[scrollbar-width:none] md:hidden">
-        <Link to="/" className={navLinkClass}>
-          Dashboard
-        </Link>
-        <Link to="/recaps" className={navLinkClass}>
-          Recaps
-        </Link>
-        <Link to="/performance" className={navLinkClass}>
-          Performance
-        </Link>
-        <Link to="/settings" className={navLinkClass}>
-          Settings
-        </Link>
+        {NAV_ITEMS.map(({ to, shortLabel }) => (
+          <Link key={to} to={to} className={navLinkClass}>
+            {shortLabel}
+          </Link>
+        ))}
       </nav>
       <label className="ml-auto flex w-64 items-center gap-2 rounded-lg border border-ink-600 bg-ink-700 px-3 py-2 focus-within:border-brand max-sm:hidden">
         <Search className="size-4 shrink-0 text-ink-400" />
