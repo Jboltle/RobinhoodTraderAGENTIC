@@ -4,7 +4,7 @@ Prepared 2026-12-29. Field reference for the RelayDesk ingest worker and its map
 
 ## 1. Bottom line
 
-1. **Most entries can be mapped, but not all.** Of 1,740 entries, 1,102 (63%) carry `symbol`, `contract`, `direction` and `alertPrice`. The other 638 have no price, and 633 of those have no contract either.
+1. **Most entries can be mapped, but not all.** Of 1,740 entries, 1,102 (63%) carry `symbol`, `contract`, `direction` and `alertPrice`. Of the other 638, 633 come from seven signals that never send a contract. Among signals that do name contracts, 1,102 of 1,107 entries can be mapped.
 2. **There are no structured exits.** No exit or trim `eventType` exists in the data. Messages about an existing position arrive as `source_message` items with `symbol`, `contract` and `alertId` all `null`, so the only trade detail is in the message text. A mapper built on the structured fields can open positions but not close them.
 3. **Nothing marks an Average.** One could arrive looking like an ordinary entry (section 5).
 4. **The WebSocket can't replace `/api/activity`.** Its signal frames have no contract, price, Caller or alert id.
@@ -60,7 +60,7 @@ Items come newest first, 25 to a page. A typical full weekday has about 236 item
 | `eventType` | string | live | `entry`, `source_message`, `unknown` (see 3.3) |
 | `occurredAt` | string | live | ISO 8601, UTC, milliseconds. Whether it is the Discord post time or RelayDesk's receive time is TBD |
 | `signalId` | string | live | UUID of the RelayDesk signal, our nearest thing to a Caller id. No Discord author id was seen |
-| `signalName` | string | live | Display name |
+| `signalName` | string | live | Display name. Some end in `— High Risk` (441 entries) or `— Speculative` (85). It is the only risk label on an entry |
 | `sourceId` | string or null | live | UUID on `source_observation`, `null` on `signal` |
 | `symbol` | string or null | live | Underlying ticker. `null` on 633 entries and every `source_observation` |
 | `contract` | string or null | live | `null` on the same items as `symbol`. See 3.5 |
@@ -80,14 +80,14 @@ Items come newest first, 25 to a page. A typical full weekday has about 236 item
 | --- | --- | --- | --- |
 | `recordScope` | string | live | `versioned`. Absent on `unknown` items |
 | `direction` | string or null | live | `call` or `put`, always matching `contract`. `null` when there is no contract |
-| `alertPrice` | string or null | live | Decimal as a **string**, such as `"1.25"`. Fits the option premium: 1,095 prices in the first capture run from 0.01 to 33.75, with a median of 0.62 and none above a quarter of the strike |
+| `alertPrice` | string or null | live | Decimal as a **string**, such as `"1.25"`. Fits the option premium: across 1,095 prices in the first capture, none equals the strike and none is above a quarter of it |
 | `alertPriceSource` | string or null | live | `stated_entry`, or `null` when there is no price |
 | `alertPriceHigh` | string or null | live | A string on 5 entries. Probably the top of a stated price range (inferred) |
 | `alertPriceMissingReason` | string or null | live | `not_in_alert` on all 638 entries without a price |
 
 These keys are absent, not `null`, on `source_observation` items.
 
-**Entries without a contract.** On 633 entries `symbol`, `contract`, `direction` and `alertPrice` are all `null`. Why is TBD. Another 5 have a contract but no price.
+**Entries without a contract.** On 633 entries `symbol`, `contract`, `direction` and `alertPrice` are all `null`. All of them come from seven signals that never send a contract; no other signal sends a single one. RelayDesk bots have their own symbol and strike settings, so these signals probably say only when to trade and leave the contract to the bot (inferred). Another 5 entries have a contract but no price.
 
 **`unknown` items.** All 11 have a symbol, a contract and an `alertId`, but no direction or price, with `state: "needs_correction"`. Don't trade them.
 
@@ -247,8 +247,8 @@ Target: `CalloutSchema` in [`server/src/shared/types.ts`](../../server/src/share
 | Caller | `signalId` | Partial. That one signal is one Caller is not proven. Existing Following settings hold Discord author ids, so they need a mapping |
 | Staleness check | `occurredAt` | Ready, subject to its meaning (3.2) |
 | `isAddition` | No such field | **Risk.** An Average must never be copied, and nothing separates one from a new entry. In the first capture, 48 of 1,052 signal and contract pairs had more than one entry, typically about 15 hours apart |
-| `isLotto`, `positionSize`, `sizeHint` | No such field confirmed | TBD. `allowLottoTrades` cannot be enforced without the label |
-| `action: "sell"`, `exitPortion` | No structured source | **Gap.** Only `messagePreview` could supply them. How often it names the trade and the amount is TBD |
+| `isLotto`, `positionSize`, `sizeHint` | No such field, and entries carry no Caller text to read them from | **Gap.** The only hint is the risk suffix on `signalName` (3.2). What it means, and whether it matches a lotto, is TBD, so `allowLottoTrades` cannot be enforced yet |
+| `action: "sell"`, `exitPortion` | No structured source | **Gap.** Only `messagePreview` could supply them. Most messages about an existing position do name the full contract, but many are automatic price updates, not exits. How many are safe to copy is TBD |
 
 **The same call can arrive twice.** Some signals are near copies of another. Within 60 seconds, 50 pairs of entries from different signals had the same contract, usually at the same price and 7 to 20 seconds apart. Each copy has its own `id` and `alertId`, so de-duplicating by id does not catch them. Following both signals would trade the call twice.
 
@@ -375,8 +375,8 @@ Do not use the tooling on PR #16 for this:
 
 1. How often does a message about an existing position name the trade and say how much to sell? This decides whether exits can be copied from text.
 2. Does an Average ever arrive as an entry?
-3. Why do 633 entries have no contract?
-4. Do entries or nearby messages state a trade size, or mark a lotto?
+3. What do the seven signals without contracts represent, and does any RelayDesk response say which contract to use?
+4. What do the `High Risk` and `Speculative` suffixes mean, and do they match what the Caller calls a lotto?
 5. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
 6. Do socket signal frames cover only alerts with a bot connected?
 7. What does `/api/signals/{id}/history` return? The path itself is inferred, and no body has been recorded.
