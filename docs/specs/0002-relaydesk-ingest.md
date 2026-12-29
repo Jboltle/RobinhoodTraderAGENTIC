@@ -53,7 +53,7 @@ _Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
 17. As the operator, I want ingest to run 24/5 on Railway and refresh its own Firebase token, so that it needs neither a headless browser nor an hourly login.
 18. As the operator, I want an alert when ingest stops, so that a silent failure doesn't cost a session.
 19. As the operator, I want the raw JSON kept long enough to diagnose and replay when RelayDesk changes its shape.
-20. As a trader who copies exits, I want to set how much each trim sells, so that a Caller's updates take profit at my pace.
+20. As a trader who copies exits, I want to set how much each trim sells, so that a Caller's trims and updates take profit at my pace.
 21. As a trader, I want following a Caller to cover every risk feed they post on, so that I miss neither their trades nor their exits.
 
 ## Implementation Decisions
@@ -114,9 +114,9 @@ For the rules in this spec it also has:
 - **Saved exit rules** (`trades.exit_rules`), **`settings_copies`** and `settings_version` on `accounts`, all defined in spec 0003. See [Which exit rules apply](#which-exit-rules-apply).
 - **`buy_unpriced_callouts` and `slippage_pct`** on `accounts`, and the checks that keep an unbounded buy out of the database. See [Entries with no price](#entries-with-no-price).
 
-Not in it yet: `caller_signals`, and `signal_id` on each event, because `raw` can be cleared while a purchase is still held; `close_or_trim_pct` on `accounts` and `caller_settings`, with no default; one [trim record](#how-much-a-trim-sells) per message and purchase (`caller_trims`); `entry_pct` with no default, in place of the small, medium and full columns; and marks on `trades` for a sale that [seems never to have arrived](#a-sale-that-seems-never-to-have-arrived) and a buy that is [not found yet](#a-buy-that-arrives-late-proposal).
+Not in it yet: `caller_signals`, and `signal_id` on each event, because `raw` can be cleared while a purchase is still held; `close_or_trim_pct` on `accounts` and `caller_settings`, with no default; the X and Y of a ["Sold X of Y" card](#sold-x-of-y-is-a-running-total) on its event (`sold_count`, `position_count`), for the same reason; one [trim record](#how-much-a-trim-sells) per message and purchase (`caller_trims`); `entry_pct` with no default, in place of the small, medium and full columns; and marks on `trades` for a sale that [seems never to have arrived](#a-sale-that-seems-never-to-have-arrived) and a buy that is [not found yet](#a-buy-that-arrives-late-proposal).
 
-**Retention (proposed).** `raw` holds Callers' own words. Keep it 90 days for events that no trade or open notice refers to, then delete those events. Events behind a trade stay, but their `raw` can be cleared, as when permission ends. List queries never select `raw`.
+**Retention (proposed).** `raw` holds Callers' own words. Keep it 90 days for events that no trade or open notice refers to, then delete those events. A "Sold X of Y" event stays while the Caller's trade is open. Events behind a trade stay, but their `raw` can be cleared, as when permission ends. List queries never select `raw`.
 
 ### Judging an event
 
@@ -128,6 +128,7 @@ The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), 
 | Anything from a [test feed](#callers-and-their-feeds) | `not_callout` | |
 | Message that announces a full exit or a trim, [matched with certainty](#exits-from-messages) | `callout`, a Sell or a Trim | |
 | Message that may announce one, but is unclear or not matched | `failed` | `exit_unmatched` |
+| A "Sold X of Y" card that [repeats a total already counted](#sold-x-of-y-is-a-running-total) | `not_callout` | |
 | Any other message: an Average, a price update that suggests no sale, commentary | `not_callout` | |
 | Any other non-entry | `failed` | `unsupported_event` |
 | Entry not labelled the way observed entries are | `failed` | `unrecognized_entry` |
@@ -141,7 +142,7 @@ The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), 
 - **Age is the current time minus RelayDesk's `occurredAt`**, never capture time or "this row is new to us". The feed can return old alerts, so a row stored a second ago may be hours old. An event whose time can't be read, or lies more than a minute in the future, is `failed`: its age is unknown, so it never trades.
 - **If the verdict can't be saved, nothing trades.** Today the failed write is logged and the trade goes ahead, and the event is then picked up and traded again. Every `failed` or `missed` verdict carries a reason, and `failed` a code, because the database refuses it otherwise. An event whose verdict keeps failing alerts the operator and does not stop the events after it.
 - **Judging makes no broker calls.** Today's price check runs before any account starts and can hold up every later callout. It moves into each account's own work.
-- **The mapper reads a message, and judging matches it.** Which of the Caller's trades are open is looked up in our database, in the same transaction as the verdict. The verdict then names the contract, so every account sells the same one. A Caller's own trim carries its share. A "Close or trim" update carries none, only that each account's own % applies.
+- **The mapper reads a message, and judging matches it.** Which of the Caller's trades are open is looked up in our database, in the same transaction as the verdict. The verdict then names the contract, so every account sells the same one. A Trim carries no amount, only that each account's own % applies. The mapper also returns the X and Y of a "Sold X of Y" card, which judging compares with the earlier ones.
 - **#21 reads no messages yet.** It returns `management_message` for all of them.
 
 ### Exits from messages
@@ -152,14 +153,32 @@ RelayDesk sends no structured exits. Trims and exits come as messages with text 
 
 | Message | Read as | What it sells, for purchases that copy exits |
 | --- | --- | --- |
-| "Fully out", "sold all", "position closed", "Sold 10 of 10" | Sell | Everything still open |
+| "Fully out", "SOLD ALL", "position closed", or "Sold X of Y" with X equal to Y, such as "Sold 10 of 10" | Sell | Everything still open |
 | An automatic "Close or trim" price update, such as "+25%, close or trim" | Trim | The user's trim % |
-| The Caller's own trim, such as "Sold 2 of 10" or "trimming here" | Trim | The share it states, here 20%, of what is left. Half of what is left if it states none, as today. |
+| The Caller's own trim, such as "Sold 2 of 10" or "trimming here" | Trim | The user's trim %, the same as an update. The numbers in it are not used as a size. |
 | Conditional, negated or contradictory, or cut off by RelayDesk | Unclear | Nothing; flagged |
 
-A message that says both is a Sell. **One thing must be known before this is built:** whether "Sold 2 of 10" is that sale or the total so far. If it is a total, each trim must sell only the difference from the last one, or later trims sell too much. Prices and stops in the text are not used, such as "set SL to breakeven": the user's own close settings do that. The sale is a market order, as today.
+A message that says both is a Sell. Prices and stops in the text are not used, such as "set SL to breakeven": the user's own close settings do that. The sale is a market order, as today.
 
-**Which trade it means**
+#### "Sold X of Y" is a running total
+
+X is everything the Caller has sold of that trade so far, not the latest sale. In the capture, 896 of 929 cards that follow another for the same contract repeat Y with a higher X. So X and Y never set how much the user sells. They decide only **whether the Caller sold something new**:
+
+| The card, against the highest X and Y so far | Result |
+| --- | --- |
+| X equals Y | Sell, always |
+| X is higher; the first card counts from 0 | One trim, also when X rose by several sales at once |
+| **X is the same**, also when Y grew | **Nothing.** The Caller sold nothing new. The verdict is `not_callout`, and Activity says "Already counted: the Caller sold nothing new." |
+| X or Y went down, or X is above Y | Flagged, as `exit_unmatched`. It doesn't change the highest X and Y. |
+
+Of the other 33 follow-up cards, X was the same on 15, Y had grown on 12, and X or Y had gone down on 6.
+
+- **Cards are compared per Caller and contract**, across their feeds, and only since that trade opened. After a Sell, a new entry starts again from nothing.
+- **They are compared in the order they were posted.** A card posted before one that was already judged trims nothing. It can still close, if X equals Y.
+- **It is decided once, with the verdict**, so every account gets the same answer. A repeat makes no trim record and changes no carried fraction.
+- **A trim without numbers, such as "trimming here", always trims**, because nothing shows that it is a repeat. So does each new "Close or trim" update.
+
+#### Which trade it means
 
 | The message names | Result |
 | --- | --- |
@@ -183,10 +202,9 @@ Of the 1,925 captured trims and exits, 86% name a contract the Caller had entere
 
 ### How much a trim sells
 
-**Every "Close or trim" update trims the user's % of what is left, also when it repeats** (owner's decision, 2026-12-29). So trims get smaller, and **at least one contract stays** until the Caller is fully out, one of the user's own exits or Max Loss fires, or the user closes it. They are automatic price updates, up to 53 for one contract, and the owner chose this knowing that.
+**Every trim sells the user's % of what is left** (owner's decision, 2026-12-29). That holds for each "Close or trim" update, and for each time the Caller sells part of their own. So trims get smaller, and **at least one contract stays** until the Caller is fully out, one of the user's own exits or Max Loss fires, or the user closes it. The updates are automatic, up to 53 for one contract, and the owner chose this knowing that.
 
-- **The setting is `closeOrTrimPct`**, above 0 and at most 100, per broker account and, if the user wants, per Caller. **It has no default.** Without it an account can't use the Caller's exits or both: trading can't be turned on, and a buy is refused as `close_or_trim_required`. If it is missing all the same when an update comes, the update is flagged. A Sell and the Caller's own trims don't need it.
-- **The Caller's own trims follow the rest of this section too**, with their own share in place of the user's %.
+- **The setting is `closeOrTrimPct`**, above 0 and at most 100, per broker account and, if the user wants, per Caller. **It has no default.** Without it an account can't use the Caller's exits or both: trading can't be turned on, and a buy is refused as `close_or_trim_required`. If it is missing all the same when a trim comes, the trim is flagged. A Sell doesn't need it.
 - **A purchase with one contract left is never trimmed**, so one that bought a single contract never is.
 
 **What is left** is worked out for each purchase, after [locking it](#selling-without-selling-twice). It is what the buy has filled so far, less every contract that a saved sale has sold or may still sell:
@@ -196,15 +214,15 @@ Of the 1,925 captured trims and exits, 86% name a contract the Caller had entere
 | Being sent, working, or with an unknown answer, whoever started it | Gone, from the moment the sale is saved, before the broker answers |
 | Filled | Gone |
 | Ended without filling completely | What filled is gone. The rest is left again, for later trims. |
-| Waiting for approval, never sent | Still left. [Waiting updates](#updates-that-wait-for-approval) are counted one after another. |
+| Waiting for approval, never sent | Still left. [Waiting trims](#trims-that-wait-for-approval) are counted one after another. |
 
 If the broker's position less its working sales is lower, the lower number counts.
 
-**So two quick updates never count the same contracts twice.** The trim's sale is saved before the lock is released, and the second update waits for that lock. With 10 contracts and 25%, the first saves a sale of 2. The second then counts 8, even if the first has not filled. If the first sale fails later, the second is not worked out again. The next update counts those 2 as left.
+**So two quick trims never count the same contracts twice.** The first one's sale is saved before the lock is released, and the second waits for that lock. With 10 contracts and 25%, the first saves a sale of 2. The second then counts 8, even if the first has not filled. If the first sale fails later, the second is not worked out again. The next trim counts those 2 as left.
 
 **When the % is not a whole number of contracts**, whole contracts are sold, and the fraction is carried to that purchase's next trim, as own targets do today. Otherwise 3 contracts at 25% would never be trimmed. **A trim never sells more than all but one.** If the share and the carried fraction, or a setting of 100%, would take the last contract too, the trim leaves it and drops the fraction.
 
-| Bought, at 25% | Sold by each update | Then |
+| Bought, at 25% | Sold by each trim | Then |
 | --- | --- | --- |
 | 10 | 2, 2, 2, 1, 0, 1, 1 | 1 stays |
 | 2 | 0, 1 | 1 stays |
@@ -217,7 +235,7 @@ Activity says "Too small to trim: half a contract is kept for the next one." or 
 - One item is stored once, by its `id`, and gives each account one work row and one trade.
 - **Each trim saves one record per message and purchase**, with its share, the contracts sold, the fraction kept and the sale it belongs to. It is unique, and is saved in the same transaction as the sale, also when nothing is sold. A restart finds it and does nothing more.
 - An order with an unknown answer keeps its order id, by the [usual rules](#a-sale-that-seems-never-to-have-arrived).
-- **Proposed:** two items with different ids are one message when the Caller, the text and `occurredAt` are all the same. The second is `not_callout`. The same text at another time is a new update, and trims.
+- **Proposed:** two items with different ids are one message when the Caller, the text and `occurredAt` are all the same. The second is `not_callout`. The same text at another time is a new message. It trims, unless it is a "Sold X of Y" card with the same X.
 
 **Beside the other exits.** The [rules for several exits](#when-several-exits-fire-at-once) apply. For trims that means:
 
@@ -233,21 +251,19 @@ Activity says "Too small to trim: half a contract is kept for the next one." or 
 | Another closing message seconds later | Nothing is left, so it does nothing. |
 
 - **Several purchases of one contract** from that Caller, from any feed, are each trimmed by their own % and keep their own fraction. They go out as one sale. **Proposed:** each keeps its last contract, so two purchases keep two.
-- **If the broker refuses a trim,** it is over and the user is told. The next update trims its own share, not the refused one as well.
+- **If the broker refuses a trim,** it is over and the user is told. The next trim sells its own share, not the refused one as well.
 
-#### Updates that wait for approval
+#### Trims that wait for approval
 
-An update waits when it is late, when the market is closed, and always on an account that asks first. **A purchase then has at most one waiting sale from "Close or trim" updates.** Otherwise one trade could put dozens under Needs attention.
+A trim waits when it is late, when the market is closed, and always on an account that asks first. **A purchase then has at most one waiting sale from copied trims**, "Close or trim" updates and the Caller's own together. Otherwise one trade could put dozens under Needs attention.
 
-- **A newer update replaces the waiting sale and asks for both shares.** They are worked out one after the other, as if the first had already sold. With 10 contracts and 25%, the first asks for 2. The second replaces it and asks for 4: 2 of 10, then 2 of 8. Simply adding 25% of 10 twice would count the same contracts twice.
-- **The old row ends** as `rejected` with code `replaced`, and its updates move to the new sale. Both happen in one transaction, after locking the purchases.
-- **On approval it is worked out again**, update by update, from what is left then. The last contract stays. The number can go down, but never above what the user saw.
-- **Approving at the moment a newer update arrives is safe.** Whichever gets the lock first wins. If the approval does, its contracts are gone, and the newer update asks only for its own share. If the update does, the approval of the old row is refused, and the user sees the new number.
-- **Rejecting it drops all of its updates**, and leaves the carried fraction as it was. The next update starts a new one.
+- **A newer trim replaces the waiting sale and asks for both shares.** They are worked out one after the other, as if the first had already sold. With 10 contracts and 25%, the first asks for 2. The second replaces it and asks for 4: 2 of 10, then 2 of 8. Simply adding 25% of 10 twice would count the same contracts twice.
+- **The old row ends** as `rejected` with code `replaced`, and its trims move to the new sale. Both happen in one transaction, after locking the purchases.
+- **On approval it is worked out again**, trim by trim, from what is left then. The last contract stays. The number can go down, but never above what the user saw.
+- **Approving at the moment a newer trim arrives is safe.** Whichever gets the lock first wins. If the approval does, its contracts are gone, and the newer trim asks only for its own share. If the trim does, the approval of the old row is refused, and the user sees the new number.
+- **Rejecting it drops all of its trims**, and leaves the carried fraction as it was. The next trim starts a new one.
 - **A Sell ends it.** So does a purchase with only one contract left.
-- Once it has been sent, it is no longer waiting, also when its outcome is unknown. A newer update then starts a waiting sale of its own, from what is left.
-
-The Caller's own trims are not merged, because each was a decision of the Caller. Each has its own waiting sale, worked out when it is approved.
+- Once it has been sent, it is no longer waiting, also when its outcome is unknown. A newer trim then starts a waiting sale of its own, from what is left.
 
 ### If a stock alert arrives
 
@@ -738,8 +754,9 @@ Without test 6 they can cost at most $50.01.
 - **Mapper seam**: one test per row of the judging table. A priced entry gives the expected limit buy; an entry with a null or absent price gives a `callout` marked `unpriced` (`missing_price` until the switch), and an unreadable one gives `invalid_alert`; unknown extra fields are tolerated.
 - **Ingest seam**: the same item read twice gives one event. A signal frame causes a read at once and stores nothing itself. After an outage longer than 24 hours, either every event since the last one stored is read, or a gap row is saved, the operator is alerted and holders get a notice. A crash between the gap and the events after it loses neither. An alert that is hours old but new to us is never bought.
 - **Exits from messages**: one test per row of both tables. A full contract sells across the Caller's feeds. A ticker sells only with one open trade of the Caller, also when the account holds one and the Caller has two. A gap, an event without a verdict, an unreadable entry in that ticker, a contradicting strike and a cut-off message are each flagged and sell nothing. An exit doesn't reach a purchase called after it.
-- **Trims**: At 25%, 10 contracts sell 2, 2, 2, 1, 0, 1, 1 and then nothing more, and 2 sell 0, 1. The last contract is sold only by a Sell, an own exit, Max Loss or the user. Two updates at the same moment, also in two traders, sell 2 and 2 of 10 while the first sale is being sent, working or unanswered. If the first ends unfilled, the third update counts its contracts again. At 100%, 10 contracts sell 9. A carried fraction never sells the last one.
-- **Waiting updates**: on an account that asks first, ten updates on one purchase leave one waiting sale. Two updates on 10 contracts at 25% ask for 4, not 5. Approve the first while the second arrives, in both orders: never more than 4 are sold in total. A rejected one sells nothing and changes no later number. Two updates with the same text at different times each trim. The same item read twice, a restart at any point, and a copy with another id trim once. A purchase that sold nothing still has its record. Without a %, trading can't be turned on, a buy is refused as `close_or_trim_required` and an update is flagged, but a Sell still closes.
+- **Trims**: "Sold 2 of 10", "trimming here" and a "Close or trim" update each sell the user's %. At 25%, 10 contracts sell 2, 2, 2, 1, 0, 1, 1 and then nothing more, and 2 sell 0, 1. The last contract is sold only by a Sell, an own exit, Max Loss or the user. Two updates at the same moment, also in two traders, sell 2 and 2 of 10 while the first sale is being sent, working or unanswered. If the first ends unfilled, the third update counts its contracts again. At 100%, 10 contracts sell 9. A carried fraction never sells the last one.
+- **"Sold X of Y"**: one test per row of that table. "Sold 3 of 15", "6 of 15", "6 of 15", "9 of 15" and "15 of 15" give three trims, nothing for the repeat, and a Sell. "6 of 20" after "6 of 15" sells nothing. A card that arrives after a later one trims nothing. A new entry after a Sell starts again.
+- **Waiting trims**: on an account that asks first, ten trims on one purchase, updates and the Caller's own mixed, leave one waiting sale. Two updates on 10 contracts at 25% ask for 4, not 5. Approve the first while the second arrives, in both orders: never more than 4 are sold in total. A rejected one sells nothing and changes no later number. Two updates with the same text at different times each trim. The same item read twice, a restart at any point, and a copy with another id trim once. A purchase that sold nothing still has its record. Without a %, trading can't be turned on, a buy is refused as `close_or_trim_required` and any trim is flagged, but a Sell still closes.
 - **Trims beside other exits**: one test per row of that table, and 53 updates with targets, a stop and Max Loss running. The account never sells more than it holds.
 - **Feeds**: following a Caller buys from each of their risk feeds, also a new one, and never from a test feed, which has no Caller. Moving a feed changes the Caller everywhere, or nowhere.
 - **Partly filled buy**: 1 of 3 is filled and sold, and the user has unfollowed the Caller. A Sell still reaches the account, and what fills later is cancelled or sold.
