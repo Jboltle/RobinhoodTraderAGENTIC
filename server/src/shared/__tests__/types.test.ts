@@ -41,6 +41,19 @@ describe('TradeSettingsSchema — allowLottoTrades', () => {
     expect(TradeSettingsSchema.parse({ allowLottoTrades: true }).allowLottoTrades).toBe(true);
   });
 
+  it('skips callouts with no stated price by default, with 5% slippage for when they are on', () => {
+    expect(TradeSettingsSchema.parse({})).toMatchObject({ buyUnpricedCallouts: false, slippagePct: 5 });
+  });
+
+  it.each([
+    { slippagePct: -0.01, valid: false },
+    { slippagePct: 0, valid: true },
+    { slippagePct: 10, valid: true },
+    { slippagePct: 10.01, valid: false },
+  ])('slippage of $slippagePct% is valid: $valid', ({ slippagePct, valid }) => {
+    expect(TradeSettingsSchema.safeParse({ slippagePct }).success).toBe(valid);
+  });
+
   it('sizes a lotto at a quarter percent by default, under Small', () => {
     const settings = TradeSettingsSchema.parse({});
     expect(settings.optionsLottoPct).toBe(0.25);

@@ -1,5 +1,6 @@
 import type { TradingExpansionId } from '../../shared/expansion.js';
 import type { OptionType, OrderSide } from '../../shared/types.js';
+import type { OptionMinTicks } from '../robinhood/types.js';
 
 /** What an order, a position or a price refers to. */
 export type Instrument =
@@ -72,6 +73,13 @@ export interface BrokerOrder {
   readonly createdAt: string | null;
 }
 
+/** What a buy with no stated price sets its limit from. */
+export interface BuyQuote {
+  readonly price: number;
+  /** The price steps the broker accepts for the instrument; null for the standard option grid. */
+  readonly minTicks: OptionMinTicks | null;
+}
+
 export type TimeInForce = 'day' | 'gtc';
 
 export interface OrderRequest {
@@ -100,6 +108,11 @@ export interface Broker {
   getAccount(): Promise<BrokerAccount>;
   /** Current per-unit price. Null when this broker cannot price the instrument. */
   getMark(instrument: Instrument): Promise<number | null>;
+  /**
+   * A live price to buy at (see livePrice), never a last trade or a previous
+   * close. Null when the broker has none now.
+   */
+  getBuyQuote(instrument: Instrument): Promise<BuyQuote | null>;
   /**
    * When set, prices every ticker in one broker request. Used by the dashboard
    * positions table so an account is not asked once per share.

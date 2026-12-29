@@ -8,6 +8,7 @@ import type {
   BrokerAccount,
   BrokerOrder,
   BrokerPosition,
+  BuyQuote,
   Instrument,
   OrderRequest,
   PlacedOrder,
@@ -42,6 +43,12 @@ export class RobinhoodBroker implements Broker {
       option.expiration
     );
     return quote?.markPrice ?? null;
+  }
+
+  async getBuyQuote(instrument: Instrument): Promise<BuyQuote | null> {
+    if (instrument.kind === 'equity') return this.tools.getStockBuyQuote(instrument.symbol);
+    const option = optionOnly(instrument);
+    return this.tools.getOptionBuyQuote(option.symbol, option.optionType, option.strike, option.expiration);
   }
 
   async confirmInstrument(instrument: Instrument): Promise<void> {

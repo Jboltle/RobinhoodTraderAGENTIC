@@ -18,7 +18,7 @@ import {
 } from '@tanstack/react-table'
 
 import { useViewedAccountId } from '../lib/accounts'
-import { approveTrade, rejectTrade } from '../lib/api'
+import { approveTrade, isStillPending, rejectTrade } from '../lib/api'
 import type {
   Caller,
   CalloutItem,
@@ -634,7 +634,9 @@ function ApprovalControls({ decision }: { decision: Decision }) {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['callouts'] }),
   })
 
-  if (act.isError) {
+  // Buttons come back only when the trader says nothing was sent: after any
+  // other error a second Approve could buy twice.
+  if (act.isError && !isStillPending(act.error)) {
     return (
       <span
         className={`${chipClass} bg-loss/10 text-loss`}
@@ -647,7 +649,7 @@ function ApprovalControls({ decision }: { decision: Decision }) {
 
   // stopPropagation: these buttons live inside a click-to-expand row.
   return (
-    <span className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+    <span className="flex flex-wrap items-center gap-2" onClick={(e) => e.stopPropagation()}>
       <button
         type="button"
         disabled={act.isPending}
@@ -664,6 +666,11 @@ function ApprovalControls({ decision }: { decision: Decision }) {
       >
         Reject
       </button>
+      {act.isError && (
+        <span role="alert" className="basis-full whitespace-normal text-xs text-loss">
+          {act.error.message}
+        </span>
+      )}
     </span>
   )
 }

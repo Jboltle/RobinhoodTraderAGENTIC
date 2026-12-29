@@ -41,6 +41,7 @@ const SETTINGS: ResolvedTradeSettings = TradeSettingsSchema.parse({
   optionsFullPct: 2,
   optionsLottoPct: 0.25,
   maxSingleContractPct: 5,
+  buyUnpricedCallouts: true,   // BASE_EQUITY states no price
 });
 
 const checkRisk = (callout: Callout, now?: Date) =>
@@ -100,6 +101,15 @@ describe('riskFilter — guards', () => {
     const result = await checkRisk({ ...BASE_EQUITY, ticker: 'GME' });
     expect(result.allow).toBe(false);
     expect((result as { reason: string }).reason).toMatch(/blocked/);
+  });
+
+  it('rejects a buy with no stated price unless the user buys those', async () => {
+    const skipping = { ...SETTINGS, buyUnpricedCallouts: false };
+    const check = (callout: Callout) => checkRiskWithSettings(callout, skipping, NO_TRADES_YET);
+
+    expect(await check(BASE_EQUITY)).toMatchObject({ allow: false, code: 'no_stated_price' });
+    expect(await check({ ...BASE_EQUITY, orderType: 'limit', limitPrice: 20 })).toMatchObject({ allow: true });
+    expect(await check({ ...BASE_EQUITY, action: 'sell' })).toMatchObject({ allow: true });
   });
 
   it('rejects low-confidence callout', async () => {
@@ -327,9 +337,8 @@ describe('riskFilter — lotto trades', () => {
       expect(pctOf(lottoEntry, { ...LOTTO_ON, optionsLottoPct: 9, optionsFullPct: 2 })).toBeCloseTo(2);
     });
 
-    it('an explicit contract count still wins, as it does over every size word', () => {
-      const result = checkRiskWithSettings({ ...lottoEntry, sizeHint: { kind: 'contracts', value: 3 } }, LOTTO_ON);
-      expect(result.allow && result.quantityHint).toBe(3);
+    it('a stated contract count does not change the lotto size', () => {
+      expect(pctOf({ ...lottoEntry, sizeHint: { kind: 'contracts', value: 3 } })).toBeCloseTo(0.25);
     });
   });
 });
@@ -344,7 +353,6 @@ describe('riskFilter — equity keyword sizing', () => {
     expect(result.allow).toBe(true);
     if (!result.allow) return;
     expect(result.portfolioPct).toBeCloseTo(2.5);
-    expect(result.quantityHint).toBeNull();
   });
 
   it('positionSize=small → equitySmallPct = 1.25% of portfolio', async () => {
@@ -361,26 +369,14 @@ describe('riskFilter — equity keyword sizing', () => {
     expect(result.portfolioPct).toBeCloseTo(5);
   });
 
-  it('explicit shares → quantityHint set, portfolioPct = the Full ceiling', async () => {
-    const result = await checkRisk({
-      ...BASE_EQUITY,
-      sizeHint: { kind: 'shares', value: 10 },
-    });
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.quantityHint).toBe(10);
-    expect(result.portfolioPct).toBeCloseTo(5);
-  });
+  it.each([
+    { sizeHint: { kind: 'shares', value: 10 }, positionSize: null, pct: 2.5 },
+    { sizeHint: { kind: 'usd', value: 250 }, positionSize: null, pct: 2.5 },
+    { sizeHint: { kind: 'shares', value: 10 }, positionSize: 'small', pct: 1.25 },
+  ] as const)('a buy stating $sizeHint.value $sizeHint.kind is sized by its size word ($positionSize)', async ({ sizeHint, positionSize, pct }) => {
+    const result = await checkRisk({ ...BASE_EQUITY, sizeHint, positionSize });
 
-  it('explicit USD amount → quantityHint null, portfolioPct = the Full ceiling (pipeline enforces min)', async () => {
-    const result = await checkRisk({
-      ...BASE_EQUITY,
-      sizeHint: { kind: 'usd', value: 250 },
-    });
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.quantityHint).toBeNull();
-    expect(result.portfolioPct).toBeCloseTo(5);
+    expect(result).toMatchObject({ allow: true, portfolioPct: pct });
   });
 });
 
@@ -390,7 +386,6 @@ describe('riskFilter — options keyword sizing', () => {
     expect(result.allow).toBe(true);
     if (!result.allow) return;
     expect(result.portfolioPct).toBeCloseTo(0.5);
-    expect(result.quantityHint).toBeNull();
   });
 
   it('positionSize=full on option → optionsFullPct = 2% of portfolio', async () => {
@@ -400,14 +395,10 @@ describe('riskFilter — options keyword sizing', () => {
     expect(result.portfolioPct).toBeCloseTo(2);
   });
 
-  it('explicit contracts → quantityHint floored to integer', async () => {
-    const result = await checkRisk({
-      ...BASE_OPTION,
-      sizeHint: { kind: 'contracts', value: 3.9 }, // floored to 3
-    });
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.quantityHint).toBe(3);
+  it('a buy stating a contract count is sized as if it stated none', async () => {
+    const result = await checkRisk({ ...BASE_OPTION, positionSize: 'medium', sizeHint: { kind: 'contracts', value: 3 } });
+
+    expect(result).toEqual(await checkRisk({ ...BASE_OPTION, positionSize: 'medium' }));
   });
 
   it('limit order sets limitPrice from callout', async () => {
