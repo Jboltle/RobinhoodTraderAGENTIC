@@ -1,0 +1,39 @@
+{
+  "name": "greenfield-trader",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Copy-trader driven by RelayDesk alerts.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "build": "tsc -p .",
+    "start": "NODE_ENV=production node dist/index.js",
+    "trader": "tsx src/trader/index.ts",
+    "connect": "tsx src/scripts/rhConnect.ts",
+    "auth:reset": "tsx src/scripts/rhResetAuth.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "env:audit": "tsx src/scripts/envAudit.ts",
+    "typecheck": "tsc -p . --noEmit"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.3.0",
+    "@fastify/etag": "^6.2.0",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "dotenv": "^17.4.2",
+    "drizzle-orm": "^0.44.0",
+    "fastify": "^5.8.5",
+    "postgres": "^3.4.7",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "drizzle-kit": "^0.31.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.9"
+  }
+}
