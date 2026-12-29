@@ -33,7 +33,10 @@ const api = vi.hoisted(() => ({
   approveTrade: vi.fn(),
   rejectTrade: vi.fn(),
 }))
-vi.mock('../lib/api', () => api)
+vi.mock('../lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/api')>()),
+  ...api,
+}))
 // The test plays the stream's part by writing the caches it fills.
 vi.mock('../lib/stream', () => ({ useTraderStream: vi.fn() }))
 
