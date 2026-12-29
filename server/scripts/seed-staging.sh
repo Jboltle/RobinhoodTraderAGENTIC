@@ -71,10 +71,11 @@ assert_target_has_no_broker_logins "refusing, this is production"
 
 # Shared archive first (no foreign keys), then users, then the rows that
 # reference users. allowed_emails + users let the same people be given a
-# password for staging; trades give the dashboard its history and tracked_callouts is the
-# caller book. Every production table is listed except accounts (copied below
-# without its credentials), broker_connections, sessions and user_passwords; a new table has to
-# be added here, and is left out until someone has looked.
+# password for staging; trades give the dashboard its history and
+# tracked_callouts is the caller book. Every production table is listed except
+# accounts (copied below without its credentials), broker_connections, sessions
+# and user_passwords; a new table has to be added here, and is left out until
+# someone has looked.
 TABLES=(messages callers tracked_callouts recaps recap_insights allowed_emails users trades)
 
 echo "== cloning production schema"
@@ -112,10 +113,11 @@ if [[ -n "$account_columns" ]]; then
     | target_sql -c "copy public.accounts ($account_columns) from stdin"
 fi
 
-# The closing check. A broker login, a session or a password on TARGET here means the copy
-# went wrong. It is removed before the script fails, in a statement that
-# commits (a raise would undo the removal), so a production ciphertext,
-# browser token or password hash never stays on staging. Nested ifs as above.
+# The closing check. A broker login, a session or a password on TARGET here
+# means the copy went wrong. It is removed before the script fails, in a
+# statement that commits (a raise would undo the removal), so a production
+# ciphertext, browser token or password hash never stays on staging. Nested ifs
+# as above.
 leaked=$(target_sql -At -c "
   create temp table leaked (what text);
   do \$\$ begin
