@@ -20,8 +20,8 @@ create table public.trades (
   --   max-loss:<purchase id>:<trading day in New York>:<number>, with the
   --     contract when no purchase is recorded
   --   exit-rest:<event id>:<purchase id>, for what a copied exit left behind
-  --   <exit>:<purchase id>:<trading day>:<number>, for each own exit. Every
-  --     target needs its own name in <exit>
+  --   <exit>:<purchase id>:<trading day>:<number>, for each own exit. A
+  --     target is named by its gain, target-50, so that each has its own key
   --   manual:<request id>, for a Close or Trim button
   -- 'max-loss' is read by sale_is_checked, so that prefix must not change, and
   -- a key must never start with text that came from the browser.
@@ -164,10 +164,10 @@ create table public.exit_lots (
   exit_trade_id uuid not null references public.trades (id) on delete cascade,
   entry_trade_id uuid not null references public.trades (id) on delete cascade,
   quantity numeric not null check (quantity > 0 and quantity < 'Infinity'),
-  -- The trim_levels gain that triggered the sale, when an own target did. One
-  -- sale can cover several targets: then the highest, and the lower ones are
-  -- done too.
-  gain_pct numeric,
+  -- The gain of every own target this sale covers; one sale can cover several.
+  -- A target listed here has sold, on later days too. All are listed, not only
+  -- the highest, because a target the user adds below it later may still sell.
+  gain_pcts numeric[],
   primary key (exit_trade_id, entry_trade_id)
 );
 

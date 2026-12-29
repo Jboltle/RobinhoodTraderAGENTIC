@@ -26,7 +26,7 @@ Nothing in the schema refuses or holds up a Max Loss sale. The trader has to kee
 
 1. Save the row as `sending` with a `max-loss:` key and its links, using a short `lock_timeout`.
 2. If that fails, save the row without links.
-3. If the database cannot answer at all, **sell anyway**, log an error, and save the record later. A refusal because the `system_key` exists is an answer: another trader is making this sale, so follow its row.
+3. If the database cannot answer at all, **sell anyway**, log an error, and save the record later. A refusal because the `system_key` or `client_order_id` exists is an answer: another trader is making this sale, so read its row and follow that order.
 
 A bad link on a Max Loss sale is dropped with a warning. A Max Loss sale is counted like any other, so later sales see it, but it is never checked itself. `open_quantity` can be too high for a moment if its purchase was locked; saving the broker's answer corrects it.
 
@@ -167,7 +167,7 @@ These rules need the default `read committed` isolation.
 | `trades.message_id` | `trades.ingest_event_id`, or `trades.system_key`; key formats are in the migration |
 | the Caller of a trade, joined from `messages.author_id` | `trades.caller_id` |
 | `order_payload.lots` (`lotId`, `quantity`, `gainPct`) | `exit_lots` rows; `lots` leaves the payload |
-| contracts sold at each target, matched by its exact gain (`soldAtGain`) | one sale can cover several targets and names the highest, so every target up to that gain is done |
+| contracts sold at each target, matched by its exact gain (`soldAtGain`) | `exit_lots.gain_pcts` lists every target a sale covers, and those never sell again, on later days either; a target added later still can |
 | `allow_lotto_trades`, `options_lotto_pct` | `allow_risky_trades`, `risky_max_pct`, `risky_max_usd`, and `always_risky` per Caller |
 | the deployment's own Alpaca key | each user's own, in `accounts.credentials` |
 | order sent, then recorded as `submitted` | recorded as `sending`, then sent |
