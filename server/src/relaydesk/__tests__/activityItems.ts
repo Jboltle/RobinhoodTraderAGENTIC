@@ -1,7 +1,9 @@
 /**
- * Synthetic activity items for transport tests. They are not evidence of
- * RelayDesk's payload shape; captured payloads belong in ../__fixtures__.
+ * Synthetic activity items for transport tests. Every value is invented and must
+ * stay so: this repo is public. They are not evidence of RelayDesk's payload shape.
  */
+export const CALLER_NAME = 'Example Caller';
+export const CONTRACT_TEXT = 'XYZ 2027-01-15 100 CALL';
 export const NOW = new Date('2026-12-29T15:00:00.000Z');
 const MINUTE_MS = 60_000;
 
@@ -11,6 +13,6 @@ export const activityItem = (id: string, ageMinutes: number): Record<string, unk
   id,
   occurredAt: minutesAgo(ageMinutes),
   signalId: 'signal-1',
-  signalName: 'Demon',
-  contract: 'CRWV 2027-01-15 60 CALL',
+  signalName: CALLER_NAME,
+  contract: CONTRACT_TEXT,
 });

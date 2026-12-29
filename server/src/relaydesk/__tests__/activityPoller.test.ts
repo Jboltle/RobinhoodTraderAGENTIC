@@ -4,7 +4,7 @@ import type { ActivitySource } from '../activityClient.js';
 import { ActivityPoller, MAX_PAGES_PER_POLL } from '../activityPoller.js';
 import { MemoryIngestStore } from '../store.js';
 import type { ActivityPage } from '../types.js';
-import { NOW, activityItem } from './activityItems.js';
+import { CONTRACT_TEXT, NOW, activityItem } from './activityItems.js';
 
 const PAGE_SIZE = 2;
 const DAY_MINUTES = 24 * 60;
@@ -59,7 +59,7 @@ describe('ActivityPoller', () => {
     feed = [{ ...activityItem('a', 1), contract: 'edited' }];
     await poller.poll(signal);
 
-    expect(store.events.get('a')?.raw.contract).toBe('CRWV 2027-01-15 60 CALL');
+    expect(store.events.get('a')?.raw.contract).toBe(CONTRACT_TEXT);
   });
 
   it('stores every kind of event, including several about one alert', async () => {
