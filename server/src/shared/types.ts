@@ -113,7 +113,7 @@ export const ExitPortionSchema = z.discriminatedUnion('kind', [
 
 export type ExitPortion = z.infer<typeof ExitPortionSchema>;
 
-export const RISK_LABELS = ['High Risk', 'Speculative', 'unknown'] as const;
+export const RISK_LABELS = ['High Risk', 'Speculative'] as const;
 export type RiskLabel = (typeof RISK_LABELS)[number];
 
 export const CalloutSchema = z
@@ -142,9 +142,9 @@ export const CalloutSchema = z
      * per-user `allowLottoTrades` setting decides whether to take it.
      */
     isLotto: z.boolean().optional(),
-    /** The feed is labelled High Risk or Speculative, or has no name to tell by. */
+    /** The feed is labelled High Risk or Speculative. */
     isRisky: z.boolean().optional(),
-    /** The label behind `isRisky`: `unknown` for a feed without a name, null for one that is not risky. */
+    /** The label behind `isRisky`, null when it is not risky. */
     riskLabel: z.enum(RISK_LABELS).nullable().optional(),
     /** The Caller stated no price. Whoever sizes the buy must set its limit from a quote; it is never a market order. */
     unpriced: z.literal(true).optional(),

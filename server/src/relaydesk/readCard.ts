@@ -26,9 +26,12 @@ const STILL_RUNNING = /\b(\d+)\s+still\s+running\b/gi;
 /** The card's own words for a full exit, or a line that says only that. */
 const CARD_FULL_EXIT =
   /\bSOLD ALL\b(?=[^—\nA-Za-z]{0,20}—)|\bposition\s+closed\b|^[^\w\n]*(?:fully out|all out|sold all)[^\w\n]*$/gim;
-/** A sale typed under the card, which may be about another trade. */
-const OTHER_SALE =
-  /\b(?:(?:fully|completely|all|stopped)\s+out|out\s+of|i'?m\s+out|(?:sold|closed)\s+(?:all|everything|the\s+rest)|(?:closed|exited|exiting|closing)\s+(?:out\s+)?(?:my\s+|the\s+)?\$?[a-z]+)\b/i;
+/** Other words for a full exit. They agree with a card that sold everything, and contradict one that trimmed. */
+const ADDED_FULL_EXIT =
+  /\b(?:(?:fully|completely|all|stopped)\s+out|i'?m\s+out|out\s+of\s+(?!the\s+money)\$?[a-z]+|(?:sold|closed|exited)\s+(?:all|everything|(?:the|my)\s+(?:rest|remaining|remainder|last))|(?:closed|exited|exiting|closing)\s+(?:out|(?:(?:my|the|this)\s+)?position))\b/i;
+/** "Closed XYZ": the words may be in any case, the ticker may not. */
+const ADDED_TICKER_EXIT =
+  /\b(?:[Cc]los(?:ed|ing)|CLOSED|[Ee]xit(?:ed|ing)|EXITED)\s+(?:(?:my|the)\s+)?(?:\$[A-Za-z]|[A-Z]{2,5}\b)/;
 const TRIM_WORDS = /\b(?:trimm(?:ed|ing)|trim)\b(?:\s+(?:some|half|most))?|\brunners? only\b/gi;
 const KEEPS_SOME =
   /\b(?:still|hold(?:ing)?|keep(?:ing)?|kept|runners?|(?<!(?:nothing|none)\s)left|leaving|half|partials?|some|most|except|besides|but|minus|swinging|riding)\b/i;
@@ -52,12 +55,13 @@ export function readCard(text: string, occurredAt: Date): ExitReading | UnclearR
     return unclear(IMPOSSIBLE_TOTAL);
 
   const besideFullExit = words.replace(CARD_FULL_EXIT, ' ');
-  if (OTHER_SALE.test(besideFullExit)) return unclear('adds a sale in other words to a card');
-
   const isFullExit = besideFullExit !== words || (soldTotal !== null && isSoldOut(soldTotal));
   if (isFullExit && ((soldTotal !== null && !isSoldOut(soldTotal)) || keepsSome(besideFullExit))) {
     return unclear('says fully out, but also that some is left');
   }
+
+  if (!isFullExit && (ADDED_FULL_EXIT.test(words) || ADDED_TICKER_EXIT.test(words)))
+    return unclear('adds a full exit to a card that says otherwise');
 
   const reading = readTarget(words, occurredAt);
   if ('problem' in reading) return unclear(reading.problem);

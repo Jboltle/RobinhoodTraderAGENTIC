@@ -118,6 +118,52 @@ describe('readMessage — bot cards', () => {
   });
 });
 
+describe('readMessage — text added to a bot card', () => {
+  const SOLD_ALL = '🏁 SOLD ALL +25% — XYZ 100C · Jan 16';
+  const TRIM = '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 3 of 15';
+
+  it.each([
+    'Sold all 15 contracts @ $1.25',
+    'Closed all 15 @ $1.25',
+    'Closed out at $1.25',
+    'Closed the rest at $1.25',
+    'Fully out of XYZ',
+    'All out here, nice trade',
+    'Stopped out',
+    'Closed XYZ',
+    'Exited position',
+    "I'm out",
+    'Sold 15 of 15 · position closed',
+  ])('still sells everything when a SOLD ALL card adds %j', (extra) => {
+    expect(read(`${SOLD_ALL}\n${extra}`)).toMatchObject({ kind: 'full_exit', target: XYZ_CALL });
+  });
+
+  it.each(['Closed some for safety', 'Taking profits here', 'Exited part of it'])(
+    'still trims when a TRIM card adds %j',
+    (extra) => {
+      expect(read(`${TRIM}\n${extra}`)).toMatchObject({ kind: 'trim', target: XYZ_CALL });
+    }
+  );
+
+  it.each([
+    [SOLD_ALL, '3 still running'],
+    [SOLD_ALL, 'Holding half'],
+    [SOLD_ALL, 'Sold 3 of 15'],
+    [SOLD_ALL, 'Not out yet'],
+    [SOLD_ALL, 'Fully out of ABC'],
+    [SOLD_ALL, 'Closed ABC 50C Jan 16'],
+    [SOLD_ALL, 'Closed XYZ 105C'],
+    [SOLD_ALL, 'Closed XYZ 100C Jan 23'],
+    [TRIM, 'Fully out of XYZ'],
+    [TRIM, 'All out here'],
+    [TRIM, 'Sold the last 12'],
+    [TRIM, 'Closed XYZ'],
+    [TRIM, 'Closed ABC'],
+  ])('flags %j when it adds %j, which contradicts it or is about another trade', (card, extra) => {
+    expect(read(`${card}\n${extra}`)).toMatchObject({ kind: 'unclear' });
+  });
+});
+
 describe("readMessage — the Caller's own words", () => {
   it.each([
     ['Fully out of $XYZ', 'full_exit'],

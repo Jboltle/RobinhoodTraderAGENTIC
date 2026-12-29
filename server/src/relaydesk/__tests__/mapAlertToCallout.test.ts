@@ -100,12 +100,20 @@ describe('mapRelayDeskAlertToCallout — entries', () => {
     ['speculative placeholder', true, 'Speculative'],
     ['Placeholder Caller', false, null],
     ['Risk Placeholder', false, null],
-    [null, true, 'unknown'],
-    [undefined, true, 'unknown'],
-    ['  ', true, 'unknown'],
   ])('reads a signal named %j as risky: %s, labelled %j', (signalName, isRisky, riskLabel) => {
     expect(mapToCallout({ ...entry, signalName }).callout).toMatchObject({ isRisky, riskLabel });
   });
+
+  it.each([null, undefined, '', '  '])(
+    'never returns a buy for a feed named %j, which belongs to no Caller',
+    (signalName) => {
+      expect(mapRelayDeskAlertToCallout({ ...entry, signalName })).toEqual({
+        disposition: 'failed',
+        code: 'unnamed_feed',
+        reason: 'entry comes from a feed without a name, so it belongs to no Caller and nobody may buy it',
+      });
+    }
+  );
 
   it('produces a callout the existing risk check accepts at the strictest confidence', () => {
     const settings = { ...defaultSettings(), minConfidence: 1 };

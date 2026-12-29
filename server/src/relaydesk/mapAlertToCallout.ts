@@ -34,6 +34,8 @@ export type RelayDeskFailureCode =
   | 'needs_correction'
   /** An entry that does not say which contract to buy. */
   | 'missing_contract'
+  /** An entry from a feed without a name. It belongs to no Caller, so nobody can follow it and nobody may buy it. */
+  | 'unnamed_feed'
   /** Labelled an entry, but not the way observed entries are. */
   | 'unrecognized_entry'
   /** Neither an entry nor a message. */
@@ -125,7 +127,15 @@ function judgeEntry(raw: unknown, item: RelayDeskActivityItem): RelayDeskVerdict
   const alert = RelayDeskAlertSchema.safeParse(raw);
   if (!alert.success) return invalidAlert(alert.error);
 
-  const callout = CalloutSchema.safeParse(toEntryCallout(alert.data));
+  const feedName = alert.data.signalName?.trim();
+  if (!feedName) {
+    return failed(
+      'unnamed_feed',
+      'entry comes from a feed without a name, so it belongs to no Caller and nobody may buy it'
+    );
+  }
+
+  const callout = CalloutSchema.safeParse(toEntryCallout(alert.data, feedName));
   if (!callout.success) return invalidAlert(callout.error);
 
   return { disposition: 'callout', kind: 'entry', callout: callout.data, alert: alert.data };
@@ -167,10 +177,10 @@ function judgeMessage(raw: unknown, { reasonCode }: RelayDeskActivityItem): Rela
 
 const contractLabel = ({ contract }: RelayDeskAlert): string => `${contract.ticker} ${optionLabel(contract.option)}`;
 
-function toEntryCallout(alert: RelayDeskAlert): z.input<typeof CalloutSchema> {
+function toEntryCallout(alert: RelayDeskAlert, feedName: string): z.input<typeof CalloutSchema> {
   const { ticker, option } = alert.contract;
   const limitPrice = alert.alertPrice ?? null;
-  const riskLabel = readRiskLabel(alert.signalName);
+  const riskLabel = readRiskLabel(feedName);
   const price = limitPrice === null ? 'with no stated price' : `at $${limitPrice}`;
   return {
     isCallout: true,
@@ -187,15 +197,14 @@ function toEntryCallout(alert: RelayDeskAlert): z.input<typeof CalloutSchema> {
     isRisky: riskLabel !== null,
     riskLabel,
     confidence: STRUCTURED_CONFIDENCE,
-    rationale: `RelayDesk entry from ${alert.signalName?.trim() || 'an unnamed feed'}: ${contractLabel(alert)} ${price}`,
+    rationale: `RelayDesk entry from ${feedName}: ${contractLabel(alert)} ${price}`,
   };
 }
 
-/** The feed's name is the only place RelayDesk states the risk, so a feed without one counts as risky. */
-function readRiskLabel(signalName: string | null | undefined): RiskLabel | null {
-  if (!signalName?.trim()) return 'unknown';
-  if (/\bhigh[\s-]+risk\b/i.test(signalName)) return 'High Risk';
-  return /\bspeculative\b/i.test(signalName) ? 'Speculative' : null;
+/** The feed's name is the only place RelayDesk states the risk. */
+function readRiskLabel(feedName: string): RiskLabel | null {
+  if (/\bhigh[\s-]+risk\b/i.test(feedName)) return 'High Risk';
+  return /\bspeculative\b/i.test(feedName) ? 'Speculative' : null;
 }
 
 const failed = (code: RelayDeskFailureCode, reason: string): RelayDeskVerdict => ({
