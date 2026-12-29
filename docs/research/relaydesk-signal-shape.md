@@ -7,13 +7,13 @@ Prepared 2026-12-29. Field reference for the RelayDesk ingest worker and its map
 1. **Entries are structured enough to map.** An activity item with `eventType: "entry"` carries `symbol`, `contract`, `direction`, `alertPrice` and a stable `id`.
 2. **Exits are not proven.** No exit or trim `eventType` has been seen. The one message about an existing position that we can inspect has `symbol: null`, `contract: null` and only a truncated text preview. A mapper built on this evidence can open positions but not close them.
 3. **`signalEvents` is not a frame or a field to look for in received data.** It is a flag the client sends when it authenticates the WebSocket. The frames it turns on are named `signal_received` and `signal_rejected`.
-4. **No WebSocket frame has been captured.** The payload of those two events is entirely TBD.
+4. **No signal frame has been captured.** The socket accepts our sign-in and sends other frames, but the payload of those two events is entirely TBD.
 
 ## 2. Evidence
 
 | Tag | Meaning |
 | --- | --- |
-| **live** | In an authenticated `GET /api/activity` response (HTTP 200) on 2026-12-29 |
+| **live** | Received from RelayDesk on 2026-12-29: an authenticated `GET /api/activity` response (HTTP 200), or a WebSocket frame where section 4 says so |
 | **bundle** | Read from RelayDesk's public JavaScript; shows what the client expects, not what the server sends |
 | **inferred** | Our reading; no payload confirms it |
 | **TBD** | Unknown until the capture in section 7 |
@@ -24,7 +24,7 @@ Sources:
 - The session that ran that tooling on 2026-12-29. Its output files are gitignored and exist only on the machine that ran it. The **live** rows here come from the items and counts printed during the session, not from the full files. Only a few items were printed in full.
 - The real-time section of the [app architecture reference](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/17de169540f55ad7c9f0f1689fb6fc4e5367ba1f/docs/reference/relaydesk/APP-ARCHITECTURE.md#6-real-time-layer) ([PR #15](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/15)).
 
-The capture log held 5,300 activity rows. The listener was restarted several times and only de-duplicates within one run, so these are rows, not distinct events.
+At about 19:26 UTC on 2026-12-29 the capture log held 5,300 activity rows. It has grown since, so the counts below are a snapshot. The listener was restarted several times and only de-duplicates within one run, so these are rows, not distinct events.
 
 | Rows with | Count |
 | --- | --- |
@@ -75,7 +75,7 @@ Example values below are invented. Real rows contain paid-room content and must 
 | Field | Type | Evidence | Notes |
 | --- | --- | --- | --- |
 | `recordScope` | string | live | `versioned` |
-| `direction` | string | live | `call`. `put` is inferred. The value for a non-option alert is TBD |
+| `direction` | string | live | `call` or `put`. The value for a non-option alert is TBD |
 | `alertPrice` | string | live | Decimal as a **string**, such as `"1.25"`. Read as the option premium (inferred) |
 | `alertPriceSource` | string | live | `stated_entry`. Other values TBD |
 | `alertPriceHigh` | TBD | live (`null` only) | Probably the top of a stated price range (inferred) |
@@ -95,13 +95,13 @@ These keys are absent on the `signal` items inspected, so an entry does not carr
 
 ### 3.5 `contract`
 
-The one form seen is `<SYMBOL> <YYYY-MM-DD> <strike> CALL`, for example `XYZ 2027-01-15 100 CALL`. `PUT`, fractional strikes, multi-leg contracts and index symbols are TBD. Parse it strictly and mark the event `failed` on a mismatch rather than guessing.
+The form seen is `<SYMBOL> <YYYY-MM-DD> <strike> <CALL or PUT>`, for example `XYZ 2027-01-15 100 CALL`. Fractional strikes, multi-leg contracts and index symbols are TBD. Parse it strictly and mark the event `failed` on a mismatch rather than guessing.
 
 ### 3.6 `state` and `counts`
 
 `state` values seen (from a listing capped at 15 that returned six): `source_message`, `no_bots_connected`, `decisions_complete`, `needs_attention`, `outcome_unavailable`, `needs_correction`.
 
-`state` and `counts` describe what the account's **RelayDesk bots** did with the alert. They say nothing about whether the alert is valid, so the mapper must not gate on them. `no_bots_connected` is the normal state for an account that only reads.
+`state` and `counts` appear to describe what the account's **RelayDesk bots** did with the alert, not whether the alert is valid (inferred), so the mapper should not gate on them. `needs_correction` is the value most likely to contradict that reading, and what it means is TBD. `no_bots_connected` is the state seen on an entry when no bot was connected.
 
 `counts` holds integers `expected`, `orderPlaced`, `queued`, `didNotTrade`, `couldNotPlace` and `outcomeUnavailable`, plus `byState` with these integer keys: `checking`, `did_not_trade`, `take_profit_skipped`, `could_not_place`, `confirming`, `order_placed`, `waiting_for_fill`, `partially_filled`, `filled`, `not_filled`, `order_rejected`, `trade_closed`, `outcome_unavailable`.
 
@@ -184,7 +184,7 @@ A message about a position the Caller already holds (`byState` is shortened in b
 
 ## 4. WebSocket and `signalEvents`
 
-Everything here is **bundle** evidence. No frame has been received.
+Steps 1 to 3 worked **live** on 2026-12-29: the socket opened, accepted the sign-in message below and answered `authenticated`. It also sent `connected`, `market_indices`, `position_updates_batch` and `news_article` frames, which are not signals. Everything else here is **bundle** evidence; no signal frame has been seen.
 
 1. The client opens one socket to `/ws` on `app.relaydesk.io`.
 2. It sends `{ "type": "auth", "token": "<Firebase ID token>", "signalEvents": true }`. Without the flag, the signal feed is not requested.
@@ -211,9 +211,9 @@ Target: `CalloutSchema` in [`server/src/shared/types.ts`](../../server/src/share
 | --- | --- | --- |
 | `action: "buy"` | `eventType === "entry"` | Ready |
 | `ticker` | `symbol`, which must equal the symbol in `contract` | Ready |
-| `option` | `contract`; the type must agree with `direction` | Ready for calls; `PUT` is inferred |
-| `limitPrice` | `alertPrice` as a number; `null` if absent | Ready, if the premium reading holds |
-| Caller | `signalId` | Ready. Existing Following settings hold Discord author ids, so they need a mapping |
+| `option` | `contract`; the type must agree with `direction` | Ready |
+| `limitPrice` | `alertPrice` as a number | Ready, if the premium reading holds. An entry without a usable price is stored and not traded: a `null` limit would become a market order |
+| Caller | `signalId` | Partial. That one signal is one Caller is not proven. Existing Following settings hold Discord author ids, so they need a mapping |
 | Staleness check | `occurredAt` | Ready, subject to its meaning (3.2) |
 | `isAddition` | No field seen | **Risk.** An Average must never be copied, and nothing seen separates one from a new entry |
 | `isLotto`, `positionSize`, `sizeHint` | No field seen | TBD. `allowLottoTrades` cannot be enforced without the label |
@@ -221,7 +221,11 @@ Target: `CalloutSchema` in [`server/src/shared/types.ts`](../../server/src/share
 
 ## 6. Zod sketch
 
-For Zod 4, the version `server/` uses. `tbd` marks a field whose type has not been observed; replace each one when a fixture proves it. Three choices are deliberate:
+For Zod 4, the version `server/` uses. `tbd` marks a field whose type has not been observed; replace each one when a fixture proves it.
+
+This sketch describes what RelayDesk sends. It does not decide what is safe to trade: that is `RelayDeskAlertSchema` in `server/src/relaydesk/alert.ts` ([PR #21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21)), which is stricter on prices, dates and contract text.
+
+Three choices are deliberate:
 
 - **Loose objects**, so new RelayDesk fields survive into the stored `raw` JSON.
 - **Open strings for enums**, so a new `state` or `reasonCode` does not drop an entry.
@@ -275,8 +279,8 @@ export const SignalItemSchema = z.looseObject({
   ...activityItemBase,
   kind: z.literal('signal'),
   recordScope: z.string().optional(),
-  direction: z.string().nullish(), // TBD: 'put', and the non-option value
-  alertPrice: decimalString.nullish(),
+  direction: z.string().nullish(), // 'call' | 'put'; TBD: the non-option value
+  alertPrice: decimalString.nullish(), // zero passes here; the mapper rejects it
   alertPriceSource: z.string().nullish(), // TBD: values other than 'stated_entry'
   alertPriceHigh: tbd,
   alertPriceMissingReason: tbd,
@@ -296,36 +300,6 @@ export const ActivityItemSchema = z.discriminatedUnion('kind', [
 ]);
 export type ActivityItem = z.infer<typeof ActivityItemSchema>;
 
-const CONTRACT_PATTERN = /^([A-Z][A-Z0-9]{0,5}) (\d{4}-\d{2}-\d{2}) (\d+(?:\.\d+)?) (CALL|PUT)$/;
-
-export const ContractTextSchema = z.string().transform((text, ctx) => {
-  const match = CONTRACT_PATTERN.exec(text);
-  if (!match) {
-    ctx.addIssue({ code: 'custom', message: 'unrecognized contract text' });
-    return z.NEVER;
-  }
-  const [, symbol, expiration, strike, optionType] = match;
-  return {
-    symbol,
-    expiration,
-    strike: Number(strike),
-    optionType: optionType === 'CALL' ? ('call' as const) : ('put' as const),
-  };
-});
-
-/** What the mapper accepts. Anything else is stored and not traded. */
-export const RelayDeskAlertSchema = SignalItemSchema.extend({
-  eventType: z.literal('entry'),
-  symbol: z.string().min(1),
-  contract: ContractTextSchema,
-  direction: z.enum(['call', 'put']),
-}).refine(
-  (alert) =>
-    alert.contract.symbol === alert.symbol && alert.contract.optionType === alert.direction,
-  { error: 'contract disagrees with symbol or direction' }
-);
-export type RelayDeskAlert = z.infer<typeof RelayDeskAlertSchema>;
-
 export const SignalFrameSchema = z.looseObject({
   v: z.literal(1),
   event: z.enum(['signal_received', 'signal_rejected']),
@@ -337,29 +311,30 @@ export const SignalFrameSchema = z.looseObject({
 
 ## 7. Closing the TBDs
 
-### Fix the capture tooling first
+### Capture with the PR #27 listener
 
-As written, the tooling on PR #16 cannot answer the open questions:
+Use `listen-signals.mjs` from [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27). It re-reads the newest activity page on every poll, sends the sign-in message that turns on signal events, and records an item again when its contents change.
+
+Do not use the tooling on PR #16 for this:
 
 | File | Problem | Effect |
 | --- | --- | --- |
-| `capture-api-endpoints.mjs` | The WebSocket client sends the token only as a header, never the `auth` message with `signalEvents: true` | The signal feed is never requested |
-| `capture-api-endpoints.mjs` | `listenActivity` keeps `nextCursor` and sends it on the next poll | After the first poll it pages through the list instead of re-reading the newest page. New alerts are missed, and `at` minus `occurredAt` is not latency |
-| `capture-api-endpoints.mjs` | `isTradeRelevantActivityItem` matches words such as "order" and "entry" in `summary` | "No new entry order was sent" counts as a `signal_candidate`, so that count (4,716) is not a count of trades |
-| `parse-har.mjs` | WebSocket samples keep sent frames unredacted, and its suggested output name, `relaydesk-signals-summary.json`, is not gitignored | A Firebase ID token could be committed |
-| `parse-har.mjs` | Keeps the first 20 frames of each socket, cut to 2,000 characters | Signal frames are likely to be missed |
-| `README.md` | Says to look for `signalEvents` in `websocket_in` | Look for `"event":"signal_received"` |
+| `capture-api-endpoints.mjs` | `listenActivity` keeps `nextCursor` and sends it on the next poll | After the first poll it pages back through history. New alerts are missed, and `at` minus `occurredAt` is not latency |
+| `capture-api-endpoints.mjs` | Never sends the `auth` message with `signalEvents: true` | The signal feed is never requested |
+| `capture-api-endpoints.mjs` | `isTradeRelevantActivityItem` matches words such as "order" and "entry" in `summary` | "No new entry order was sent" counts as a `signal_candidate`, so that count is not a count of trades |
+| `parse-har.mjs` | WebSocket samples keep sent frames unredacted, and only the first 20 frames of each socket | A Firebase ID token could be committed, and signal frames are likely to be missed |
 
-### Then capture
+### Open questions
 
-`intercept.mjs` records the app's own socket, so it needs none of those fixes for WebSocket frames. The app only sends `signalEvents: true` when a page wants the signal feed, so keep Signals or Activity open; which of them turns it on is TBD. One regular-hours session that includes an entry and a trim or exit should answer, in this order:
+One regular-hours session that includes an entry and a trim or exit should answer, in this order:
 
 1. How does an exit or trim appear: an `eventType`, a `management` observation, or only on the socket?
 2. How does an Average appear, and can it be told apart from an entry?
 3. What is in `data` on `signal_received`, and does it share an id with the activity item?
 4. What do `eventType: "unknown"` and the rows with an `alertId` but no contract represent?
-5. What do puts, fractional strikes, price ranges, lottos and missing prices look like?
-6. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
-7. What do `/api/activity/summary`, `/api/trades` and `/api/signals/{id}/history` return? No body from any of them has been recorded, and the history path itself is inferred.
+5. What do fractional strikes, price ranges, lottos and missing prices look like?
+6. Does an entry's contract, price or `reasonCode` ever change under the same `id`?
+7. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
+8. What do `/api/activity/summary`, `/api/trades` and `/api/signals/{id}/history` return? No body from any of them has been recorded, and the history path itself is inferred.
 
-Commit only fixtures with invented ids, names, prices and message text. Before any further capture, read the [Terms of Service note](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/d2ef457c9ce184b8ecac626e182127a2e3c633d3/docs/reference/relaydesk/TRADING-FLOWS.md#13-terms-of-service-constraint) on [PR #12](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/12): RelayDesk's terms restrict reverse engineering and competing use.
+Commit only fixtures with invented ids, names, prices and message text. For what RelayDesk permits, see the Terms of Service section of the feasibility note in [PR #25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25).
