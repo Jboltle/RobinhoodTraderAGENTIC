@@ -28,6 +28,7 @@ import type {
   SubmittedOrder,
 } from '../lib/api'
 import { callerPrice, priceGapPct } from '../lib/callerPrice'
+import { DEAD_ORDER_STATES } from '../lib/decisions'
 import { resolveTradeCaller, type TradeCallerFace } from '../lib/following'
 
 /** Decision kinds that belong in the trades table at all. */
@@ -121,9 +122,6 @@ export const SHORT_TIME: Intl.DateTimeFormatOptions = {
   hour: 'numeric',
   minute: '2-digit',
 }
-
-/** Broker states after which an order will never change again. */
-const DEAD_ORDER_STATES = new Set(['cancelled', 'canceled', 'rejected', 'failed', 'expired'])
 
 export interface OrderStateLabel {
   text: string

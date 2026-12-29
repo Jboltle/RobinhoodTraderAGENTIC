@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import { X } from 'lucide-react'
 
 import { isOrderUnknown } from '../../lib/decisions'
+import { CalledAt } from '../CalledAt'
 import { CalloutCard } from '../CalloutCard'
 import { Outcome } from '../TradesTable'
 import { ActivityStateBadge, ReasonBadge } from './ActivityBadges'
@@ -68,7 +69,8 @@ export function ActivityDetailDrawer({ item, onClose }: ActivityDetailDrawerProp
           </div>
           <p className="text-sm wrap-break-word text-ink-400">{explainActivity(item)}</p>
           {decision?.kind === 'pending_approval' && (
-            <div className="max-sm:[&_button]:min-h-11 max-sm:[&_button]:px-5">
+            <div className="flex flex-wrap items-center gap-3 max-sm:[&_button]:min-h-11 max-sm:[&_button]:px-5">
+              <CalledAt at={callout?.timestamp ?? decision.at} />
               <Outcome decision={decision} />
             </div>
           )}

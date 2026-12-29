@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  RouterProvider,
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+} from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
@@ -58,11 +64,20 @@ async function renderDashboard() {
   // router loads it before rendering, and so does this.
   await Dashboard.preload?.()
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const router = createRouter({
+    routeTree: createRootRoute({
+      component: () => (
+        <AccountGate>
+          <Dashboard />
+        </AccountGate>
+      ),
+    }),
+    history: createMemoryHistory(),
+  })
+  await router.load()
   const utils = render(
     <QueryClientProvider client={queryClient}>
-      <AccountGate>
-        <Dashboard />
-      </AccountGate>
+      <RouterProvider router={router as never} />
     </QueryClientProvider>,
   )
   return { queryClient, ...utils }
@@ -354,4 +369,47 @@ test('with live updates down, the dashboard says waiting trades may be missing',
   await waitFor(() =>
     expect(container.textContent).toContain('waiting for your approval may be missing'),
   )
+})
+
+const DAY_MS = 24 * 60 * 60_000
+const waitingSince = (messageId: string, daysAgo: number): Decision => ({
+  ...PARKED,
+  messageId,
+  at: new Date(Date.now() - daysAgo * DAY_MS).toISOString(),
+})
+
+test('each Approve says when the trade was called, and how old it is once that is days', async () => {
+  const old = waitingSince('harvey-open', 30)
+  api.fetchBook.mockResolvedValue({
+    ...EMPTY_BOOK,
+    open: [position({ messageId: old.messageId, ticker: 'QQQ', openedAt: old.at, decision: old })],
+  })
+  const { container, queryClient } = await renderDashboard()
+  await act(async () => {
+    queryClient.setQueryData<Decision[]>(['decisions'], [old, { ...waitingSince('new', 0), ticker: 'AMD' }])
+  })
+  await waitFor(() => expect(container.querySelector('article')?.textContent).toMatch(/Called .+\(30 days ago\)/))
+  const rows = Array.from(container.querySelectorAll('section li'))
+  expect(rows.find((row) => row.textContent?.startsWith('QQQ'))?.textContent).toMatch(/Called .+\(30 days ago\)/)
+  const fresh = rows.find((row) => row.textContent?.startsWith('AMD'))?.textContent
+  expect(fresh).toMatch(/Called /)
+  expect(fresh).not.toContain('ago')
+})
+
+test('the banner lists the newest waiting trades and links to Activity for the rest', async () => {
+  api.fetchBook.mockResolvedValue(EMPTY_BOOK)
+  const { container, queryClient } = await renderDashboard()
+  await act(async () => {
+    queryClient.setQueryData<Decision[]>(
+      ['decisions'],
+      Array.from({ length: 8 }, (_, n) => ({ ...waitingSince(`waiting-${n}`, n), reason: `waiting ${n}` })),
+    )
+  })
+  const heading = await within(container).findByText('8 trades awaiting your approval')
+  const banner = heading.closest('section')!
+  expect(Array.from(banner.querySelectorAll('li'), (row) => row.textContent?.match(/waiting \d/)?.[0])).toEqual(
+    [0, 1, 2, 3, 4].map((n) => `waiting ${n}`),
+  )
+  const link = within(banner).getByRole('link', { name: 'See the other 3 in Activity' })
+  expect(link.getAttribute('href')).toBe('/activity')
 })

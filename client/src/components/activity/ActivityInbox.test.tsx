@@ -347,3 +347,29 @@ test('an approved trade whose order state is unknown says so and needs attention
   expect(drawer.textContent).not.toContain('0 of 4')
   expect(within(drawer).queryByRole('button', { name: 'Approve' })).toBeNull()
 })
+
+test('the drawer says when a waiting trade was called, also without its message', async () => {
+  api.fetchCallouts.mockResolvedValue([])
+  const queryClient = renderInbox('all')
+  await screen.findByText('No recent activity.')
+  const DAY_MS = 24 * 60 * 60_000
+  deliverDecisions(queryClient, [{ ...PENDING, at: new Date(Date.now() - 30 * DAY_MS).toISOString() }])
+  await screen.findByText('awaiting approval: buy 4 NVDA')
+  expect(openDetails(/^Details of NVDA/).textContent).toMatch(/Called .+\(30 days ago\)/)
+})
+
+test('a fill the stream missed shows once the feed has it', async () => {
+  const working: Decision = { ...PENDING, kind: 'submitted', order: { ...PENDING.order!, status: 'queued' } }
+  const filled: Decision = { ...working, order: { ...working.order!, status: 'filled', averageFillPrice: 172.5 } }
+  const nvda = callout('demon-1', 'Demon', 'Buying NVDA here')
+  api.fetchCallouts.mockResolvedValue([{ ...nvda, decision: working }])
+  const queryClient = renderInbox()
+  await screen.findByText('Demon')
+  deliverDecisions(queryClient, [working])
+  expect(screen.getAllByText('working').length).toBeGreaterThan(0)
+
+  api.fetchCallouts.mockResolvedValue([{ ...nvda, decision: filled }])
+  await act(() => queryClient.invalidateQueries({ queryKey: ['callouts'] }))
+  expect((await screen.findAllByText('filled @ $172.50')).length).toBeGreaterThan(0)
+  expect(screen.queryByText('working')).toBeNull()
+})

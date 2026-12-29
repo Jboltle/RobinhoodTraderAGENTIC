@@ -1,8 +1,9 @@
-import { createFileRoute } from '@tanstack/react-router'
+import { Link, createFileRoute } from '@tanstack/react-router'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import type { UseQueryResult } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 
+import { CalledAt } from '../components/CalledAt'
 import { CalloutCard } from '../components/CalloutCard'
 import { PositionsTable } from '../components/PositionsTable'
 import { Outcome, TradesTable, chipClass } from '../components/TradesTable'
@@ -32,6 +33,9 @@ export const Route = createFileRoute('/')({ component: Dashboard, ssr: false })
 
 /** Fallback cadence; the SSE `book` frame invalidates this query on every change. */
 const BOOK_POLL_MS = 60_000
+
+/** One screen's worth: the book sits below them, and Activity lists every one. */
+const PENDING_SHOWN = 5
 
 const CLOSED_HEADING: Record<BookPeriod, string> = {
   today: 'Closed today',
@@ -73,7 +77,7 @@ function Dashboard() {
           {LIVE_DOWN_TEXT}
         </p>
       )}
-      {pending.length > 0 && <PendingApprovals decisions={pending} />}
+      {pending.length > 0 && <PendingApprovals decisions={pending} callouts={callouts.data ?? []} />}
 
       <Book
         callers={callers.data ?? []}
@@ -140,23 +144,36 @@ function Dashboard() {
 // Pending approvals — one row per parked trade, each with its own controls
 // =============================================================================
 
-function PendingApprovals({ decisions }: { decisions: Decision[] }) {
+function PendingApprovals({
+  decisions,
+  callouts,
+}: {
+  /** Newest first. */
+  decisions: Decision[]
+  callouts: CalloutItem[]
+}) {
+  const calledAt = new Map(callouts.map((callout) => [callout.messageId, callout.timestamp]))
+  const hiddenCount = decisions.length - PENDING_SHOWN
   return (
     <section className="rounded-2xl border border-warn/40 bg-warn/8 px-5 py-3">
       <p className="mb-2 text-sm font-medium text-white">
         {decisions.length} trade{decisions.length === 1 ? '' : 's'} awaiting your approval
       </p>
       <ul className="flex flex-col gap-2">
-        {decisions.map((decision) => (
+        {decisions.slice(0, PENDING_SHOWN).map((decision) => (
           <li key={decision.messageId} className="flex flex-wrap items-center gap-3 text-sm">
             <span className="font-semibold text-white">{decision.ticker ?? '—'}</span>
-            <span className="min-w-0 flex-1 truncate text-xs text-ink-400" title={decision.reason}>
-              {decision.reason}
-            </span>
+            <span className="min-w-0 grow basis-60 text-xs text-ink-400">{decision.reason}</span>
+            <CalledAt at={calledAt.get(decision.messageId) ?? decision.at} />
             <Outcome decision={decision} />
           </li>
         ))}
       </ul>
+      {hiddenCount > 0 && (
+        <Link to="/activity" className="mt-2 inline-block text-sm text-brand hover:underline">
+          See the other {hiddenCount} in Activity
+        </Link>
+      )}
     </section>
   )
 }
