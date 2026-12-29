@@ -7,7 +7,10 @@ import { describe, expect, it } from 'vitest';
 import {
   CLOSING_TRIM_CARDS,
   DOUBTFUL_TRIM_NOTES,
+  DOUBTFUL_UPDATE_CARDS,
   HARMLESS_TRIM_NOTES,
+  PAIR_NOTE_ALONE,
+  PAIRED_UPDATE_CARDS,
   SOLD_ALL_CARDS,
   SOLD_ALL_PUT_CARD,
   TRIM_CARDS,
@@ -150,6 +153,25 @@ describe('readMessage — card layouts seen in the capture', () => {
 
   it.each(Object.entries(CLOSING_TRIM_CARDS))('sells everything on a TRIM card that closes with %s', (_case, card) => {
     expect(read(card)).toMatchObject({ kind: 'full_exit', target: XYZ_CALL });
+  });
+
+  it.each(Object.entries(PAIRED_UPDATE_CARDS))(
+    'reads an update on one half of a pair, with %s, as about that half only',
+    (_case, [type, card]) => {
+      expect(read(card)).toEqual({
+        kind: 'close_or_trim',
+        target: contract('XYZ', 100, type, '2026-01-16'),
+        soldTotal: null,
+      });
+    }
+  );
+
+  it('sells nothing on "it has already trimmed" alone', () => {
+    expect(read(PAIR_NOTE_ALONE)).toMatchObject({ kind: 'unclear' });
+  });
+
+  it.each(Object.entries(DOUBTFUL_UPDATE_CARDS))('flags an update with %s', (_case, card) => {
+    expect(read(card)).toMatchObject({ kind: 'unclear' });
   });
 
   it.each(Object.entries(WORD_TICKER_CARDS))('reads a ticker that is also a word on %s', (_case, [kind, card]) => {
@@ -350,6 +372,65 @@ describe("readMessage — the Caller's own words", () => {
     const reading = read('Might trim XYZ, secret-room-words');
     if (reading.kind !== 'unclear') throw new Error('expected an unclear message');
     expect(reading.problem).not.toContain('secret-room-words');
+  });
+});
+
+describe('readMessage — hand-written layouts seen in the capture', () => {
+  const PARTIAL_XYZ = { kind: 'partial_contract', ticker: 'XYZ', stated: { strike: 100, optionType: 'call' } };
+  const FOOTER = '-# None of this is financial advice';
+
+  it.each([
+    ['a trim, its result and most still held', '<@&123> Trim XYZ here\n1.00 - 1.40 ✅ 40%\nHolding most.', 'trim', XYZ],
+    ['the same with no space before the check', 'Trim XYZ here\n1.00 - 1.40✅ 40%\nHolding most', 'trim', XYZ],
+    ['the same with an average', 'Trim XYZ here\n1.00 (0.90) - 1.40 ✅ 55%\nHolding most.', 'trim', XYZ],
+    ['a close and "green is green"', '<@&123> Closed XYZ here\nGreen is green', 'full_exit', XYZ],
+    ['a contract closed at a loss', 'Closed $XYZ 100c 1/16 at -30%‼️\n\n<@&123>', 'full_exit', XYZ_CALL],
+    ['the last of a contract closed', 'Closed my last $XYZ 100c 1/16 at 80%‼️🔥🔥🔥\n\n<@&123>', 'full_exit', XYZ_CALL],
+    ['a contract closed at a gain with no sign', 'Closed $XYZ 100c 1/16 at 80%‼️', 'full_exit', XYZ_CALL],
+    ['a contract stopped out', 'Stopped out of these $XYZ 100c 1/16 at -30%‼️\n\n<@&123>', 'full_exit', XYZ_CALL],
+    ['a trimmed strike', `<@&123>\n**XYZ 100C trimmed @ 1.40**\n\n${FOOTER}`, 'trim', PARTIAL_XYZ],
+    [
+      'a trimmed strike with its gain and runners',
+      `<@&123>\n**XYZ 100C trimmed @ 1.40**\n**$1,040 gain 40%**\n**Holding runners 105-110 target**\n\n${FOOTER}`,
+      'trim',
+      PARTIAL_XYZ,
+    ],
+  ])('reads %s', (_case, text, kind, target) => {
+    expect(read(text)).toEqual({ kind, target, soldTotal: null });
+  });
+
+  it.each([
+    ['a full exit that holds most', 'Closed XYZ here\nHolding most'],
+    ['a full exit with a result that holds most', 'Closed XYZ here\n1.00 - 1.40 ✅ 40%\nHolding most'],
+    ['a full exit of everything that holds most', 'Fully out of XYZ, holding most'],
+    ['most held with no sale', 'XYZ here\n1.00 - 1.40 ✅ 40%\nHolding most, trim done'],
+    ['a trim whose ticker is on another line', 'XYZ\nTrim here\nHolding most'],
+    ['a trim of two tickers', 'Trim XYZ and ABC here\nHolding most'],
+    ['a trim holding most of another ticker', 'Trim XYZ here\nHolding most ABC'],
+    ['a price range that may be a plan', 'Trim XYZ here\n105 - 110 40%\nHolding most'],
+    ['a trim by someone else', 'Bob trim XYZ here\nHolding most'],
+    ['a trim that pings a person', 'Trim XYZ here <@123>\nHolding most'],
+    ['a trim as a question', 'Trim XYZ here?\nHolding most'],
+    ['a trim that may come', 'Maybe trim XYZ here\nHolding most'],
+    ['a result line and an unknown remark', 'Trim XYZ here\n1.00 - 1.40 ✅ 40%\nSomething else most'],
+    ['a close with an unknown remark', 'Closed XYZ here\nBlue is blue'],
+    ['a close with an unknown remark after the known one', 'Closed XYZ here\nGreen is green\nOther words'],
+    ['a ticker closed at a percentage, which may be a share', 'Closed XYZ at 50%'],
+    ['a strike closed at a percentage, with no date', 'Closed XYZ 100C at 50%‼️'],
+    ['the last of a ticker closed at a percentage', 'Closed my last XYZ at 50%‼️'],
+    ['a contract closed at a level', 'Closed $XYZ 100c 1/16 at 105 or so‼️'],
+    ['half a contract closed at a percentage', 'Closed XYZ 100C 1/16 half at 50%‼️'],
+    ['a contract that is up, with advice', '$XYZ 100c 1/16 up 80%‼️ (trim)'],
+    ['a ticker trimmed at a price', 'XYZ trimmed @ 1.40'],
+    ['a strike someone else trimmed', 'Bob XYZ 100C trimmed @ 1.40'],
+    ['two strikes trimmed', 'XYZ 100C, XYZ 105C trimmed @ 1.40'],
+    ['a trimmed strike with another contract as a target', 'XYZ 100C trimmed @ 1.40\nHolding runners XYZ 105C target'],
+    ['a trimmed strike with unknown small print', 'XYZ 100C trimmed @ 1.40\n-# None of this is mine'],
+    ['a trimmed strike with days to expiry', 'XYZ 100C 3dte trimmed @ 1.40'],
+    ['a close with a gain line meant for trims', 'Closed XYZ here\n$40 gain 40%'],
+    ['a stop that has not been hit', 'Not stopped out of these $XYZ 100c 1/16 at -30%‼️'],
+  ])('flags %s', (_case, text) => {
+    expect(read(text)).toMatchObject({ kind: 'unclear' });
   });
 });
 

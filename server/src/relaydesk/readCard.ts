@@ -30,6 +30,19 @@ const CONTRACT_SLOTS = [
 /** The bot adds this once a trim pays for the rest. Its "can no" is not about the sale. */
 const STOP_NOTE =
   /\bStop moved to break-?even\.\s*Trim filled at [^\n—]{1,80}—[^\n.]{0,80}\bcan no\b[^\n.]{0,80}\.[^\S\n]*$/gim;
+/** A filler word in the bot's line about a pair. One that casts doubt or tells of a sale is not the bot's. */
+const PAIR_WORD = String.raw`(?!(?:if|unless|once|when|until|might|may|maybe|can|could|would|should|will|shall|possibly|probably|likely|not?|never|without|want|wait|hope|try|soon|later|next|trim|sell|sold|sale|close|closed|exit|exited|out)\b)[a-z]+`;
+/**
+ * The bot adds this line to an update on one half of a call and put pair. It is
+ * about the other half, so neither its contract nor its "already trimmed" counts.
+ */
+const PAIR_NOTE = new RegExp(
+  String.raw`^[^\S\n]*🔗 ${PAIR_WORD} with the (\d+(?:\.\d+)?[CP]) — ` +
+    String.raw`(?:both ${PAIR_WORD} now run the ${PAIR_WORD} plan` +
+    String.raw`|this (?:${PAIR_WORD} ){1,4}the ${PAIR_WORD} plan; the \1 ${PAIR_WORD} its own ${PAIR_WORD} \(it has already trimmed\))` +
+    String.raw`\.[^\S\n]*$`,
+  'gim'
+);
 /** The Caller's own remarks at the end of a Trimming card. */
 const TRIMMING_NOTES = /^\W*Notes:[\s\S]*/m;
 /** A note that is about the sale, or that may take it back. */
@@ -66,7 +79,7 @@ export const withoutCloseOrTrim = (text: string): string => text.replace(CLOSE_O
  * notes count only where they are about that sale.
  */
 export function openToDoubt(text: string): string {
-  const words = withoutCloseOrTrim(text).replace(STOP_NOTE, ' ');
+  const words = withoutCloseOrTrim(text).replace(PAIR_NOTE, ' ').replace(STOP_NOTE, ' ');
   const isPricedTrim = /Value:.*\d/.test(words.match(TRIMMING_CARD)?.[0] ?? '');
   return isPricedTrim ? words.replace(TRIMMING_NOTES, notesOnSale) : words;
 }
@@ -83,7 +96,7 @@ const isUpdate = (text: string): boolean => withoutCloseOrTrim(text) !== text;
 export const isCard = (text: string): boolean => HEADED_CARD.test(text) || TRIMMING_CARD.test(text) || isUpdate(text);
 
 export function readCard(text: string, occurredAt: Date): ExitReading | UnclearReading {
-  const words = withoutCloseOrTrim(text);
+  const words = withoutCloseOrTrim(text).replace(PAIR_NOTE, ' ');
 
   const totals = [...words.matchAll(SOLD_TOTAL)].map(([, sold, size]) => ({
     totalSoldSoFar: Number(sold),

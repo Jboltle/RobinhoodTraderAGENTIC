@@ -32,6 +32,8 @@ interface SaleForm {
   readonly tense: Tense;
   /** Matches one whole clause. `sold` holds what was sold and any remark after it. */
   readonly pattern: RegExp;
+  /** How much of the contract the clause must name, where a ticker alone would leave the wording open to doubt. */
+  readonly mustName?: 'strike' | 'contract';
 }
 
 interface Sale {
@@ -47,10 +49,11 @@ const SHARE = String.raw`(?:half|some|most|part|a (?:few|bit|little|third|quarte
 const SHARE_SOLD = String.raw`(?!(?:some|a few) (?!(?:of|my|our) ).*(?:\bcalls?|\bputs?|\d ?[cp])\b)${SHARE}`;
 const EVERYTHING = String.raw`(?:all|everything|100%|(?:the|my) (?:rest|remaining|remainder|last))`;
 
-const form = (kind: SaleForm['kind'], tense: Tense, pattern: string): SaleForm => ({
+const form = (kind: SaleForm['kind'], tense: Tense, pattern: string, mustName?: SaleForm['mustName']): SaleForm => ({
   kind,
   tense,
   pattern: new RegExp(`^${pattern}$`, 'i'),
+  ...(mustName && { mustName }),
 });
 
 /** The first form that matches decides, so the narrower ones come first. */
@@ -62,6 +65,7 @@ const SALE_FORMS: readonly SaleForm[] = [
     'present',
     String.raw`(?:${PRICE} ?[-–] ?)?(?:(?:1st|2nd|3rd|first|second|third|another) )?trim(?: ${SHARE})?(?: off| on)? (?<sold>.+)`
   ),
+  form('trim', 'past', String.raw`(?<sold>.+) trimmed (?:@|at) ?${PRICE}`, 'strike'),
   form('trim', 'past', String.raw`${SPEAKER}(?:sold|closed) ${SHARE_SOLD} (?<sold>.+)`),
   form('trim', 'present', String.raw`${SPEAKER}(?:selling|sell) ${SHARE_SOLD} (?<sold>.+)`),
   form(
@@ -72,6 +76,9 @@ const SALE_FORMS: readonly SaleForm[] = [
   form('trim', 'present', String.raw`(?<sold>.+) runners? only`),
   form('trim', 'present', String.raw`runners? only (?:on|for|in) (?<sold>.+)`),
   form('full_exit', 'past', String.raw`sold all exit \d+% (?<sold>.+)`),
+  // "Closed XYZ at 50%" may mean half of it. Beside a full contract, 50% is the gain.
+  form('full_exit', 'past', String.raw`${SPEAKER}closed(?: my last)? (?<sold>.+) at \d+(?:\.\d+)?%`, 'contract'),
+  form('full_exit', 'past', String.raw`${SPEAKER}stopped out of these (?<sold>.+)`, 'contract'),
   form('full_exit', 'past', String.raw`${SPEAKER}(?:sold|closed|exited|out of) ${EVERYTHING} (?<sold>.+)`),
   form('full_exit', 'past', String.raw`${SPEAKER}stopped out (?:of|on) (?<sold>.+)`),
   form('full_exit', 'past', String.raw`${SPEAKER}(?:closed|exited)(?: out)?(?: of)? (?<sold>.+)`),
@@ -101,18 +108,31 @@ const REMARKS: Record<Tense, readonly RegExp[]> = {
 const DETERMINER = /^(?:(?:my|our|the|all|of) )+/i;
 const POSITION_NOUN = / (?:position|contracts|cons|trade)$/i;
 
+/** "1.00 - 1.40 ✅ 40%". Without the check mark, the range may be a plan. */
+const TRIM_RESULT = new RegExp(
+  String.raw`^[^\S\n]*${PRICE}(?: \(${PRICE}\))? ?[-–] ?${PRICE} ?✅ ?\+?\d[\d,]*(?:\.\d+)?%[^\S\n]*$`,
+  'gm'
+);
+const DISCLAIMER = /^[^\S\n]*-# None of this is (?:financial|investment|investing) advice\.?[^\S\n]*$/gim;
+
 const CLAUSE_END = /\n+|[,;]\s+|[.!…]+(?=\s|$)/;
-const DECORATION = /[🔥🚀✅💰💵🤑🎉📈📉🏁💪👏🙌🟢🔴]\uFE0F?|✂\uFE0F?/gu;
+const DECORATION = /[🔥🚀✅💰💵🤑🎉📈📉🏁💪👏🙌🟢🔴]\uFE0F?|[✂‼]\uFE0F?/gu;
 const HARMLESS =
-  /^(?:(?:nice|great|good|solid|easy|quick|clean|big|huge|trades?|wins?|winner|gains?|profits?|money|boom|gg|lfg|team|guys|fam|today|here|now|thanks|well done)(?: |$))+$|^\+\d+(?:\.\d+)?%$/i;
+  /^(?:(?:nice|great|good|solid|easy|quick|clean|big|huge|trades?|wins?|winner|gains?|profits?|money|boom|gg|lfg|team|guys|fam|today|here|now|thanks|well done)(?: |$))+$|^\+\d+(?:\.\d+)?%$|^green is green$/i;
 const KEEPS_REST =
-  /^(?:still )?(?:holding|riding|letting|leaving|keeping) (?:the |my |some )?(?:rest|runners?|remaining|remainder)(?: run| ride)?$|^runners? only$|^(?:the )?rest (?:is )?(?:riding|running)$/i;
+  /^(?:still )?(?:holding|riding|letting|leaving|keeping) (?:the |my |some )?(?:rest|runners?|remaining|remainder)(?: run| ride)?$|^runners? only$|^(?:the )?rest (?:is )?(?:riding|running)$|^holding most$/i;
+const TRIM_REMARK = new RegExp(
+  String.raw`^\$\d[\d,]*(?:\.\d+)? gain \d[\d,]*(?:\.\d+)?%$|^holding runners ${PRICE} ?[-–] ?${PRICE} target$`,
+  'i'
+);
 const KEEPS_NOTHING = /^(?:nothing left|none left|flat(?: now)?)$/i;
 
 const UNKNOWN_FORM = 'may be a sale, but is not worded in a form we know';
 
 export function readHandwritten(text: string, occurredAt: Date): ExitReading | UnclearReading {
-  const clauses = text
+  const ownWords = text.replace(DISCLAIMER, ' ');
+  const besideResult = ownWords.replace(TRIM_RESULT, ' ');
+  const clauses = besideResult
     .replace(DECORATION, ' ')
     .split(CLAUSE_END)
     .map((clause) => clause.replace(/\s+/g, ' ').trim())
@@ -132,8 +152,9 @@ export function readHandwritten(text: string, occurredAt: Date): ExitReading | U
   if (sales.some(({ target }) => !isSameTarget(target, first.target))) return unclear('sells more than one trade');
 
   const kind = sales.some((sale) => sale.kind === 'full_exit') ? 'full_exit' : 'trim';
-  const fitsSale = kind === 'full_exit' ? KEEPS_NOTHING : KEEPS_REST;
-  if (!remarks.every((remark) => HARMLESS.test(remark) || fitsSale.test(remark))) return unclear(UNKNOWN_FORM);
+  if (kind === 'full_exit' && besideResult !== ownWords) return unclear(UNKNOWN_FORM);
+  const known = kind === 'full_exit' ? [HARMLESS, KEEPS_NOTHING] : [HARMLESS, KEEPS_REST, TRIM_REMARK];
+  if (!remarks.every((remark) => known.some((pattern) => pattern.test(remark)))) return unclear(UNKNOWN_FORM);
 
   return { kind, target: first.target, soldTotal: sales.find((sale) => sale.soldTotal)?.soldTotal ?? null };
 }
@@ -156,7 +177,7 @@ function readSale(clause: string, occurredAt: Date): Sale | UnclearReading | nul
 }
 
 function withTarget(
-  { kind, tense }: Pick<SaleForm, 'kind' | 'tense'>,
+  { kind, tense, mustName }: Omit<SaleForm, 'pattern'>,
   sold: string,
   soldTotal: SoldTotal | null,
   occurredAt: Date
@@ -164,7 +185,14 @@ function withTarget(
   const remarks = kind === 'trim' && tense === 'past' ? [...REMARKS.past, TRIMMED_PERCENT] : REMARKS[tense];
   const named = withoutRemarks(sold, remarks).replace(DETERMINER, '').replace(POSITION_NOUN, '');
   const reading = readNamedTrade(named, occurredAt);
-  return 'problem' in reading ? unclear(reading.problem) : { kind, target: reading.target, soldTotal };
+  if ('problem' in reading) return unclear(reading.problem);
+  if (!namesEnough(reading.target, mustName)) return unclear(UNKNOWN_FORM);
+  return { kind, target: reading.target, soldTotal };
+}
+
+function namesEnough(target: ExitTarget, mustName: SaleForm['mustName']): boolean {
+  if (mustName === undefined || target.kind === 'contract') return true;
+  return mustName === 'strike' && target.kind === 'partial_contract' && target.stated.strike !== undefined;
 }
 
 function withoutRemarks(sold: string, remarks: readonly RegExp[]): string {

@@ -76,6 +76,49 @@ export const CLOSING_TRIM_CARDS: Record<string, string> = {
   'a loss': trim({ gain: '-40%' }, ['Sold **15 of 15** @ **$0.60** · **position closed**.'], 'Result'),
 };
 
+const update = (notes: readonly string[], facts: CardFacts = {}): string =>
+  lines(
+    heading('🚀', facts),
+    '**$1.00 → $1.25** · +25.0% (+$25.00/contract)',
+    '**Close or trim & set SL to breakeven.**',
+    BOARD_LINK,
+    '',
+    '**Notes:**',
+    ...notes
+  );
+
+const RISK_NOTE = '⚠️ Lotto Trade — RISKY';
+/** A Caller may hold a call and a put as a pair. Each card is about the contract in its heading only. */
+const SHARED_PLAN = '🔗 Matched with the 95P — both halves now run the joint plan.';
+const OWN_PLAN =
+  '🔗 Matched with the 95P — this half follows the joint plan; the 95P keeps its own exits (it has already trimmed).';
+
+/** The four forms of the bot's line, on the card of a call and of a put. */
+export const PAIRED_UPDATE_CARDS: Record<string, readonly [type: 'call' | 'put', card: string]> = {
+  'a shared plan with a put': ['call', update([SHARED_PLAN])],
+  'a shared plan with a call': ['put', update([SHARED_PLAN.replace('95P', '105C')], { type: 'Put' })],
+  'its own plan beside a put': ['call', update([OWN_PLAN])],
+  'its own plan beside a call': ['put', update([OWN_PLAN.replaceAll('95P', '105C')], { type: 'Put' })],
+  'a risk note and a shared plan': ['call', update([RISK_NOTE, SHARED_PLAN])],
+  'a risk note and its own plan': ['call', update([RISK_NOTE, OWN_PLAN])],
+};
+
+export const PAIR_NOTE_ALONE = OWN_PLAN;
+
+/** Notes that look like the bot's line about the pair, but say something else. */
+export const DOUBTFUL_UPDATE_CARDS: Record<string, string> = {
+  'a pair note with more after it': update([`${SHARED_PLAN} Sell the 95P first`]),
+  'a pair note about two other contracts': update([OWN_PLAN.replace('the 95P keeps', 'the 90P keeps')]),
+  'a doubt word added to a shared plan': update([SHARED_PLAN.replace('now run', 'might now run')]),
+  "a doubt word in place of one of the bot's": update([OWN_PLAN.replace('half follows', 'should follow')]),
+  'a doubt word on the line after it': update([OWN_PLAN, 'Maybe hold this one']),
+  'a doubt word before it': update([`Maybe ${SHARED_PLAN}`]),
+  'a pair note and no contract of its own': `Close or trim & set SL to breakeven.\n${OWN_PLAN}`,
+  'a second contract': update(['Also in the 95P']),
+  'a plan of its own': update(['The plan is to sell at $2.00']),
+  'a pair note and a condition': update([SHARED_PLAN, 'Only if it holds 95']),
+};
+
 /** Tickers that are also words. Their place on the card says which they are. */
 export const WORD_TICKER_CARDS: Record<string, readonly [kind: string, card: string]> = {
   'a sold-all card': ['full_exit', soldAll({ ticker: 'NOW' }, ...DAY_RESULT)],
