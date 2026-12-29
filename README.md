@@ -490,6 +490,8 @@ Per user, not per environment. Each user owns one row in `settings`, edited from
 
 `maxTradesPerDay` and `cooldownSeconds` are enforced against the `trades` table rather than an in-process counter, so they hold across restarts. They are checked when the callout arrives, which for an approval-mode trade is not when it is submitted — approving a backlog can therefore outrun the daily cap.
 
+**Approving a trade sends it at most once.** Approve takes the trade in the database before calling the broker, so two tabs, two clicks or two trader processes cannot both send it. Until the broker's answer is saved, the trade reads `order_unknown`. If the trader stops in between, it stays that way and is never sent again: check the broker account to see whether the order was placed.
+
 The one remaining env-level control is `TRADE_EXECUTION_MODE`, a global kill-switch enforced in front of every broker write (`guardWrites` in [`server/src/trader/broker/writeGuard.ts`](server/src/trader/broker/writeGuard.ts), applied to each broker the registry opens) and at the gates that lead to it. It can only tighten: a trader booted in `approval` mode parks every callout-driven trade regardless of the account's own `executionMode` and rejects the dashboard's Approve button with a 409, so no callout ever submits; Max Loss, which the user opted into as protection, still flattens. `read_only` goes further and stops every broker write, Max Loss included — a breach is logged, not sold — which is what a historical replay runs with. `paper_only`, which staging runs with, is `read_only` for every account except a paper one, and `immediate` for that one. Unset means `immediate`: the per-account setting decides. The mode is logged once at boot (`execution policy`).
 
 ## Project layout

@@ -347,6 +347,7 @@ export type RejectionCode =
   | 'cooldown_active'       // per-ticker cooldown still running
   | 'insufficient_capital'  // buying power zero or trade unviable at current balance
   | 'futures_not_enabled'   // futures callout on an account whose futures expansion cannot execute yet
+  | 'order_unknown'         // approved and handed to the broker, but no answer was saved: it may have been placed
   | 'execution_error';      // broker/quote/order call failed
 
 // =============================================================================

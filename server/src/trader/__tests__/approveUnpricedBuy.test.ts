@@ -288,7 +288,7 @@ describe('approving a held unpriced buy', () => {
     expect(placed).toMatchObject([{ type: 'limit', limitPrice: 84, quantity: 5 }]);
   });
 
-  it('refuses a second approve or a reject while the new quote is being read', async () => {
+  it('honours a reject that arrives while the new quote is being read', async () => {
     hold(HELD_OPTION, {});
     const broker = harness.fakeBroker(ACCOUNT_ID);
     let answerQuote = (_quote: BuyQuote): void => {};
@@ -296,16 +296,15 @@ describe('approving a held unpriced buy', () => {
       () => new Promise((resolve) => { answerQuote = resolve; })
     );
 
-    const first = post();
+    const approving = post();
     await vi.waitFor(() => expect(broker.getBuyQuote).toHaveBeenCalled());
-    expect((await post()).statusCode).toBe(409);
-    expect((await post('reject')).statusCode).toBe(409);
+    expect((await post('reject')).statusCode).toBe(200);
     answerQuote({ price: 1, minTicks: null });
 
-    expect((await first).statusCode).toBe(200);
-    expect(placedOrders(broker, 'option')).toHaveLength(1);
+    expect((await approving).statusCode).toBe(409);
+    expect(placedOrders(broker, 'option')).toEqual([]);
     const [stored] = await harness.db.listDecisions(ACCOUNT_ID, 10);
-    expect(stored?.kind).toBe('submitted');
+    expect(stored?.kind).toBe('rejected');
   });
 });
 
