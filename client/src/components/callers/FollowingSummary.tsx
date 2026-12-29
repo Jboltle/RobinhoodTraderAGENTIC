@@ -1,37 +1,41 @@
 import type { Caller } from '../../lib/api'
+import type { FollowingDraft } from '../../lib/useFollowingDraft'
 
 interface FollowingSummaryProps {
-  followed: string[] | null
+  draft: FollowingDraft
   roster: readonly Caller[]
-  onChange: (value: string[] | null) => void
+  disabled: boolean
 }
 
 /** "Following 4 of 7 Callers", with Select all and Clear all beside it. */
-export function FollowingSummary({ followed, roster, onChange }: FollowingSummaryProps) {
-  const followedCount = roster.filter((c) => followed?.includes(c.authorId)).length
+export function FollowingSummary({ draft, roster, disabled }: FollowingSummaryProps) {
   return (
     <div className="flex flex-wrap items-center gap-3 text-xs">
-      <span className="text-ink-400">
-        {followed === null
-          ? 'Following everyone — including Callers added later'
-          : `Following ${followedCount} of ${roster.length} Callers`}
-      </span>
-      {/* The explicit roster, not `null`: a Caller added later must never be
-          followed without the user choosing them. */}
+      <span className="text-ink-400">{describeFollowing(draft.followed, roster)}</span>
       <button
         type="button"
-        className="text-brand hover:underline"
-        onClick={() => onChange(roster.map((c) => c.authorId))}
+        disabled={disabled || roster.length === 0}
+        className="text-brand hover:underline disabled:opacity-50"
+        onClick={draft.selectAll}
       >
         Select all
       </button>
       <button
         type="button"
-        className="text-ink-400 hover:underline"
-        onClick={() => onChange([])}
+        disabled={disabled}
+        className="text-ink-400 hover:underline disabled:opacity-50"
+        onClick={draft.clearAll}
       >
         Clear all
       </button>
     </div>
   )
+}
+
+function describeFollowing(followed: string[] | null, roster: readonly Caller[]): string {
+  if (followed === null) return 'Following everyone — including Callers added later'
+  const listed = roster.filter((caller) => followed.includes(caller.authorId)).length
+  const unlisted = followed.length - listed
+  const summary = `Following ${listed} of ${roster.length} Callers`
+  return unlisted === 0 ? summary : `${summary}, and ${unlisted} not listed here`
 }

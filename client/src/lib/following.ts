@@ -1,18 +1,61 @@
 /**
- * Toggle one Caller in a Following list. `null` means "follow everyone,
- * including future Callers", so the first deselect materializes it into an
- * explicit list of every current roster ID minus the clicked one — the user
- * never sees the null/array mechanics.
+ * An unsaved edit to Following, kept as what changed rather than as the
+ * resulting list, so that saving applies it to whatever the list is by then:
+ * another tab may have followed or unfollowed someone in the meantime.
  */
-export function toggleCaller(
-  followed: string[] | null,
-  rosterIds: string[],
-  authorId: string,
+export interface FollowingEdit {
+  /** Clear all: start from nobody, not from the saved list. */
+  cleared: boolean
+  follow: readonly string[]
+  unfollow: readonly string[]
+}
+
+export const NO_FOLLOWING_EDIT: FollowingEdit = { cleared: false, follow: [], unfollow: [] }
+export const CLEAR_ALL_EDIT: FollowingEdit = { ...NO_FOLLOWING_EDIT, cleared: true }
+
+/** The explicit roster, not `null`: a Caller added later must never be followed unchosen. */
+export const selectAllEdit = (rosterIds: readonly string[]): FollowingEdit => ({
+  ...NO_FOLLOWING_EDIT,
+  follow: rosterIds,
+})
+
+export const isFollowed = (followed: readonly string[] | null, authorId: string): boolean =>
+  followed === null || followed.includes(authorId)
+
+/**
+ * The list an edit leads to. `null` means "follow everyone, including future
+ * Callers", so any edit to it starts from every Caller on the roster now.
+ */
+export function applyFollowingEdit(
+  saved: string[] | null,
+  edit: FollowingEdit,
+  rosterIds: readonly string[],
 ): string[] | null {
-  if (followed === null) return rosterIds.filter((id) => id !== authorId)
-  return followed.includes(authorId)
-    ? followed.filter((id) => id !== authorId)
-    : [...followed, authorId]
+  if (!edit.cleared && edit.follow.length === 0 && edit.unfollow.length === 0) return saved
+  const followed = new Set(edit.cleared ? [] : (saved ?? rosterIds))
+  for (const id of edit.unfollow) followed.delete(id)
+  for (const id of edit.follow) followed.add(id)
+  return [...followed]
+}
+
+/** The edit after one more click on a Caller; clicking twice leaves no trace of them. */
+export function toggleInEdit(
+  edit: FollowingEdit,
+  saved: string[] | null,
+  rosterIds: readonly string[],
+  authorId: string,
+): FollowingEdit {
+  const without: FollowingEdit = {
+    ...edit,
+    follow: edit.follow.filter((id) => id !== authorId),
+    unfollow: edit.unfollow.filter((id) => id !== authorId),
+  }
+  const wasFollowed = isFollowed(applyFollowingEdit(saved, edit, rosterIds), authorId)
+  const isUndone = isFollowed(applyFollowingEdit(saved, without, rosterIds), authorId) !== wasFollowed
+  if (isUndone) return without
+  return wasFollowed
+    ? { ...without, unfollow: [...without.unfollow, authorId] }
+    : { ...without, follow: [...without.follow, authorId] }
 }
 
 /**
@@ -24,7 +67,7 @@ export function isShownToFollower(
   authorId: string | null,
   followed: readonly string[] | null,
 ): boolean {
-  return followed === null || authorId == null || followed.includes(authorId)
+  return authorId == null || isFollowed(followed, authorId)
 }
 
 /** Same Callers followed, whatever the order. `null` equals only `null`. */
@@ -48,24 +91,13 @@ export interface TradeCallerFace {
   avatarUrl: string | null
 }
 
-/**
- * Resolve the Trades-table Caller cell from the feed Callout + Settings roster.
- * No Callout, or a Callout with no author identity → null (render as —).
- */
-export function resolveTradeCaller(
-  messageId: string,
-  calloutByMessageId: ReadonlyMap<
-    string,
-    { authorId: string | null; authorName: string }
-  >,
-  rosterByAuthorId: ReadonlyMap<
-    string,
-    { displayName: string; avatarUrl: string | null }
-  >,
-): TradeCallerFace | null {
-  const callout = calloutByMessageId.get(messageId)
-  if (!callout) return null
+type RosterFaces = ReadonlyMap<string, { displayName: string; avatarUrl: string | null }>
 
+/** Who posted a callout; null when it carries no author identity at all. */
+export function callerFace(
+  callout: { authorId: string | null; authorName: string },
+  rosterByAuthorId: RosterFaces,
+): TradeCallerFace | null {
   if (callout.authorId) {
     const roster = rosterByAuthorId.get(callout.authorId)
     return {
@@ -77,4 +109,17 @@ export function resolveTradeCaller(
   const name = callout.authorName.trim()
   if (!name) return null
   return { name, avatarUrl: null }
+}
+
+/**
+ * Resolve the Trades-table Caller cell from the feed Callout + Settings roster.
+ * No Callout, or a Callout with no author identity → null (render as —).
+ */
+export function resolveTradeCaller(
+  messageId: string,
+  calloutByMessageId: ReadonlyMap<string, { authorId: string | null; authorName: string }>,
+  rosterByAuthorId: RosterFaces,
+): TradeCallerFace | null {
+  const callout = calloutByMessageId.get(messageId)
+  return callout ? callerFace(callout, rosterByAuthorId) : null
 }

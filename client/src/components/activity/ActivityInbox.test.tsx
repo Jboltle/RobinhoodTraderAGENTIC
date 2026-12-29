@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  RouterProvider,
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+} from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { useState } from 'react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
@@ -44,7 +50,17 @@ const PENDING: Decision = {
   reason: 'awaiting approval: buy 4 NVDA',
   ticker: 'NVDA',
   action: 'buy',
-  order: null,
+  order: {
+    symbol: 'NVDA',
+    side: 'buy',
+    assetType: 'equity',
+    quantity: 4,
+    orderType: 'market',
+    limitPrice: null,
+    option: null,
+    orderId: null,
+    status: null,
+  },
 }
 
 function renderInbox(initialScope: CallerSelection = 'following') {
@@ -53,10 +69,14 @@ function renderInbox(initialScope: CallerSelection = 'following') {
     const [scope, setScope] = useState(initialScope)
     return <ActivityInbox scope={scope} onScopeChange={setScope} />
   }
+  const router = createRouter({
+    routeTree: createRootRoute({ component: Harness }),
+    history: createMemoryHistory(),
+  })
   render(
     <QueryClientProvider client={queryClient}>
       <ViewedAccountContext value={ACCOUNT_ID}>
-        <Harness />
+        <RouterProvider router={router as never} />
       </ViewedAccountContext>
     </QueryClientProvider>,
   )
@@ -74,6 +94,10 @@ beforeEach(() => {
   HTMLDialogElement.prototype.showModal = function showModal() {
     this.setAttribute('open', '')
   }
+  HTMLDialogElement.prototype.close = function close() {
+    this.removeAttribute('open')
+    this.dispatchEvent(new Event('close'))
+  }
 })
 
 afterEach(() => {
@@ -86,7 +110,7 @@ test("Following waits for the settings; everyone's activity never stands in", as
   renderInbox()
   await waitFor(() => expect(api.fetchSettings).toHaveBeenCalled())
   await act(async () => {})
-  expect(screen.getByText('Loading…')).toBeTruthy()
+  expect(await screen.findByText('Loading…')).toBeTruthy()
   expect(screen.queryByText('Demon')).toBeNull()
 
   await act(async () => answerSettings({ followedCallerIds: ['demon'] }))
@@ -108,8 +132,10 @@ test('settings that cannot be read say why instead of showing everyone', async (
 
 test('an account that follows nobody is pointed at the Callers page', async () => {
   api.fetchSettings.mockResolvedValue({ followedCallerIds: [] })
+  api.fetchCallouts.mockResolvedValue([callout('bishop-1', 'Bishop', 'Buying TSLA here')])
   renderInbox()
   expect(await screen.findByText(/follows nobody yet/)).toBeTruthy()
+  expect(screen.getByRole('link', { name: 'Callers page' }).getAttribute('href')).toBe('/callers')
 })
 
 test('tabs narrow the rows to one outcome', async () => {
@@ -140,4 +166,132 @@ test('the drawer approves a parked trade and stays open once it changes tab', as
   })
   expect(await within(drawer).findByText('bought 4 NVDA')).toBeTruthy()
   expect(within(drawer).queryByRole('button', { name: 'Approve' })).toBeNull()
+})
+
+const deliverDecisions = (queryClient: QueryClient, decisions: Decision[]) =>
+  act(() => {
+    queryClient.setQueryData<Decision[]>(['decisions'], decisions)
+  })
+const openDetails = (row: RegExp) => {
+  fireEvent.click(screen.getByRole('button', { name: row }))
+  return screen.getByRole('dialog', { name: 'What happened' })
+}
+
+test('a decision about a message not loaded yet fetches the feed, once', async () => {
+  const queryClient = renderInbox()
+  await screen.findByText('Demon')
+  api.fetchCallouts.mockResolvedValue([
+    callout('demon-2', 'Demon', 'Out of AMD'),
+    { ...callout('demon-1', 'Demon', 'Buying NVDA here'), decision: PENDING },
+  ])
+  const skipped: Decision = { ...PENDING, messageId: 'demon-2', kind: 'risk_rejected', order: null, reason: 'too late' }
+  deliverDecisions(queryClient, [skipped, PENDING])
+  expect(await screen.findByText('too late')).toBeTruthy()
+  expect(api.fetchCallouts).toHaveBeenCalledTimes(2)
+
+  // Older than the feed reaches: asked for once, not on every frame after.
+  const ancient: Decision = { ...skipped, messageId: 'ancient' }
+  deliverDecisions(queryClient, [skipped, PENDING, ancient])
+  await waitFor(() => expect(api.fetchCallouts).toHaveBeenCalledTimes(3))
+  deliverDecisions(queryClient, [{ ...skipped, reason: 'still too late' }, PENDING, ancient])
+  await screen.findByText('still too late')
+  expect(api.fetchCallouts).toHaveBeenCalledTimes(3)
+})
+
+test('a parked trade the feed no longer reaches is still listed and can be approved', async () => {
+  api.fetchCallouts.mockResolvedValue([callout('chatter', 'Bishop', 'gm')])
+  api.approveTrade.mockResolvedValue({})
+  const queryClient = renderInbox()
+  await screen.findByRole('button', { name: /^All/ })
+  deliverDecisions(queryClient, [PENDING])
+
+  expect(await screen.findByText('awaiting approval: buy 4 NVDA')).toBeTruthy()
+  expect(screen.getByRole('button', { name: /^Needs attention/ }).textContent).toContain('1')
+  const drawer = openDetails(/^Details of NVDA/)
+  fireEvent.click(within(drawer).getByRole('button', { name: 'Approve' }))
+  await waitFor(() => expect(api.approveTrade).toHaveBeenCalledWith('demon-1', ACCOUNT_ID))
+
+  // Resolved, it is no longer kept in the list; the open drawer says how it ended.
+  deliverDecisions(queryClient, [{ ...PENDING, kind: 'submitted', reason: 'bought 4 NVDA' }])
+  expect(await within(drawer).findByText('bought 4 NVDA')).toBeTruthy()
+})
+
+test.each<CallerSelection>(['following', { authorId: 'bishop' }])(
+  'a parked trade from a Caller outside the scope still shows (%j)',
+  async (scope) => {
+    api.fetchSettings.mockResolvedValue({ followedCallerIds: [] })
+    renderInbox(scope)
+    expect(await screen.findByText('awaiting approval: buy 4 NVDA')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /^Needs attention/ }).textContent).toContain('1')
+  },
+)
+
+test('the page says how far back it looks', async () => {
+  renderInbox()
+  expect(await screen.findByText(/latest 100 messages from all Callers/)).toBeTruthy()
+})
+
+test('an open drawer outlives its row leaving the feed', async () => {
+  const queryClient = renderInbox('all')
+  await screen.findByText('Bishop')
+  const drawer = openDetails(/^Details of Bishop/)
+  act(() => {
+    queryClient.setQueryData<CalloutItem[]>(['callouts'], [callout('newer', 'Demon', 'gm')])
+  })
+  await waitFor(() => expect(screen.queryByRole('button', { name: /^Details of Bishop/ })).toBeNull())
+  expect(drawer.isConnected).toBe(true)
+  expect(drawer.textContent).toContain('Buying TSLA here')
+})
+
+test('an answer the poll brings wins over a parked copy the stream left behind', async () => {
+  const queryClient = renderInbox()
+  await screen.findByText('Demon')
+  deliverDecisions(queryClient, [PENDING])
+  const answered: Decision = { ...PENDING, kind: 'submitted', reason: 'bought 4 NVDA' }
+  act(() => {
+    queryClient.setQueryData<CalloutItem[]>(['callouts'], [
+      { ...callout('demon-1', 'Demon', 'Buying NVDA here'), decision: answered },
+    ])
+  })
+  expect(await screen.findByText('bought 4 NVDA')).toBeTruthy()
+  expect(screen.getByRole('button', { name: /^Needs attention/ }).textContent).toContain('0')
+})
+
+test('a parked trade with no order can only be rejected', async () => {
+  api.fetchCallouts.mockResolvedValue([
+    { ...callout('demon-1', 'Demon', 'Out of it all'), decision: { ...PENDING, order: null } },
+  ])
+  renderInbox()
+  await screen.findByText('Demon')
+  const drawer = openDetails(/^Details of Demon/)
+  const isDisabled = (name: string) =>
+    within(drawer).getByRole('button', { name }).hasAttribute('disabled')
+  expect([isDisabled('Approve'), isDisabled('Reject')]).toEqual([true, false])
+})
+
+test('a failed refresh keeps the rows, says they may be old, and can be retried', async () => {
+  const queryClient = renderInbox('all')
+  await screen.findByText('Bishop')
+  api.fetchCallouts.mockRejectedValueOnce(new Error('trader unreachable'))
+  await act(() => queryClient.refetchQueries({ queryKey: ['callouts'] }))
+  expect((await screen.findByRole('alert')).textContent).toBe(
+    'Activity may be out of date (trader unreachable)',
+  )
+  expect(screen.getByText('Bishop')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+})
+
+test('only a press that starts on the backdrop closes the drawer', async () => {
+  renderInbox('all')
+  await screen.findByText('Bishop')
+  const drawer = openDetails(/^Details of Bishop/)
+  // Selecting the message text and letting go outside ends in a click on the dialog.
+  fireEvent.pointerDown(within(drawer).getByText('Buying TSLA here'))
+  fireEvent.click(drawer)
+  expect(drawer.isConnected).toBe(true)
+
+  fireEvent.pointerDown(drawer)
+  fireEvent.click(drawer)
+  expect(drawer.isConnected).toBe(false)
 })

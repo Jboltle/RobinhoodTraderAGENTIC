@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import type { UseQueryResult } from '@tanstack/react-query'
 
 import {
   disconnectBroker,
@@ -30,8 +31,9 @@ import {
   viewedAccountConnected,
   type ListedAccount,
 } from '../lib/accounts'
-import { toggleCaller } from '../lib/following'
-import { saveSettings } from '../lib/settingsSync'
+import { isFollowed } from '../lib/following'
+import { cacheSavedSettings, saveSettings } from '../lib/settingsSync'
+import { useFollowingDraft, type FollowingDraft } from '../lib/useFollowingDraft'
 
 export const Route = createFileRoute('/settings')({
   component: SettingsPage,
@@ -190,6 +192,12 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   )
 }
 
+type SettingsFormValues = Omit<TradeSettingsInput, 'followedCallerIds'>
+
+function withoutFollowing({ followedCallerIds: _, ...rest }: TradeSettingsInput): SettingsFormValues {
+  return rest
+}
+
 function SettingsForm({
   account,
   initial,
@@ -199,25 +207,31 @@ function SettingsForm({
   initial: TradeSettingsInput
   defaults: TradeSettings | undefined
 }) {
-  const [form, setForm] = useState<TradeSettingsInput>(initial)
+  // Following is edited apart from the rest: the Callers page saves it too, so
+  // the copy this form opened with must never be written back.
+  const [form, setForm] = useState<SettingsFormValues>(() => withoutFollowing(initial))
+  const callers = useQuery({ queryKey: ['callers'], queryFn: fetchCallers })
+  const following = useFollowingDraft(defaults?.followedCallerIds ?? null, callers.data)
   const queryClient = useQueryClient()
   const accountId = useViewedAccountId()
 
   const mutation = useMutation({
-    mutationFn: (settings: TradeSettingsInput) => saveSettings(settings, accountId),
-    onSuccess: () => {
-      // The account menu shows the execution mode and whether anyone is followed.
-      void queryClient.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEY })
-      return queryClient.invalidateQueries({ queryKey: ['settings'] })
+    mutationFn: (settings: SettingsFormValues) =>
+      following.hasChanges
+        ? saveSettings(settings, accountId, following.change)
+        : saveSettings(settings, accountId),
+    onSuccess: async (saved) => {
+      await cacheSavedSettings(queryClient, saved, accountId)
+      following.discard()
     },
     // A save is refused when another tab has switched accounts: reading the
     // list again brings this page onto the account now selected.
     onError: () => void queryClient.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEY }),
   })
 
-  const set = <K extends keyof TradeSettingsInput>(
+  const set = <K extends keyof SettingsFormValues>(
     key: K,
-    value: TradeSettingsInput[K],
+    value: SettingsFormValues[K],
   ) => setForm((f) => ({ ...f, [key]: value }))
 
   // Placeholder showing the value currently in effect for this account.
@@ -253,10 +267,7 @@ function SettingsForm({
         </p>
       </header>
 
-      <CallersSection
-        followed={form.followedCallerIds ?? null}
-        onChange={(v) => set('followedCallerIds', v)}
-      />
+      <CallersSection callers={callers} draft={following} disabled={mutation.isPending} />
 
       <FormSection title="Execution">
         <SelectField
@@ -472,7 +483,7 @@ function SizingPreview({
   form,
   accountLabel,
 }: {
-  form: TradeSettingsInput
+  form: SettingsFormValues
   accountLabel: string
 }) {
   // Shares the dashboard's cache; `retry: false` so a disconnected broker
@@ -572,20 +583,19 @@ function SizingBar({
 
 /** Who to copy-trade: the roster of Callers, toggled by clicking their avatar. */
 function CallersSection({
-  followed,
-  onChange,
+  callers,
+  draft,
+  disabled,
 }: {
-  followed: string[] | null
-  onChange: (value: string[] | null) => void
+  callers: UseQueryResult<Caller[]>
+  draft: FollowingDraft
+  disabled: boolean
 }) {
-  const callers = useQuery({ queryKey: ['callers'], queryFn: fetchCallers })
   const roster = callers.data ?? []
-  const isFollowed = (authorId: string): boolean =>
-    followed === null || followed.includes(authorId)
 
   return (
     <FormSection title="Callers">
-      <FollowingSummary followed={followed} roster={roster} onChange={onChange} />
+      <FollowingSummary draft={draft} roster={roster} disabled={disabled} />
       {callers.isPending && (
         <p className="text-sm text-ink-400">Loading Callers…</p>
       )}
@@ -600,16 +610,9 @@ function CallersSection({
             <CallerTile
               key={caller.authorId}
               caller={caller}
-              followed={isFollowed(caller.authorId)}
-              onToggle={() =>
-                onChange(
-                  toggleCaller(
-                    followed,
-                    roster.map((c) => c.authorId),
-                    caller.authorId,
-                  ),
-                )
-              }
+              followed={isFollowed(draft.followed, caller.authorId)}
+              disabled={disabled}
+              onToggle={() => draft.toggle(caller.authorId)}
             />
           ))}
         </div>
@@ -621,15 +624,18 @@ function CallersSection({
 function CallerTile({
   caller,
   followed,
+  disabled,
   onToggle,
 }: {
   caller: Caller
   followed: boolean
+  disabled: boolean
   onToggle: () => void
 }) {
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={onToggle}
       title={followed ? `Unfollow ${caller.displayName}` : `Follow ${caller.displayName}`}
       className="flex w-16 flex-col items-center gap-1.5"

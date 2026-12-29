@@ -2,6 +2,7 @@ import { expect, test } from 'vitest'
 
 import type { CalloutItem, Decision, DecisionKind, SubmittedOrder } from '../../lib/api'
 import {
+  activityState,
   buildActivity,
   categorize,
   explainActivity,
@@ -80,13 +81,14 @@ test('with no decision the shared verdict places the callout', () => {
 })
 
 test('a callout with nothing recorded says so without claiming one cause', () => {
-  const [item] = buildActivity([callout()], new Map())
+  const [item] = buildActivity([callout()], new Map(), new Map())
   expect(explainActivity(item!)).toContain('did not follow the Caller, or was not connected')
 })
 
 test('Following hides unfollowed Callers and keeps rows with no author', () => {
   const [demon, bishop, legacy] = buildActivity(
     [callout(), callout({ authorId: 'bishop' }), callout({ authorId: null })],
+    new Map(),
     new Map(),
   )
   const shown = (followed: string[] | null) =>
@@ -100,11 +102,23 @@ test('Following hides unfollowed Callers and keeps rows with no author', () => {
   expect(isInScope(bishop!, 'all', [])).toBe(true)
 })
 
-test('search covers the Caller, the contract, the message and the reason', () => {
-  const skipped = decision({ kind: 'risk_rejected', reason: 'cooldown still running', order: order('new') })
-  const [item] = buildActivity([callout()], new Map([['m1', skipped]]))
-  for (const hit of ['', ' demon ', 'spy $600', '@ 2.40', 'COOLDOWN']) {
+test('search covers what the row and the drawer show', () => {
+  const skipped = decision({
+    kind: 'risk_rejected',
+    code: 'daily_cap_reached',
+    reason: 'three trades already',
+    order: order('new'),
+  })
+  const roster = new Map([['demon', { authorId: 'demon', displayName: 'Renamed', avatarUrl: null, lastSeenAt: '' }]])
+  const [item] = buildActivity([callout()], new Map([['m1', skipped]]), roster)
+  for (const hit of ['', ' demon ', 'renamed', 'spy $600', '@ 2.40', 'THREE', 'trade cap', 'skipped']) {
     expect(matchesSearch(item!, hit), hit).toBe(true)
   }
   expect(matchesSearch(item!, 'TSLA')).toBe(false)
+})
+
+test('a trade not placed is never blamed on the user', () => {
+  const sold = decision({ kind: 'rejected', reason: 'the contracts were already closed' })
+  const [item] = buildActivity([callout()], new Map([['m1', sold]]), new Map())
+  expect(activityState(item!).text).toBe('not placed')
 })

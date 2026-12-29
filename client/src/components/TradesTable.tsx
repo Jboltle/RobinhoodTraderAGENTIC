@@ -624,14 +624,21 @@ export const chipClass =
 function ApprovalControls({ decision }: { decision: Decision }) {
   const queryClient = useQueryClient()
   const accountId = useViewedAccountId()
-  // The server pushes the resolved decision over SSE, so the mutation only
-  // needs to refresh the callout feed's copy of the same outcome.
+  // The server pushes the resolved decision over SSE; the callout feed and the
+  // book each carry a copy of it that does not. After an error too: the trade
+  // may have been handled in another tab.
+  const refreshCopies = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['callouts'] }),
+      queryClient.invalidateQueries({ queryKey: ['book'] }),
+    ])
   const act = useMutation({
     mutationFn: (action: 'approve' | 'reject') =>
       action === 'approve'
         ? approveTrade(decision.messageId, accountId)
         : rejectTrade(decision.messageId, accountId),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['callouts'] }),
+    onSuccess: refreshCopies,
+    onError: () => void refreshCopies(),
   })
 
   if (act.isError) {
@@ -650,7 +657,8 @@ function ApprovalControls({ decision }: { decision: Decision }) {
     <span className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
       <button
         type="button"
-        disabled={act.isPending}
+        disabled={act.isPending || decision.order === null}
+        title={decision.order === null ? 'There is no order to place for this one' : undefined}
         onClick={() => act.mutate('approve')}
         className="rounded-md bg-gain/15 px-2.5 py-1 text-xs font-medium text-gain transition-colors hover:bg-gain/25 disabled:opacity-50"
       >

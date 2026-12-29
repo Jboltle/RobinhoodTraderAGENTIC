@@ -10,15 +10,18 @@ import type {
   AlpacaAccountSummary,
   BrokerConnectResult,
   BrokerStatus,
+  Caller,
   TradeSettings,
 } from '../lib/api'
 import { Route } from './settings'
 
 const api = vi.hoisted(() => ({
+  TRADER_URL: '',
+  authHeadersFor: (accountId: string) => ({ 'x-viewed-account': accountId }),
   fetchAccounts: vi.fn<() => Promise<AccountsResponse>>(),
   fetchBrokerStatus: vi.fn<() => Promise<BrokerStatus>>(),
   fetchSettings: vi.fn<() => Promise<TradeSettings>>(),
-  fetchCallers: vi.fn(async () => []),
+  fetchCallers: vi.fn<() => Promise<Caller[]>>(async () => []),
   fetchPortfolio: vi.fn(async () => ({ portfolioValueUsd: 1000, buyingPowerUsd: 500, openPositions: 0 })),
   connectBroker: vi.fn<(options: { force: boolean }) => Promise<BrokerConnectResult>>(),
   submitBrokerRedirect: vi.fn(),
@@ -148,6 +151,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
 })
 
 test('a sign-in that cannot connect other brokers sees the Robinhood card as it always was', async () => {
@@ -198,4 +202,43 @@ test('a connected Alpaca account reads Connected and can disconnect', async () =
   expect(utils.card.textContent).toContain('Connected')
   expect(utils.card.textContent).not.toContain('Not connected')
   expect(utils.controls()).toEqual(['Disconnect'])
+})
+
+const caller = (authorId: string, displayName: string): Caller => ({
+  authorId,
+  displayName,
+  avatarUrl: null,
+  lastSeenAt: '2026-12-29T15:00:00.000Z',
+})
+
+/** Records what each save sends; the trader keeps a Following list it is not sent. */
+function stubSave() {
+  const put = vi.fn(async (_url: string, init: RequestInit) =>
+    Response.json({ settings: { ...SETTINGS, ...JSON.parse(init.body as string) } }),
+  )
+  vi.stubGlobal('fetch', put)
+  return () => JSON.parse(put.mock.calls[0]![1].body as string) as Partial<TradeSettings>
+}
+
+test('saving settings says nothing about Following unless it was edited here', async () => {
+  const sentBody = stubSave()
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  fireEvent.change(utils.getByLabelText('Max trades per day'), { target: { value: '3' } })
+  fireEvent.click(utils.getByRole('button', { name: 'Save settings' }))
+  await utils.findByText('Saved.')
+  expect(sentBody()).toMatchObject({ maxTradesPerDay: 3 })
+  expect(sentBody()).not.toHaveProperty('followedCallerIds')
+})
+
+test('an edit to Following here is applied to the list as it is when saving', async () => {
+  const sentBody = stubSave()
+  api.fetchCallers.mockResolvedValue([caller('demon', 'Demon'), caller('bishop', 'Bishop')])
+  api.fetchSettings.mockResolvedValue({ ...SETTINGS, followedCallerIds: ['demon'] })
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  fireEvent.click(await utils.findByTitle('Unfollow Demon'))
+  // Bishop was followed on the Callers page, in another tab.
+  api.fetchSettings.mockResolvedValue({ ...SETTINGS, followedCallerIds: ['demon', 'bishop'] })
+  fireEvent.click(utils.getByRole('button', { name: 'Save settings' }))
+  await utils.findByText('Saved.')
+  expect(sentBody().followedCallerIds).toEqual(['bishop'])
 })

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { AccountGate } from '../components/AccountGate'
@@ -256,4 +256,55 @@ test('settings that cannot be read leave the Following book as placeholders and 
   chooseBook(container, 'all')
   expectEveryonesBook(container)
   expect(container.textContent).not.toContain('Followed Callers unavailable')
+})
+
+const PARKED: Decision = {
+  at: '2026-11-11T14:00:01.000Z',
+  messageId: 'harvey-open',
+  kind: 'pending_approval',
+  code: null,
+  reason: 'awaiting approval: buy 4 QQQ',
+  ticker: 'QQQ',
+  action: 'buy',
+  order: {
+    symbol: 'QQQ',
+    side: 'buy',
+    assetType: 'equity',
+    quantity: 4,
+    orderType: 'market',
+    limitPrice: null,
+    option: null,
+    orderId: null,
+    status: null,
+  },
+}
+const bookWith = (decision: Decision): BookResponse => ({
+  ...EMPTY_BOOK,
+  open: [position({ messageId: 'harvey-open', ticker: 'QQQ', decision })],
+})
+
+test.each([
+  ['is approved', () => api.approveTrade.mockResolvedValue({})],
+  ['was already handled elsewhere', () =>
+    api.approveTrade.mockRejectedValue(new Error('no trade awaiting approval for that callout'))],
+])('the position card stops offering Approve once the trade %s', async (_, answerApproval) => {
+  answerApproval()
+  const bought: Decision = { ...PARKED, kind: 'submitted', reason: 'bought 4 QQQ' }
+  api.fetchBook.mockResolvedValue(bookWith(PARKED))
+  const { container, queryClient } = await renderDashboard()
+  const page = within(container)
+  await act(async () => {
+    queryClient.setQueryData<Decision[]>(['decisions'], [PARKED])
+  })
+  // The banner, the position card and My trades each offer it.
+  await waitFor(() => expect(page.getAllByRole('button', { name: 'Approve' })).toHaveLength(3))
+
+  api.fetchBook.mockResolvedValue(bookWith(bought))
+  fireEvent.click(page.getAllByRole('button', { name: 'Approve' })[0]!)
+  await waitFor(() => expect(api.approveTrade).toHaveBeenCalledTimes(1))
+  // The stream delivers the outcome, which reaches everything but the book.
+  await act(async () => {
+    queryClient.setQueryData<Decision[]>(['decisions'], [bought])
+  })
+  await waitFor(() => expect(page.queryAllByRole('button', { name: /Approve|Working/ })).toEqual([]))
 })

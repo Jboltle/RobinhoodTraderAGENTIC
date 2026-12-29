@@ -3,92 +3,118 @@
  * and which of them this account copies. Edits stay a draft until Save,
  * because the saved list decides whose trades the server places.
  */
-import { useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { Link, useBlocker } from '@tanstack/react-router'
 
 import { ACCOUNTS_QUERY_KEY, useViewedAccountId } from '../../lib/accounts'
-import type { Caller, CalloutItem } from '../../lib/api'
+import type { Caller } from '../../lib/api'
 import { callerSelectionKey } from '../../lib/book'
-import { useCalloutFeed } from '../../lib/calloutFeed'
-import { isSameFollowing, toggleCaller } from '../../lib/following'
-import { saveFollowing } from '../../lib/settingsSync'
+import { useFollowingQueries } from '../../lib/calloutFeed'
+import { isFollowed } from '../../lib/following'
+import { cacheSavedSettings, saveFollowing, type FollowingChange } from '../../lib/settingsSync'
+import { useFollowingDraft } from '../../lib/useFollowingDraft'
+import { Notice } from '../Notice'
 import { SHORT_TIME } from '../TradesTable'
 import { CallerAvatar } from './CallerAvatar'
 import { FollowingSummary } from './FollowingSummary'
 
-const noticeClass =
-  'rounded-xl border border-ink-600 bg-ink-800 px-4 py-6 text-center text-sm'
+const LEAVE_WARNING = 'Your changes to whom you follow are not saved. Leave without saving?'
 
 export function CallerDirectory() {
-  const { callers, callouts, settings } = useCalloutFeed()
+  const { callers, settings } = useFollowingQueries()
   const queryClient = useQueryClient()
   const accountId = useViewedAccountId()
-  /** Undefined until something is edited; `null` is a real value ("everyone"). */
-  const [draft, setDraft] = useState<string[] | null | undefined>(undefined)
+  const saved = settings.data?.followedCallerIds ?? null
+  const draft = useFollowingDraft(saved, callers.data)
+  const [search, setSearch] = useState('')
 
   const save = useMutation({
-    mutationFn: (followed: string[] | null) => saveFollowing(followed, accountId),
-    onSuccess: async () => {
-      void queryClient.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEY })
-      await queryClient.invalidateQueries({ queryKey: ['settings'] })
-      setDraft(undefined)
+    mutationFn: (change: FollowingChange) => saveFollowing(change, accountId),
+    onSuccess: async (settingsNow) => {
+      await cacheSavedSettings(queryClient, settingsNow, accountId)
+      draft.discard()
     },
     // Refused when another tab switched accounts: re-reading the list brings
     // this page onto the account now selected.
     onError: () => void queryClient.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEY }),
   })
 
-  const calloutCounts = useMemo(() => countCallouts(callouts.data ?? []), [callouts.data])
+  useBlocker({
+    shouldBlockFn: () => !window.confirm(LEAVE_WARNING),
+    enableBeforeUnload: draft.hasChanges,
+    disabled: !draft.hasChanges,
+  })
 
-  const failure = callers.error ?? settings.error
+  // By the saved list, not the draft: a card must not move away as it is clicked.
+  const followedFirst = useMemo(() => {
+    const roster = callers.data ?? []
+    return [
+      ...roster.filter((caller) => isFollowed(saved, caller.authorId)),
+      ...roster.filter((caller) => !isFollowed(saved, caller.authorId)),
+    ]
+  }, [callers.data, saved])
+
+  const { toggle } = draft
+  const { reset } = save
+  const toggleCaller = useCallback(
+    (authorId: string) => {
+      reset()
+      toggle(authorId)
+    },
+    [reset, toggle],
+  )
+
   if (callers.data === undefined || settings.data === undefined) {
+    const failure = callers.error ?? settings.error
     return failure ? (
-      <p role="alert" className={`${noticeClass} text-loss`}>
-        Failed to load Callers: {failure.message}
-      </p>
+      <Notice tone="loss">Failed to load Callers: {failure.message}</Notice>
     ) : (
-      <p className={`${noticeClass} text-ink-400`}>Loading Callers…</p>
+      <Notice>Loading Callers…</Notice>
     )
   }
 
   const roster = callers.data
-  const rosterIds = roster.map((c) => c.authorId)
-  const saved = settings.data.followedCallerIds
-  const followed = draft === undefined ? saved : draft
-  const hasUnsavedChanges = !isSameFollowing(followed, saved)
+  const { followed } = draft
   const isUnfollowing =
-    followed !== null && (saved ?? rosterIds).some((id) => !followed.includes(id))
-
-  const edit = (next: string[] | null | undefined): void => {
-    save.reset()
-    setDraft(next)
-  }
+    followed !== null &&
+    (saved ?? roster.map((caller) => caller.authorId)).some((id) => !followed.includes(id))
+  const needle = search.trim().toLowerCase()
+  const shown = followedFirst.filter((caller) => caller.displayName.toLowerCase().includes(needle))
 
   return (
     <div className="flex flex-col gap-4">
-      <FollowingSummary followed={followed} roster={roster} onChange={edit} />
+      <div className="flex flex-wrap items-center gap-4">
+        <input
+          type="search"
+          aria-label="Search Callers"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Caller name"
+          className="w-56 rounded-lg border border-ink-600 bg-ink-800 px-3 py-2 text-sm text-white placeholder:text-ink-500 focus:border-brand focus:outline-none"
+        />
+        <FollowingSummary draft={draft} roster={roster} disabled={save.isPending} />
+      </div>
 
       {roster.length === 0 ? (
-        <p className={`${noticeClass} text-ink-400`}>
-          No Callers yet. Each one appears here after their first message.
-        </p>
+        <Notice>No Callers yet. Each one appears here after their first message.</Notice>
+      ) : shown.length === 0 ? (
+        <Notice>No Caller has that name.</Notice>
       ) : (
         <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {roster.map((caller) => (
+          {shown.map((caller) => (
             <CallerCard
               key={caller.authorId}
               caller={caller}
-              followed={followed === null || followed.includes(caller.authorId)}
-              calloutCount={callouts.data && (calloutCounts.get(caller.authorId) ?? 0)}
+              followed={isFollowed(followed, caller.authorId)}
               disabled={save.isPending}
-              onToggle={() => edit(toggleCaller(followed, rosterIds, caller.authorId))}
+              onToggle={toggleCaller}
             />
           ))}
         </ul>
       )}
 
-      {hasUnsavedChanges && (
+      {draft.hasChanges && (
         <div className="sticky bottom-4 flex flex-wrap items-center gap-3 rounded-xl border border-brand/40 bg-ink-800 px-5 py-3">
           <p className="min-w-0 flex-1 text-sm text-ink-400">
             {save.isError ? (
@@ -110,7 +136,10 @@ export function CallerDirectory() {
           <button
             type="button"
             disabled={save.isPending}
-            onClick={() => edit(undefined)}
+            onClick={() => {
+              save.reset()
+              draft.discard()
+            }}
             className="rounded-lg border border-ink-600 px-4 py-2 text-sm text-ink-400 transition-colors hover:text-white disabled:opacity-50"
           >
             Discard
@@ -118,14 +147,14 @@ export function CallerDirectory() {
           <button
             type="button"
             disabled={save.isPending}
-            onClick={() => save.mutate(followed)}
+            onClick={() => save.mutate(draft.change)}
             className="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-ink-900 transition-colors hover:bg-brand/80 disabled:opacity-50"
           >
             {save.isPending ? 'Saving…' : 'Save following'}
           </button>
         </div>
       )}
-      {!hasUnsavedChanges && save.isSuccess && (
+      {!draft.hasChanges && save.isSuccess && (
         <p role="status" className="text-sm text-gain">
           Saved.
         </p>
@@ -137,13 +166,12 @@ export function CallerDirectory() {
 interface CallerCardProps {
   caller: Caller
   followed: boolean
-  /** Undefined while the feed is loading. */
-  calloutCount: number | undefined
   disabled: boolean
-  onToggle: () => void
+  onToggle: (authorId: string) => void
 }
 
-function CallerCard({ caller, followed, calloutCount, disabled, onToggle }: CallerCardProps) {
+/** Memoized: a roster of hundreds must not re-render whole for one click. */
+const CallerCard = memo(function CallerCard({ caller, followed, disabled, onToggle }: CallerCardProps) {
   return (
     <li className="flex items-center gap-4 rounded-xl border border-ink-600 bg-ink-800 p-4">
       <CallerAvatar caller={caller} followed={followed} />
@@ -159,9 +187,7 @@ function CallerCard({ caller, followed, calloutCount, disabled, onToggle }: Call
           search={{ scope: callerSelectionKey({ authorId: caller.authorId }) }}
           className="mt-0.5 inline-block text-xs text-brand hover:underline"
         >
-          {calloutCount === undefined
-            ? 'Recent activity'
-            : `${calloutCount} recent callout${calloutCount === 1 ? '' : 's'}`}
+          Recent activity
         </Link>
       </div>
       <button
@@ -169,7 +195,7 @@ function CallerCard({ caller, followed, calloutCount, disabled, onToggle }: Call
         aria-pressed={followed}
         aria-label={`Follow ${caller.displayName}`}
         disabled={disabled}
-        onClick={onToggle}
+        onClick={() => onToggle(caller.authorId)}
         className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
           followed
             ? 'bg-brand/15 text-brand hover:bg-brand/25'
@@ -180,14 +206,4 @@ function CallerCard({ caller, followed, calloutCount, disabled, onToggle }: Call
       </button>
     </li>
   )
-}
-
-/** Trade callouts per Caller among the recent ones the feed holds. */
-function countCallouts(callouts: readonly CalloutItem[]): Map<string, number> {
-  const counts = new Map<string, number>()
-  for (const { authorId, parseStatus } of callouts) {
-    if (authorId === null || parseStatus !== 'parsed') continue
-    counts.set(authorId, (counts.get(authorId) ?? 0) + 1)
-  }
-  return counts
-}
+})

@@ -1,7 +1,5 @@
-import type { Caller } from '../../lib/api'
-import { callerPrice } from '../../lib/callerPrice'
 import { fmtPremium } from '../../lib/book'
-import { resolveTradeCaller } from '../../lib/following'
+import { callerPrice } from '../../lib/callerPrice'
 import { CallerCell, SHORT_TIME, SideChip } from '../TradesTable'
 import { ActivityStateBadge, ReasonBadge } from './ActivityBadges'
 import {
@@ -13,34 +11,34 @@ import {
 
 interface ActivityLedgerProps {
   items: readonly ActivityItem[]
-  rosterByAuthorId: ReadonlyMap<string, Caller>
-  onSelect: (messageId: string) => void
+  onSelect: (item: ActivityItem) => void
 }
 
+const STATE_HEADING = 'State'
+const HEADINGS = ['Time', 'Caller', 'Side', 'Contract', 'Caller $', STATE_HEADING, 'What happened']
+
 /** One line per callout, newest first; a row opens its detail drawer. */
-export function ActivityLedger({ items, rosterByAuthorId, onSelect }: ActivityLedgerProps) {
+export function ActivityLedger({ items, onSelect }: ActivityLedgerProps) {
   return (
     <div className="overflow-x-auto rounded-xl border border-ink-600 bg-ink-800">
       <table className="w-full text-left text-sm tabular-nums">
         <thead className="text-xs text-ink-400">
           <tr>
-            {['Time', 'Caller', 'Side', 'Contract', 'Caller $', 'State', 'What happened'].map(
-              (heading) => (
-                <th key={heading} className="px-4 py-3 font-medium whitespace-nowrap">
-                  {heading}
-                </th>
-              ),
-            )}
+            {HEADINGS.map((heading) => (
+              <th
+                key={heading}
+                className={`px-4 py-3 font-medium whitespace-nowrap ${
+                  heading === STATE_HEADING ? 'max-sm:hidden' : ''
+                }`}
+              >
+                {heading}
+              </th>
+            ))}
           </tr>
         </thead>
         <tbody>
           {items.map((item) => (
-            <LedgerRow
-              key={item.callout.messageId}
-              item={item}
-              rosterByAuthorId={rosterByAuthorId}
-              onSelect={() => onSelect(item.callout.messageId)}
-            />
+            <LedgerRow key={item.messageId} item={item} onSelect={() => onSelect(item)} />
           ))}
         </tbody>
       </table>
@@ -48,24 +46,12 @@ export function ActivityLedger({ items, rosterByAuthorId, onSelect }: ActivityLe
   )
 }
 
-function LedgerRow({
-  item,
-  rosterByAuthorId,
-  onSelect,
-}: {
-  item: ActivityItem
-  rosterByAuthorId: ReadonlyMap<string, Caller>
-  onSelect: () => void
-}) {
-  const { callout, decision } = item
+function LedgerRow({ item, onSelect }: { item: ActivityItem; onSelect: () => void }) {
+  const { callout, decision, caller } = item
   const side = activitySide(item)
-  const theirPrice = callerPrice(callout, side)
-  const caller = resolveTradeCaller(
-    callout.messageId,
-    new Map([[callout.messageId, callout]]),
-    rosterByAuthorId,
-  )
+  const theirPrice = callerPrice(callout ?? undefined, side)
   const explanation = explainActivity(item)
+  const time = callout?.timestamp ?? decision?.at
 
   return (
     <tr
@@ -77,11 +63,17 @@ function LedgerRow({
             and screen readers reach. Its click bubbles to the row. */}
         <button
           type="button"
-          aria-label={`Details of ${callout.authorName}'s callout`}
+          aria-label={
+            callout ? `Details of ${callout.authorName}'s callout` : `Details of ${activityContract(item)}`
+          }
           className="rounded text-ink-400 hover:text-white"
         >
-          {new Date(callout.timestamp).toLocaleString(undefined, SHORT_TIME)}
+          {time ? new Date(time).toLocaleString(undefined, SHORT_TIME) : '—'}
         </button>
+        {/* A phone shows only the first columns, so the state goes in one of them. */}
+        <span className="mt-1 block sm:hidden">
+          <ActivityStateBadge item={item} />
+        </span>
       </td>
       <td className="max-w-40 px-4 py-3">
         <CallerCell caller={caller} />
@@ -93,7 +85,7 @@ function LedgerRow({
         {activityContract(item)}
       </td>
       <td className="px-4 py-3">{theirPrice === null ? '—' : `$${fmtPremium(theirPrice)}`}</td>
-      <td className="px-4 py-3 whitespace-nowrap">
+      <td className="px-4 py-3 whitespace-nowrap max-sm:hidden">
         <ActivityStateBadge item={item} />
       </td>
       <td className="max-w-72 px-4 py-3">

@@ -15,6 +15,7 @@ export function CallerAvatar({ caller, followed }: CallerAvatarProps) {
       <img
         src={caller.avatarUrl ?? discordDefaultAvatarUrl(caller.authorId)}
         alt=""
+        loading="lazy"
         className={`h-14 w-14 rounded-full ${followed ? 'ring-2 ring-brand' : 'grayscale opacity-40'}`}
       />
       {followed && (

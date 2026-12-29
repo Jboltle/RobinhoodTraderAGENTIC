@@ -2,11 +2,13 @@
  * The Activity page: every callout from the Callers this account follows and
  * what came of each, reading the same feed the dashboard does.
  */
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { Link } from '@tanstack/react-router'
 
 import type { CallerSelection } from '../../lib/book'
-import { useCalloutFeed } from '../../lib/calloutFeed'
+import { CALLOUT_FEED_SIZE, useCalloutFeed, type CalloutFeed } from '../../lib/calloutFeed'
 import { CallerScopeSelect } from '../callers/CallerScopeSelect'
+import { Notice } from '../Notice'
 import { ActivityDetailDrawer } from './ActivityDetailDrawer'
 import { ActivityLedger } from './ActivityLedger'
 import {
@@ -25,18 +27,20 @@ interface ActivityInboxProps {
 }
 
 export function ActivityInbox({ scope, onScopeChange }: ActivityInboxProps) {
-  const { callouts, callers, settings, decisionByMessageId } = useCalloutFeed()
+  const feed = useCalloutFeed()
+  const { callouts, callers, settings, decisionByMessageId } = feed
   const [tab, setTab] = useState<ActivityTab>('all')
   const [search, setSearch] = useState('')
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [opened, setOpened] = useState<ActivityItem | null>(null)
+  const listRef = useRef<HTMLDivElement>(null)
 
-  const activity = useMemo(
-    () => callouts.data && buildActivity(callouts.data, decisionByMessageId),
-    [callouts.data, decisionByMessageId],
-  )
   const rosterByAuthorId = useMemo(
     () => new Map((callers.data ?? []).map((c) => [c.authorId, c])),
     [callers.data],
+  )
+  const activity = useMemo(
+    () => callouts.data && buildActivity(callouts.data, decisionByMessageId, rosterByAuthorId),
+    [callouts.data, decisionByMessageId, rosterByAuthorId],
   )
 
   // Until the settings load, whom the account follows is unknown, and
@@ -49,16 +53,14 @@ export function ActivityInbox({ scope, onScopeChange }: ActivityInboxProps) {
         (item) => isInScope(item, scope, followedCallerIds) && matchesSearch(item, search),
       )
   const visible = matching?.filter((item) => tab === 'all' || item.category === tab)
-  // Looked up in everything, not in what the filters leave: approving a trade
-  // from the drawer moves it to another tab and must not close the drawer.
-  const selected = activity?.find((item) => item.callout.messageId === selectedId)
+  const problems = feedProblems(feed, scope)
 
-  const failure =
-    (activity === undefined && callouts.error && `Activity unavailable (${callouts.error.message})`) ||
-    (isAwaitingFollowing &&
-      settings.error &&
-      `Followed Callers unavailable (${settings.error.message})`) ||
-    null
+  const closeDrawer = (): void => {
+    setOpened(null)
+    // The browser returns focus to the row's button, unless a mouse opened the
+    // drawer or the row is gone.
+    if (document.activeElement === document.body) listRef.current?.focus()
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -80,31 +82,88 @@ export function ActivityInbox({ scope, onScopeChange }: ActivityInboxProps) {
       </div>
 
       <ActivityTabs items={matching} tab={tab} onChange={setTab} />
+      <p className="text-xs text-ink-400">
+        Covers the latest {CALLOUT_FEED_SIZE} messages from all Callers, and any trade waiting for
+        your approval.
+      </p>
 
-      {visible === undefined ? (
-        failure ? (
-          <Notice tone="loss">{failure}</Notice>
+      {problems.map(({ text, retry }) => (
+        <div
+          key={text}
+          className="flex flex-wrap items-center gap-3 rounded-xl border border-ink-600 bg-ink-800 px-4 py-3 text-sm"
+        >
+          <span role="alert" className="text-loss">
+            {text}
+          </span>
+          <button type="button" onClick={retry} className="text-brand hover:underline">
+            Try again
+          </button>
+        </div>
+      ))}
+
+      <div ref={listRef} tabIndex={-1} aria-label="Activity" role="region" className="outline-none">
+        {visible === undefined ? (
+          problems.length === 0 && <Notice>Loading…</Notice>
+        ) : visible.length === 0 ? (
+          <Notice>{emptyMessage(scope, followedCallerIds, search, tab)}</Notice>
         ) : (
-          <Notice>Loading…</Notice>
-        )
-      ) : visible.length === 0 ? (
-        <Notice>{emptyMessage(scope, followedCallerIds, search, tab)}</Notice>
-      ) : (
-        <ActivityLedger
-          items={visible}
-          rosterByAuthorId={rosterByAuthorId}
-          onSelect={setSelectedId}
-        />
-      )}
+          <ActivityLedger items={visible} onSelect={setOpened} />
+        )}
+      </div>
 
-      {selected && (
+      {opened && (
         <ActivityDetailDrawer
-          key={selected.callout.messageId}
-          item={selected}
-          onClose={() => setSelectedId(null)}
+          key={opened.messageId}
+          item={latestVersion(opened, activity, decisionByMessageId)}
+          onClose={closeDrawer}
         />
       )}
     </div>
+  )
+}
+
+/**
+ * The open item as it is now. Looked up in everything, not in what the filters
+ * leave, and kept when it is in neither: an answered trade changes tab, and an
+ * old one leaves the feed, while its drawer is still being read.
+ */
+function latestVersion(
+  opened: ActivityItem,
+  activity: readonly ActivityItem[] | undefined,
+  decisionByMessageId: CalloutFeed['decisionByMessageId'],
+): ActivityItem {
+  return (
+    activity?.find((item) => item.messageId === opened.messageId) ?? {
+      ...opened,
+      decision: decisionByMessageId.get(opened.messageId) ?? opened.decision,
+    }
+  )
+}
+
+interface FeedProblem {
+  text: string
+  retry: () => void
+}
+
+/** What could not be read. Rows already loaded stay, so each says if they may be old. */
+function feedProblems(
+  { callouts, settings, callers }: CalloutFeed,
+  scope: CallerSelection,
+): FeedProblem[] {
+  const sources = [
+    { name: 'Activity', query: callouts },
+    ...(scope === 'following' ? [{ name: 'Followed Callers', query: settings }] : []),
+    { name: 'Caller names', query: callers },
+  ]
+  return sources.flatMap(({ name, query }) =>
+    query.error
+      ? [
+          {
+            text: `${name} ${query.data === undefined ? 'unavailable' : 'may be out of date'} (${query.error.message})`,
+            retry: () => void query.refetch(),
+          },
+        ]
+      : [],
   )
 }
 
@@ -147,23 +206,18 @@ function emptyMessage(
   followedCallerIds: readonly string[] | null,
   search: string,
   tab: ActivityTab,
-): string {
+): ReactNode {
   if (scope === 'following' && followedCallerIds?.length === 0) {
-    return 'This account follows nobody yet. Choose who to copy on the Callers page.'
+    return (
+      <>
+        This account follows nobody yet. Choose who to copy on the{' '}
+        <Link to="/callers" className="text-brand hover:underline">
+          Callers page
+        </Link>
+        .
+      </>
+    )
   }
   if (search.trim() !== '' || tab !== 'all') return 'Nothing matches these filters.'
   return 'No recent activity.'
-}
-
-function Notice({ children, tone = 'muted' }: { children: React.ReactNode; tone?: 'muted' | 'loss' }) {
-  return (
-    <div
-      role={tone === 'loss' ? 'alert' : undefined}
-      className={`rounded-xl border border-ink-600 bg-ink-800 px-4 py-6 text-center text-sm ${
-        tone === 'loss' ? 'text-loss' : 'text-ink-400'
-      }`}
-    >
-      {children}
-    </div>
-  )
 }
