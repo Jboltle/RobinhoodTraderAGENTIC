@@ -152,7 +152,7 @@ describe('an unpriced option buy', () => {
 
     expect(placedOrders(broker, 'option')).toEqual([]);
     expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'no_quote', order: null });
-    expect(decision.reason).toMatch(/XYZ 100C 2030-03-15.*no price.*no quote.*skipped/);
+    expect(decision.reason).toMatch(/XYZ 100C 2030-03-15.*no price.*no quote.*no order was placed/);
   });
 
   it('is skipped, not bought as one contract, on $50 of buying power with no quote', async () => {

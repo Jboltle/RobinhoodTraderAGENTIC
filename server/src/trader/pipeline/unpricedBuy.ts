@@ -1,7 +1,7 @@
 /**
  * Buys whose callout states no price. They never go out at market: the limit
- * comes from a quote read just before the order, and with no usable quote the
- * buy is skipped. Exits never come through here.
+ * comes from a quote read just before the order, and with no usable quote no
+ * order is placed. Exits never come through here.
  */
 import { createLogger } from '../../shared/logger.js';
 import { optionLabel, type ResolvedTradeSettings, type SubmittedOrder } from '../../shared/types.js';
@@ -73,6 +73,6 @@ async function readUsableQuote(order: OrderedInstrument, broker: Broker): Promis
 
   const label = order.option ? `${order.symbol} ${optionLabel(order.option)}` : order.symbol;
   throw new NoQuoteError(
-    `${label}: the callout states no price and the broker has no quote for it, so the buy was skipped`
+    `${label}: the callout states no price and the broker has no quote for it, so no order was placed`
   );
 }

@@ -120,23 +120,56 @@ describe('approving a held unpriced buy', () => {
     expect(stored).toMatchObject({ kind: 'risk_rejected', code: 'insufficient_capital' });
   });
 
-  it('is skipped with a reason when there is no quote', async () => {
-    const { decision, stored, placed } = await approve(HELD_OPTION, { optionMark: null });
-
-    expect(placed).toEqual([]);
-    expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'no_quote' });
-    expect(stored.reason).toMatch(/XYZ 100C 2030-03-15.*no price.*no quote.*skipped/);
-  });
-
-  it('blames the connection when the session dies on the quote', async () => {
-    const { stored, placed } = await approve(HELD_OPTION, {
+  it.each([
+    { name: 'the broker has no quote', optionMark: null, says: /XYZ 100C 2030-03-15.*no quote.*approve it again/ },
+    { name: 'the quote is zero', optionMark: 0, says: /no quote.*approve it again/ },
+    {
+      name: 'the quote read fails',
+      optionMark: () => {
+        throw new Error('quote read failed');
+      },
+      says: /no quote.*approve it again/,
+    },
+    {
+      name: 'the session dies on the quote',
       optionMark: () => {
         throw new BrokerUnavailableError('authorization required');
       },
-    });
+      says: /authorization required.*approve it again/,
+    },
+  ])('stays pending, places nothing and says why when $name', async ({ optionMark, says }) => {
+    hold(HELD_OPTION, { optionMark });
+    const [before] = await harness.db.listDecisions(ACCOUNT_ID, 10);
 
-    expect(placed).toEqual([]);
+    const response = await post();
+
+    expect(response.statusCode).toBe(409);
+    expect((response.json() as { error: string }).error).toMatch(says);
+    expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).not.toHaveBeenCalled();
+    expect(await harness.db.listDecisions(ACCOUNT_ID, 10)).toEqual([before]);
+  });
+
+  it('can be approved again once the quote is back', async () => {
+    hold(HELD_OPTION, { optionMark: null });
+    const broker = harness.fakeBroker(ACCOUNT_ID);
+    expect((await post()).statusCode).toBe(409);
+
+    broker.getMark.mockResolvedValue(0.8);
+    expect((await post()).statusCode).toBe(200);
+
+    expect(placedOrders(broker, 'option')).toMatchObject([{ type: 'limit', limitPrice: 0.84, quantity: 2 }]);
+  });
+
+  it('is not left pending when the session dies while placing the order', async () => {
+    hold(HELD_OPTION, { optionMark: 1 });
+    // The broker may have taken the order, so approving again could buy twice.
+    harness.fakeBroker(ACCOUNT_ID).placeOrder.mockRejectedValue(new BrokerUnavailableError('connection lost'));
+
+    expect((await post()).statusCode).toBe(200);
+
+    const [stored] = await harness.db.listDecisions(ACCOUNT_ID, 10);
     expect(stored).toMatchObject({ kind: 'execution_failed', code: 'broker_unavailable' });
+    expect((await post()).statusCode).toBe(404);
   });
 
   it('re-quotes stock and caps its share count', async () => {

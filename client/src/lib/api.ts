@@ -508,6 +508,23 @@ export interface BrokerConnectResult {
   authUrl: string | null
 }
 
+/** A request the trader answered with an error; `code` is set when it named one. */
+export class ApiError extends Error {
+  readonly code: string | undefined
+
+  constructor(message: string, code?: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.code = code
+  }
+}
+
+/** An approve that sent nothing and left the trade waiting; mirrors STILL_PENDING_CODE in server/src/trader/server.ts. */
+const STILL_PENDING_CODE = 'still_pending'
+
+export const isStillPending = (error: unknown): boolean =>
+  error instanceof ApiError && error.code === STILL_PENDING_CODE
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${TRADER_URL}${path}`, {
     ...init,
@@ -517,7 +534,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (res.status === 401) onUnauthorized()
     const body = (await res.json().catch(() => null)) as { error?: string; code?: string } | null
     if (body?.code !== undefined && STALE_PAGE_CODES.has(body.code)) onAccountChanged()
-    throw new Error(body?.error ?? `${init.method ?? 'GET'} ${path} failed: ${res.status}`)
+    throw new ApiError(body?.error ?? `${init.method ?? 'GET'} ${path} failed: ${res.status}`, body?.code)
   }
   return res.json() as Promise<T>
 }

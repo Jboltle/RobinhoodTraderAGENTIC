@@ -24,6 +24,7 @@ import {
   type TradeExecutionMode,
 } from '../shared/types.js';
 import { registerAuth, requireAccount, requireUser } from './auth.js';
+import { BrokerUnavailableError } from './broker/errors.js';
 import { optionOnly } from './broker/instrument.js';
 import { cancelStops } from './stops.js';
 import {
@@ -37,7 +38,7 @@ import type { ApprovalOutcome, AuthUser, StoredCallout, TraderDb, UnusableAccoun
 import type { TraderEvents } from './events.js';
 import { stillHeld, type OpenOptionLot } from './lots.js';
 import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
-import { submitOrder, tradeFailure } from './pipeline/execute.js';
+import { NoQuoteError, submitOrder, tradeFailure } from './pipeline/execute.js';
 import { summarize } from './pipeline/summarize.js';
 import { needsFreshQuote, requoteHeldBuy } from './pipeline/unpricedBuy.js';
 import {
@@ -59,6 +60,9 @@ const log = createLogger('trader:server');
 const DEFAULT_DECISIONS_LIMIT = 50;
 const DEFAULT_CALLOUTS_LIMIT = 100;
 const APPROVAL_IN_PROGRESS = 'that trade is already being approved';
+/** Tells the dashboard that nothing was sent and the trade can be approved again. */
+const STILL_PENDING_CODE = 'still_pending';
+const APPROVE_AGAIN = 'The trade is still waiting: approve it again to retry.';
 /**
  * How far back the performance view looks for the order that opened a
  * position. Deeper than the feed page: a position held for weeks still needs
@@ -449,10 +453,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
       unpricedApprovals.add(approvalKey);
       try {
-        const decision = await approveUnpricedBuy(deps, account.id, messageId, broker);
-        return decision === null
-          ? reply.status(404).send({ error: 'no trade awaiting approval for that callout' })
-          : reply.send(decision);
+        const result = await approveUnpricedBuy(deps, account.id, messageId, broker);
+        if (result === null) {
+          return reply.status(404).send({ error: 'no trade awaiting approval for that callout' });
+        }
+        return 'stillPending' in result
+          ? reply.status(409).send({ error: result.stillPending, code: STILL_PENDING_CODE })
+          : reply.send(result);
       } finally {
         unpricedApprovals.delete(approvalKey);
       }
@@ -918,6 +925,7 @@ async function parkedOrderStillHeld(
 /**
  * Approve a held buy whose callout stated no price: quote it again, apply the
  * caps at the new price, and record a reason when it can no longer be bought.
+ * With no quote nothing is sent and the row stays pending, to approve again.
  * Reads the row again because an earlier click may have finished since the
  * route read it; null when the trade no longer waits for approval.
  */
@@ -926,14 +934,31 @@ async function approveUnpricedBuy(
   accountId: string,
   messageId: string,
   broker: Broker
-): Promise<{ decision: Decision } | null> {
+): Promise<{ decision: Decision } | { stillPending: string } | null> {
   const pending = await findPendingApproval(deps, accountId, messageId);
   if (!pending?.order) return null;
   const held = pending.order;
   const approvedAt = new Date().toISOString();
+  const fail = (err: unknown): Promise<{ decision: Decision }> =>
+    applyApproval(deps, accountId, messageId, pending, {
+      ...tradeFailure(err),
+      reason: errorText(err),
+      order: held,
+      approvedAt,
+    });
+
+  let requoted: SubmittedOrder;
+  try {
+    requoted = await requoteHeldBuy(held, await deps.db.getSettings(accountId), broker);
+  } catch (err) {
+    const couldNotQuote = err instanceof NoQuoteError || err instanceof BrokerUnavailableError;
+    return couldNotQuote ? { stillPending: `${errorText(err)}. ${APPROVE_AGAIN}` } : fail(err);
+  }
+
+  // From here the broker may have the order, so a failure ends the trade:
+  // approving it again could buy twice.
   let outcome: ApprovalOutcome;
   try {
-    const requoted = await requoteHeldBuy(held, await deps.db.getSettings(accountId), broker);
     const placed = await submitOrder(requoted, broker);
     const order = { ...requoted, orderId: placed.orderId, status: placed.status ?? 'submitted' };
     const cut =
@@ -948,15 +973,12 @@ async function approveUnpricedBuy(
       approvedAt,
     };
   } catch (err) {
-    outcome = {
-      ...tradeFailure(err),
-      reason: err instanceof Error ? err.message : String(err),
-      order: held,
-      approvedAt,
-    };
+    return fail(err);
   }
   return applyApproval(deps, accountId, messageId, pending, outcome);
 }
+
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 /**
  * Commit an approval outcome to the pending row and push it to the dashboard.
