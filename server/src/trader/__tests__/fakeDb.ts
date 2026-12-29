@@ -177,6 +177,18 @@ export function createFakeDb(): FakeDb {
   /** Accounts with disconnected_at set: disconnected here, or found gone by a sync. */
   const disconnected = new Set<string>();
   const messages = new Map<string, FakeMessageRow>();
+  /** Newest first. */
+  const callerCallouts = (authorId: string, ticker: string, before: Date): Callout[] =>
+    [...messages.values()]
+      .filter(
+        (row) =>
+          row.authorId === authorId &&
+          row.disposition === 'callout' &&
+          row.parse?.ticker === ticker.toUpperCase() &&
+          Date.parse(row.sentAt) < before.getTime()
+      )
+      .sort((a, b) => b.sentAt.localeCompare(a.sentAt))
+      .flatMap((row) => (row.parse ? [row.parse] : []));
   const callers = new Map<string, Caller>();
   const recaps = new Map<string, StoredRecap>();
   const recapInsights = new Map<number, StoredRecapInsight>();
@@ -536,18 +548,12 @@ export function createFakeDb(): FakeDb {
       );
     },
     async listCallerEntries(authorId, ticker, before, limit) {
-      return [...messages.values()]
-        .filter(
-          (row) =>
-            row.authorId === authorId &&
-            row.disposition === 'callout' &&
-            row.parse?.action === 'buy' &&
-            row.parse.ticker === ticker.toUpperCase() &&
-            Date.parse(row.sentAt) < before.getTime()
-        )
-        .sort((a, b) => b.sentAt.localeCompare(a.sentAt))
-        .slice(0, limit)
-        .flatMap((row) => (row.parse ? [row.parse] : []));
+      return callerCallouts(authorId, ticker, before)
+        .filter((callout) => callout.action === 'buy')
+        .slice(0, limit);
+    },
+    async listCallerCallouts(authorId, ticker, before, limit) {
+      return callerCallouts(authorId, ticker, before).slice(0, limit);
     },
     async getMessageParse(messageId) {
       const row = messages.get(messageId);

@@ -284,14 +284,6 @@ describe('an unpriced option buy', () => {
     expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'insufficient_capital' });
   });
 
-  it('cuts a stated contract count to the options ceiling at the limit price', async () => {
-    const callout: Callout = { ...UNPRICED_OPTION, sizeHint: { kind: 'contracts', value: 50 } };
-    // 10% of $10,000 buys 10 contracts at the quote and 9 at the limit.
-    const { broker } = await run(parsesTo(callout), 'buying 50 XYZ 100c', {}, { optionsFullPct: 10 });
-
-    expect(placedOrders(broker, 'option')).toMatchObject([{ quantity: 9, limitPrice: 1.05 }]);
-  });
-
   it('blames the connection, and places nothing, when the session dies on the quote', async () => {
     const { decision, broker } = await runOption({
       optionMark: () => {
@@ -318,9 +310,9 @@ describe('an unpriced option buy', () => {
     { name: 'Small', callout: {}, budgetUsd: 50 },
     { name: 'a lotto', callout: { isLotto: true }, budgetUsd: 25 },
     {
-      name: 'a stated dollar amount',
+      name: 'Medium, whatever dollar amount the Caller states',
       callout: { assetType: 'equity', option: null, sizeHint: { kind: 'usd', value: 300 } },
-      budgetUsd: 300,
+      budgetUsd: 250,
     },
   ] as const)('is held with its own dollar budget: $name', async ({ callout, budgetUsd }) => {
     const { decision } = await run(
@@ -357,13 +349,6 @@ describe('an unpriced stock buy', () => {
     const { broker } = await runStock({ equityMark: 20 });
 
     expect(placedOrders(broker, 'equity')).toMatchObject([{ quantity: 11 }]);
-  });
-
-  it('cuts a stated share count to the stock ceiling', async () => {
-    // 5% of $10,000 at a $21 limit is 23 shares.
-    const { broker } = await runStock({ equityMark: 20 }, { sizeHint: { kind: 'shares', value: 1_000 } });
-
-    expect(placedOrders(broker, 'equity')).toMatchObject([{ quantity: 23 }]);
   });
 
   it('places nothing when the broker has no quote', async () => {

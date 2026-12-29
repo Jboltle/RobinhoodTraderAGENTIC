@@ -32,11 +32,11 @@ import {
 import { stubFuturesDecisionReason } from '../expansion/futures/module.js';
 import { createExpansionRegistry, type ExpansionRegistry } from '../expansion/registry.js';
 import { cancelStops } from '../stops.js';
+import { callerExitPortion } from './callerExit.js';
 import { REVIEW_MIN } from './decide.js';
 import {
   CapitalConstraintError,
   brokerErrorCode,
-  capShares,
   tradeBudgetUsd,
   sizeEquityOrder,
   sizeOptionsOrder,
@@ -44,6 +44,7 @@ import {
   tradeFailure,
   type RiskAllow,
 } from './execute.js';
+import { stripMarkdown } from './parseCallout.js';
 import { checkRisk, deriveRiskState, startOfDay } from './riskFilter.js';
 import { summarize, summarizePendingApproval } from './summarize.js';
 import { quoteBuyLimit } from './unpricedBuy.js';
@@ -227,6 +228,11 @@ async function resolveCallout(
     callout = await resolveCallerContract(callout, envelope, deps);
   }
 
+  const hasPortion = callout.engine === 'jev' || callout.tickerOnlyExit || callout.exitPortion;
+  if (callout.action === 'sell' && !hasPortion) {
+    callout = await withCallerPortion(callout, envelope, deps);
+  }
+
   // A buy still without a contract is not a trade. A sell that names a ticker
   // and matches nothing is the same. A ticker-less sell, and a sell whose
   // caller has several live entries, go to each account: its lots decide.
@@ -307,6 +313,27 @@ async function resolveCallerContract(
   const listed = live.map((option) => optionLabel(option)).join(', ');
   const several = `${envelope.authorName} has ${live.length} open ${ticker} entries (${listed}); none chosen`;
   return { ...callout, reviewReason: [callout.reviewReason, several].filter(Boolean).join('; ') };
+}
+
+/** Callouts in one ticker read back to find what the Caller has left; far more than one position takes. */
+const CALLER_POSITION_LOOKBACK = 50;
+
+/** The exit with the portion of the Caller's own position it sells, for each account to apply to its own. */
+async function withCallerPortion(callout: Callout, envelope: DiscordEnvelope, deps: PipelineDeps): Promise<Callout> {
+  const earlier =
+    callout.ticker === null || callout.sizeHint === null
+      ? []
+      : await deps.db
+          .listCallerCallouts(envelope.authorId, callout.ticker, new Date(envelope.timestamp), CALLER_POSITION_LOOKBACK)
+          .catch((err: unknown) => {
+            log.error("could not load the caller's position for an exit; sizing it as if they stated no number", {
+              messageId: envelope.messageId,
+              error: errMsg(err),
+            });
+            return [];
+          });
+  const exitPortion = callerExitPortion(callout, stripMarkdown(envelope.content), [...earlier].reverse());
+  return exitPortion === null ? callout : { ...callout, exitPortion };
 }
 
 /** The Caller's own card this message replies to, when it names a contract. */
@@ -619,9 +646,9 @@ export async function runForAccount(
   });
 
   // ---- 2. Fetch buying power ----------------------------------------------
-  // Entries need capital validation. Option exits are sized from current
-  // option holdings, so they should still work when cash is zero or unavailable.
-  const needsBuyingPower = !(risk.assetType === 'option' && side === 'sell');
+  // Entries need capital validation. Exits are sized from current holdings,
+  // so they should still work when cash is zero or unavailable.
+  const needsBuyingPower = side !== 'sell';
   let buyingPower = 0;
   if (needsBuyingPower) {
     try {
@@ -705,8 +732,7 @@ export async function runForAccount(
         : null;
     const priced: RiskAllow =
       quotedLimit === null ? risk : { ...risk, orderType: 'limit', limitPrice: quotedLimit };
-    const budgetUsd = tradeBudgetUsd(risk, callout, buyingPower);
-    const requested =
+    const quantity =
       priced.assetType === 'option'
         ? await sizeOptionsOrder(
             symbol,
@@ -718,10 +744,6 @@ export async function runForAccount(
             sellLots?.kind === 'sized' ? sellLots.held : undefined
           )
         : await sizeEquityOrder(symbol, side, priced, callout, buyingPower, broker);
-    const quantity =
-      quotedLimit !== null && risk.assetType !== 'option'
-        ? capShares(symbol, requested, quotedLimit, buyingPower, budgetUsd)
-        : requested;
     const links = sellLots?.kind === 'sized' ? allocateFifo(sellLots.lots, quantity) : undefined;
 
     const pricedLimit = side === 'sell' && callout.limitPrice !== null;
@@ -736,7 +758,7 @@ export async function runForAccount(
       orderId: null,
       status: null,
       ...(links && links.length > 0 ? { lots: links } : {}),
-      ...(quotedLimit === null ? {} : { limitFromQuote: true, budgetUsd }),
+      ...(quotedLimit === null ? {} : { limitFromQuote: true, budgetUsd: tradeBudgetUsd(risk, buyingPower) }),
     };
 
     // Approval is the last gate: everything above has already passed, and the

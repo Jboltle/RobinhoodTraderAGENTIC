@@ -90,15 +90,9 @@ const EQUITY_LIMIT_MIN_QUOTE_FRACTION = 0.2;
 
 const SHARES_PER_CONTRACT = 100;
 
-/**
- * What the trade may cost: its size percentage of buying power, or a stock
- * callout's own dollar amount when that is smaller.
- */
-export function tradeBudgetUsd(risk: RiskAllow, callout: Callout, buyingPower: number): number {
-  const allocated = (buyingPower * risk.portfolioPct) / 100;
-  return risk.assetType !== 'option' && callout.sizeHint?.kind === 'usd'
-    ? Math.min(callout.sizeHint.value, allocated)
-    : allocated;
+/** What an entry comes to: its size percentage of buying power. */
+export function tradeBudgetUsd(risk: RiskAllow, buyingPower: number): number {
+  return (buyingPower * risk.portfolioPct) / 100;
 }
 
 /** Resolve the share count for an equity order. Read-only broker calls. */
@@ -110,13 +104,15 @@ export async function sizeEquityOrder(
   buyingPower: number,
   broker: Broker
 ): Promise<number> {
+  if (side === 'sell') return sizeEquityExit(symbol, callout, broker);
+
   const price =
     risk.limitPrice !== null ? risk.limitPrice : await broker.getMark({ kind: 'equity', symbol });
   if (price === null) throw new Error(`could not determine price for ${symbol}`);
 
   // Same add-gate as the options path: an "averaging down" buy needs shares
   // already held, otherwise it silently becomes a fresh entry.
-  if (side === 'buy' && callout.isAddition) {
+  if (callout.isAddition) {
     const positions = await broker.getPositions('equity');
     const held = positions.find(
       (p) => p.instrument.symbol.toUpperCase() === symbol && p.quantity > 0
@@ -132,7 +128,7 @@ export async function sizeEquityOrder(
   // (e.g. an option premium taken as a share price), not a bargain order.
   // ponytail: a stale or absent quote skips the check. Upgrade path:
   // quote-check at risk-filter time.
-  if (side === 'buy' && risk.limitPrice !== null) {
+  if (risk.limitPrice !== null) {
     const quote = await broker.getMark({ kind: 'equity', symbol });
     if (quote !== null && risk.limitPrice < quote * EQUITY_LIMIT_MIN_QUOTE_FRACTION) {
       throw new ParseInconsistencyError(
@@ -141,16 +137,33 @@ export async function sizeEquityOrder(
     }
   }
 
-  let quantity: number;
-
-  if (risk.quantityHint !== null) {
-    quantity = risk.quantityHint;
-  } else {
-    quantity = Math.floor(tradeBudgetUsd(risk, callout, buyingPower) / price);
-  }
-
+  const quantity = Math.floor(tradeBudgetUsd(risk, buyingPower) / price);
   requireOneShare(symbol, quantity, price, buyingPower);
   return quantity;
+}
+
+/**
+ * ponytail: a stock sell still working at the broker is not taken off, because
+ * stock orders have no fill read-back (see fills.ts). Upgrade path: subtract it
+ * once they do.
+ */
+async function sizeEquityExit(symbol: string, callout: Callout, broker: Broker): Promise<number> {
+  const heldShares = await sharesHeld(broker, symbol);
+  if (heldShares < 1) throw new CapitalConstraintError(`no open ${symbol} shares to sell`);
+
+  const shares = unitsForPortion(callout.exitPortion ?? { kind: 'all' }, heldShares);
+  if (shares < 1) {
+    throw new CapitalConstraintError(`resolved trim size was 0 for ${heldShares} open ${symbol} share(s)`);
+  }
+  log.info('stock exit sized from open position', { symbol, heldShares, shares });
+  return shares;
+}
+
+/** Whole shares of `symbol` the account holds now. */
+export async function sharesHeld(broker: Broker, symbol: string): Promise<number> {
+  const positions = await broker.getPositions('equity');
+  const position = positions.find(({ instrument }) => instrument.symbol.toUpperCase() === symbol.toUpperCase());
+  return Math.max(Math.floor(position?.quantity ?? 0), 0);
 }
 
 /** Cut a share count to what `maxUsd` buys. Throws when not even one share fits. */
@@ -179,7 +192,7 @@ type ContractCaps = Pick<ResolvedTradeSettings, 'maxSingleContractPct' | 'option
 
 /**
  * Cut a contract count to the options ceiling (optionsFullPct) and to
- * `budgetUsd` when that is lower, wherever the count came from. Either one still
+ * `budgetUsd` when that is lower. Either one still
  * allows a single contract. Throws when one contract alone breaks the single-contract
  * cap: that prevents tiny but over-weighted positions (e.g. a $3 premium on a
  * $5,000 account = 6% per contract).
@@ -226,7 +239,7 @@ export async function sizeOptionsOrder(
   const option = callout.option!;
 
   if (side === 'sell') {
-    return sizeOptionExit(symbol, risk, callout, broker, heldContracts);
+    return sizeOptionExit(symbol, callout, broker, heldContracts);
   }
 
   // Adds ("averaging down") extend a position; with none held there is
@@ -251,7 +264,7 @@ export async function sizeOptionsOrder(
 
   const contracts = capContracts(
     symbol,
-    risk.quantityHint ?? budgetedContracts(symbol, option, risk, buyingPower, contractCost),
+    budgetedContracts(symbol, option, risk, buyingPower, contractCost),
     premium,
     buyingPower,
     risk
@@ -297,7 +310,6 @@ function budgetedContracts(
 
 async function sizeOptionExit(
   symbol: string,
-  risk: RiskAllow,
   callout: Callout,
   broker: Broker,
   callerHeld?: number
@@ -314,7 +326,7 @@ async function sizeOptionExit(
     );
   }
 
-  const requested = resolveExitContracts(callout, risk, heldContracts);
+  const requested = resolveExitContracts(callout, heldContracts);
   const contracts = Math.min(requested, heldContracts);
 
   if (contracts < 1) {
@@ -365,11 +377,10 @@ async function findOpenOptionPosition(
   return openOptionPosition(await broker.getPositions('option'), symbol, option);
 }
 
-function resolveExitContracts(callout: Callout, risk: RiskAllow, heldContracts: number): number {
-  if (callout.exitPortion) return contractsForPortion(callout.exitPortion, heldContracts);
+function resolveExitContracts(callout: Callout, heldContracts: number): number {
+  if (callout.exitPortion) return unitsForPortion(callout.exitPortion, heldContracts);
   // "Out of NBIS" is a full exit, whatever count the model also extracted.
   if (callout.tickerOnlyExit) return heldContracts;
-  if (risk.quantityHint !== null) return Math.floor(risk.quantityHint);
 
   switch (callout.positionSize) {
     case 'full':
@@ -388,13 +399,13 @@ const FRACTION_EPSILON = 1e-9;
  * The caller's portion of a held position, always rounded down: a half of one
  * contract sells nothing, and "runners only" on one contract keeps it.
  */
-export function contractsForPortion(portion: ExitPortion, heldContracts: number): number {
+export function unitsForPortion(portion: ExitPortion, held: number): number {
   switch (portion.kind) {
     case 'all':
-      return heldContracts;
+      return held;
     case 'all_but_one':
-      return Math.max(heldContracts - 1, 0);
+      return Math.max(held - 1, 0);
     case 'fraction':
-      return Math.floor(heldContracts * portion.value + FRACTION_EPSILON);
+      return Math.floor(held * portion.value + FRACTION_EPSILON);
   }
 }
