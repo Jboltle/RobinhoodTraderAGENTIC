@@ -49,10 +49,13 @@ class ResultsTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as file:
             for item in ITEMS:
                 file.write(json.dumps({"kind": "activity_item", "item": item}) + "\n")
+        with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as closes:
+            closes.write("TSLA,2026-12-08,301.50\nAMD,2026-12-08,150\n")
         try:
-            run = subprocess.run([sys.executable, os.path.join(HERE, "check_results.py"), file.name], capture_output=True, text=True)
+            run = subprocess.run([sys.executable, os.path.join(HERE, "check_results.py"), "--closes", closes.name, file.name], capture_output=True, text=True)
         finally:
             os.unlink(file.name)
+            os.unlink(closes.name)
         if run.returncode:
             raise AssertionError(run.stderr)
         cls.output, cls.report = run.stdout, json.loads(run.stdout)
@@ -87,6 +90,32 @@ class ResultsTest(unittest.TestCase):
             self.assertIsNone(stated_price(text)[1], text)
         for text, price in (("sold half at 1.5", 1.5), ("closed @ $2,450.50", 2450.5), ("Value: .85", 0.85), ("1.20 - 1.80 50%", 1.8)):
             self.assertEqual(stated_price(text)[1], price, text)
+
+    def test_the_three_ways_to_count_unsold_contracts(self):
+        found = self.report["methods"]["everyone"]
+        self.assertEqual((found["unsold left out"]["win"], found["unsold left out"]["loss"]), (1, 1))
+        # TSLA: 1 of 5 sold at 1.25, the rest worthless is -75%. AMD was never sold.
+        self.assertEqual((found["unsold counts as zero"]["win"], found["unsold counts as zero"]["loss"]), (1, 3))
+        # TSLA closed 1.50 above the strike: (1.25 + 4 * 1.50) / 5 is +45%.
+        self.assertEqual((found["unsold valued at expiration"]["win"], found["unsold valued at expiration"]["loss"]), (2, 2))
+        self.assertEqual(self.report["expiry"]["closing prices needed (stock and day)"], 2)
+
+    def test_the_value_at_expiration(self):
+        sys.path.insert(0, HERE)
+        from check_results import value_at_expiration
+        from check_management import seconds
+        value = lambda ticker, kind, date, close: value_at_expiration({"trade": {"ticker": ticker, "kind": kind, "strike": 100.0}, "expires": seconds(f"{date}T23:59:59Z")}, {(ticker, date): close})
+        self.assertEqual(value("XYZ", "C", "2026-12-08", 103), 3)
+        self.assertEqual(value("XYZ", "P", "2026-12-08", 103), 0)
+        self.assertEqual(value("XYZ", "P", "2026-12-08", 97.5), 2.5)
+        self.assertIsNone(value("SPX", "C", "2026-12-18", 103), "a monthly index contract can settle on the opening value")
+        self.assertEqual(value("SPX", "C", "2026-12-16", 103), 3)
+
+    def test_a_percentage_counts_only_when_its_direction_is_clear(self):
+        sys.path.insert(0, HERE)
+        from check_results import stated_percent
+        for text, percent in (("closed +40%", 40), ("out, down 20%", -20), ("closed up 35%", 35), ("closed for -15%", -15), ("closed 50%", None), ("+40%, sold 50%", None)):
+            self.assertEqual(stated_percent(text), percent, text)
 
     def test_nothing_private_is_printed(self):
         for secret in ("Alpha", "Beta", "alpha", "beta", "feed-", "SPY", "QQQ", "IWM", "1.45"):
