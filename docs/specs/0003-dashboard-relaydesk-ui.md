@@ -651,6 +651,7 @@ Every alert is listed once it has been judged, and falls in exactly one group.
 | A copied [trim](#how-much-a-trim-sells) | as for any sale | the order's state | The usual text, with "Avery trimmed. You sell 25% of the 6 you have left." or "Close or trim update 3 on this trade: 25% of the 6 you have left." |
 | A trim whose share is under one contract | Other | update | "Too small to trim: half a contract is kept for the next one." |
 | A trim when one contract is left | Other | update | "Not trimmed: this is your last contract. It stays until Avery is fully out or one of your own exits sells it." |
+| `not_callout`: a "Sold X of Y" card with the same X as before | Other | update | "Already counted: the Caller sold nothing new." |
 | `submitted`, no fill yet | Trades | the order's state | "Order sent, not filled" |
 | `submitted`, part or fully filled | Trades | the order's state | "Filled 1 of 3 @ $1.10" |
 | Order ended with nothing filled | Did not trade | the broker's state | "Order cancelled, nothing filled" |
@@ -664,7 +665,7 @@ Every alert is listed once it has been judged, and falls in exactly one group.
 | A waiting buy ended by an unfollow or the Caller's own sell (`unfollowed`, `caller_exited`) | Did not trade | cancelled | "You unfollowed Riley before this was bought." |
 | `risk_rejected`, any other code | Did not trade | skipped | reason badge, then the reason |
 | `rejected` | Did not trade | rejected by you | "You rejected this" |
-| `rejected` with code `replaced` | Did not trade | replaced | "Replaced by a newer update." |
+| `rejected` with code `replaced` | Did not trade | replaced | "Replaced by a newer trim." |
 | Callout, no outcome, Caller not followed | Did not trade | not traded | "You don't follow Theo" |
 | Callout, no outcome, Caller followed, under 2 minutes old | All only | working | "Working on this callout." |
 | The same, older | Did not trade | not traded | "Nothing was recorded for this account" |
@@ -822,7 +823,7 @@ RelayDesk has no structured exit. A Caller's trims and exits are text messages, 
 
 **Each trim sells the user's own percentage, `closeOrTrimPct`, of what is left.** It covers two kinds of messages:
 
-- **A Caller's own trim**, such as "sold 2 of 10" or "trimming here". The number they state is not used, so it makes no difference whether "2 of 10" is that sale or the total so far.
+- **A Caller's own trim**, such as "sold 2 of 10" or "trimming here". The number they state never sets how much the user sells. It only shows [whether they sold something new](#sold-x-of-y-is-a-running-total).
 - **A "Close or trim" update**, such as "+25%, close or trim". It is automatic: the Caller has not sold anything. In the capture there are nearly as many of them as real trims and exits, 1,707 against 1,925, and one contract got 53. "Close" in this wording never closes the position.
 
 **Every new one sells again.** What is left is what the purchase still holds, without contracts another sale is already selling. So trims get smaller.
@@ -846,13 +847,25 @@ At 25%:
 - **The setting says what it does, before it is saved:** that it covers both kinds, that the Caller's number is not used, that up to 53 updates were seen for one trade, that each trim sells again, and that one contract stays.
 - It is above 0 and at most 100. It belongs to the exit rules, so a Caller can have their own, a copy includes it, and a purchase can keep an earlier one.
 - A trim is matched like any other exit. One we can't match is flagged.
-- **The same message never trims twice.** Each trim saves one record per message and purchase (`caller_trims`), also when it sold nothing. What counts as a repeat, when the messages are not the same item, is PR #18's rule.
-- **A purchase has at most one waiting sale from updates**, on a broker that asks first, when they are late, and while the market is closed. A newer update replaces it and asks for both shares, worked out one after the other: at 25% of 10, first 2, then 4. Otherwise one trade could put dozens of rows under Needs attention.
-  - The old row moves to Did not trade: "Replaced by a newer update." (`rejected`, code `replaced`).
+- **The same message never trims twice.** Each trim saves one record per message and purchase (`caller_trims`), also when it sold nothing.
+- **A purchase has at most one waiting sale from copied trims**, both kinds together, on a broker that asks first, when they are late, and while the market is closed. A newer trim replaces it and asks for both shares, worked out one after the other: at 25% of 10, first 2, then 4. Otherwise one trade could put dozens of rows under Needs attention.
+  - The old row moves to Did not trade: "Replaced by a newer trim." (`rejected`, code `replaced`).
   - Approving works it out again from what is left. It can become fewer, never more than the user saw. Approving a row that was just replaced is refused, and the drawer shows the new number.
-  - Rejecting drops all of its updates. A "fully out" ends it.
-  - The Caller's own trims are not merged. Each has its own waiting sale.
+  - Rejecting drops all of its trims. A "fully out" ends it.
 - With own exits, trims are ignored, like all of the Caller's exits.
+
+#### "Sold X of Y" is a running total
+
+X is everything the Caller has sold of that trade so far, not the latest sale. PR #18 found this in the capture and sets the rule. Each card is compared with the highest X and Y so far, for that Caller and contract, since the trade opened:
+
+| The card | What happens |
+| --- | --- |
+| X equals Y, such as "sold 10 of 10" | The position is closed |
+| X is higher | One trim, also when X rose by several sales at once |
+| X is the same, also when Y grew | Nothing. Activity says "Already counted: the Caller sold nothing new." |
+| X or Y went down, or X is above Y | [Flagged](#exits-to-check) |
+
+A card posted before one that was already judged trims nothing. A trim without numbers, such as "trimming here", always trims, and so does each new update.
 
 ### Both, whichever comes first
 
@@ -1725,7 +1738,7 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 
 ### What the schema needs
 
-The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `26d0fea`, except those that follow from later decisions: `entry_pct` with its check, `close_or_trim_pct` with its check and `closeOrTrimPct` in `exit_rules`, `caller_trims`, `caller_signals`, `signal_id` on each event, `broker_connect_attempts`, and a mark on a sale the broker has no trace of.
+The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `26d0fea`, except those that follow from later decisions: `entry_pct` with its check, `close_or_trim_pct` with its check and `closeOrTrimPct` in `exit_rules`, `caller_trims`, `caller_signals`, `signal_id`, `sold_count` and `position_count` on each event, `broker_connect_attempts`, and a mark on a sale the broker has no trace of.
 
 | Addition | For |
 | --- | --- |
@@ -1740,6 +1753,7 @@ The database starts empty, so these belong in the first migrations, not in later
 | `settings_copies`, one row per copy | [Copy settings](#applying) |
 | `trading_enabled` on `accounts` | [Trading on and off](#trading-on-and-off) |
 | `caller_signals`, one row per feed, and `signal_id` on `ingest_events` | [One Caller, several feeds](#one-caller-several-feeds) |
+| `sold_count` and `position_count` on `ingest_events`, the X and Y of a "Sold X of Y" card | ["Sold X of Y"](#sold-x-of-y-is-a-running-total) |
 | `close_or_trim_pct` on `accounts` and `caller_settings`, `closeOrTrimPct` in `exit_rules`, and `caller_trims` | [How much a trim sells](#how-much-a-trim-sells) |
 | `broker_connect_attempts`, one row per login in progress | [Connecting a broker](#connecting-a-broker) |
 | `entry_pct` on `accounts` and `caller_settings`, in place of the small, medium and full columns | [Entry amount](#entry-amount) |
@@ -1844,9 +1858,9 @@ A table check sees one row, so the four checks above cover the account's own set
 69. A sale the broker has no trace of can be sent again or rejected. After either, a target, a stop and the Close button get none of its contracts until the first order is settled.
 70. An exit message that names the full contract sells from that Caller's purchases of it, from any of their feeds, and from nobody else's. One that names only a ticker does so when the Caller has one open trade in it. With two, nothing is sold and it is under Exits to check, also for an account that copied only one of them.
 71. From Exits to check, Close and Trim sell the position they stand beside, and the notice closes. "Nothing to sell" closes it and sells nothing. The header shows the number on every page.
-72. A Caller's own trim and a "Close or trim" update both sell the user's % of what is left. "Sold 2 of 10" and "trimming here" sell the same. At 25%, 10 contracts become 8, 6, 4, 3, 3, 2, 1 and stay at 1; at 100% they become 1. No trim sells the last contract. "Fully out" and "sold 10 of 10" do, and so do a target, a stop, Max Loss and Close. The same message read twice trims once.
+72. A Caller's own trim and a "Close or trim" update both sell the user's % of what is left. "Sold 2 of 10" and "trimming here" sell the same. At 25%, 10 contracts become 8, 6, 4, 3, 3, 2, 1 and stay at 1; at 100% they become 1. No trim sells the last contract. "Fully out" and "sold 10 of 10" do, and so do a target, a stop, Max Loss and Close. The same message read twice trims once. "Sold 3 of 15", "6 of 15", "6 of 15" and "15 of 15" give two trims, nothing for the repeat, and a close.
 73. Trading can't be turned on while exits are copied and the trim % is not set, for the broker or for one followed Caller. With own exits it isn't asked for. The setting names both kinds of trims, "what's left", the up to 53 messages, and the contract that stays.
-74. On a broker that asks first, ten updates on one purchase leave one waiting sale. At 25% of 10, the second asks for 4. A "fully out" ends it, and approving a replaced row sells nothing.
+74. On a broker that asks first, ten trims on one purchase, updates and the Caller's own mixed, leave one waiting sale. At 25% of 10, the second asks for 4. A "fully out" ends it, and approving a replaced row sells nothing.
 75. Following a Caller with three feeds shows one card and buys from all three, except risky callouts the account skips. Nothing from a test feed is shown or traded.
 76. Both brokers open in a popup. With popups blocked, "Open in a tab instead" connects them too.
 77. Robinhood connects with the address copied back, read from the clipboard or pasted. Alpaca connects with nothing copied, and no screen or route takes an Alpaca key.
@@ -1916,7 +1930,7 @@ The owner did not decide these. Each can be changed without redoing other work.
 | Does a buy that was sent but has not filled count as held, for that rule? | Yes |
 | Do targets sell a share of what was bought or of what is left, and must they total 100%? | Of what was bought, as today, and the form says so. Over 100% is refused, under is allowed because Max Loss is required. Live needs 100% until exits read from messages have passed their test |
 | Can the trim % be 0, to ignore trims? | No. It is above 0 |
-| How are updates shown on a broker that asks first? | As one waiting sale per purchase |
+| How are trims shown on a broker that asks first? | As one waiting sale per purchase |
 | Does each purchase keep its last contract, or each position? | Each purchase, because each is trimmed by itself |
 | Can the trim % be 100? | Yes. It then sells all but one |
 | Is anything from a test feed shown? | No |
