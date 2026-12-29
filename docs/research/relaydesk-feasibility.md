@@ -4,7 +4,7 @@ Phase 0 checklist. Prepared Dec 29, 2026. All times UTC.
 
 | | |
 | --- | --- |
-| **Decision** | **TBD.** No go until checks 1 to 3 pass and the scope of [RelayDesk's permission](#terms-of-service) is recorded |
+| **Decision** | **TBD.** No go until checks 1 to 3 pass. That now waits only on the capture and live-run results; the account holder reports that [permission](#terms-of-service) is in place. |
 | Decided by / date | TBD |
 | Capture file (JSONL or HAR) behind the decision | TBD |
 
@@ -105,24 +105,25 @@ From the Phase 0 plan: if any of checks 1 to 3 fails, the new build is blocked o
 | 3. Stability | One permanent id per callout | TBD, promising | Build a key from `signalId`, `contract` and `occurredAt`, if those prove stable |
 | 4. Auth | Unattended refresh for a full session | TBD, promising | Manual sign-in; not suitable for 24/5 |
 | 5. Rate limits | A full session with no `429` | TBD | Poll less often, still within N |
-| Terms of Service | RelayDesk's permission covers automated trading and other users' accounts | Permission given, as reported by the account holder on Dec 29; scope not recorded yet | No-go for whatever it does not cover |
+| Terms of Service | Permission covers automated trading, other users' accounts and the community's callouts | Covers all three, as reported by the account holder on Dec 29; no written confirmation on file | No-go for whatever it does not cover |
 
 ### Terms of Service
 
-On Dec 29, 2026 the account holder reported that RelayDesk gave permission. Its scope is not recorded yet:
+On Dec 29, 2026 the account holder reported having permission for all three things the plan needs:
 
-| Does it cover | Answer |
-| --- | --- |
-| Automated trading on the callouts | TBD |
-| Trading them in other users' accounts | TBD |
+- placing trades automatically from the alerts
+- copying those trades into other users' accounts
+- using the callouts of the community that posts them
 
-Why the scope matters: without permission, [RelayDesk's Terms](https://www.relaydesk.io/terms) (updated Dec 3, 2026) prohibit:
+**No written confirmation is on file.** This records what the account holder said, and nobody has checked it independently.
+
+Permission matters because [RelayDesk's Terms](https://www.relaydesk.io/terms) (updated Dec 3, 2026) prohibit:
 
 - attempts to "reverse engineer, hack, or compromise our systems" (§7)
 - using the platform "to develop competing services" (§16.3)
 - to "access, ingest, redistribute, or commercially exploit publisher content, communities, channels, or messages without the necessary permissions" (§16.3)
 
-The plan is to ingest a community's callouts and trade them for several users. This section is not legal advice.
+This section is not legal advice.
 
 ## Fix the capture script before the next run
 
@@ -138,8 +139,7 @@ These are problems in [`capture-api-endpoints.mjs`](https://github.com/Jboltle/R
 ## Closing this out
 
 1. Run the **JSONL** rows against the existing file. No new RelayDesk traffic is needed.
-2. Record the scope of RelayDesk's permission under [Terms of Service](#terms-of-service).
-3. Fix the script and record one full regular session (14:30 to 21:00), noting each on-screen callout and its time.
-4. Replace each status here with the result and the file it came from, then fill in the decision at the top.
+2. Fix the script and record one full regular session (14:30 to 21:00), noting each on-screen callout and its time.
+3. Replace each status here with the result and the file it came from, then fill in the decision at the top.
 
 Never commit the JSONL, a HAR or a token. They hold account data and other people's messages.
