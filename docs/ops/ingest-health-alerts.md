@@ -9,7 +9,9 @@ Ingest can stop without anything looking broken: the dashboard loads, `/health` 
 | `worker-notices` | Did ingest miss a period for good? | The ingest worker | Each time a gap is found, and at every start until it is acknowledged |
 | `trader-notices` | Is an outage still going on? | The trader | Each time ingest is still stale after another 60 market minutes |
 
-**Status.** The code is not switched on anywhere. The trader reports `ingest-freshness` and reads `messages`. The RelayDesk worker, which is not deployed, reports `worker-contact` and gaps ([#31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31)). See [Moving to callout-trader](#moving-to-callout-trader).
+**Where they run.** Only in `callout-trader`, the Railway environment for the RelayDesk version, which deploys the `relaydesk` branch. Never set them on `production`: the live trader no longer gets callouts, so its alerts would fire constantly.
+
+**Status.** Nothing is switched on yet. The RelayDesk worker's alerts are ready for when it is deployed. The trader's must wait, because it still reads `messages`. See [Moving to the RelayDesk version](#moving-to-the-relaydesk-version).
 
 ## Design
 
@@ -43,14 +45,14 @@ How the checks decide:
 
 | Variable | Set on | Default | Meaning |
 | --- | --- | --- | --- |
-| `HEALTHCHECKS_INGEST_URL` | Trader, production only | Unset: alert off | Ping URL of `ingest-freshness` |
-| `HEALTHCHECKS_WORKER_URL` | Ingest worker, production only | Unset: alert off | Ping URL of `worker-contact` |
-| `HEALTHCHECKS_NOTICE_URL` | Both, production only, **a different URL on each** | Unset: one-off alerts off | Ping URL of `worker-notices` on the worker and `trader-notices` on the trader |
-| `INGEST_STALE_AFTER_MINUTES` | Trader | `60` | Market-hours silence that counts as stale, 5 to 390 |
+| `HEALTHCHECKS_INGEST_URL` | Trader in `callout-trader`, **only once it reads `ingest_events`** | Unset: alert off | Ping URL of `ingest-freshness` |
+| `HEALTHCHECKS_WORKER_URL` | Ingest worker in `callout-trader` | Unset: alert off | Ping URL of `worker-contact` |
+| `HEALTHCHECKS_NOTICE_URL` | Both in `callout-trader`, **a different URL on each** | Unset: one-off alerts off | Ping URL of `worker-notices` on the worker and `trader-notices` on the trader |
+| `INGEST_STALE_AFTER_MINUTES` | Trader in `callout-trader` | `60` | Market-hours silence that counts as stale, 5 to 390 |
 
 A malformed URL turns that one alert off and logs `ALERT IS OFF`. A threshold that is not a number from 5 to 390 logs an error and uses 60. Neither stops the process.
 
-Treat the URLs as secrets: anyone who has one can keep the check green. For the same reason, never put a production URL in a local `.env` or on staging.
+Treat the URLs as secrets: anyone who has one can keep the check green. For the same reason, never put a real one in a local `.env`, on `Staging` or on `production`.
 
 ## Setup
 
@@ -62,17 +64,24 @@ Treat the URLs as secrets: anyone who has one can keep the check green. For the 
 | `worker-notices`, `trader-notices` | 1 minute | 1 minute | Accept pings, which is the default, or a paused check drops the next notice |
 
 2. Add a notification channel to all four. Do not share one notices check: two alerts sent at the same moment can merge into one. SMS and phone calls need a paid Healthchecks plan. Each notice re-arms its check first, so turn off "up" notifications for the notices checks if the channel allows it.
-3. In Railway, add the variables to the production services in the table above. Do not add them on Staging, which ingests nothing and sleeps when idle.
-4. If the service is managed by `.railway/railway.ts`, set the values in Railway first and then add them there, for production only:
+3. List the variables in [`.railway/railway.ts`](../../.railway/railway.ts), for `callout-trader` only. Do this first: `railway config apply` deletes a variable that was set by hand and is not in the file. That includes `INGEST_STALE_AFTER_MINUTES`, if you set it. `RelayDeskWorker` and `isCalloutTrader` come from [#40](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/40).
 
 ```ts
-...(isProd ? { HEALTHCHECKS_INGEST_URL: preserve(), HEALTHCHECKS_NOTICE_URL: preserve() } : {}),
+// RelayDeskWorker, which exists only in callout-trader
+HEALTHCHECKS_WORKER_URL: preserve(),
+HEALTHCHECKS_NOTICE_URL: preserve(),
+
+// RobinhoodTradingServer. Add this once the trader reads ingest_events.
+...(isCalloutTrader ? { HEALTHCHECKS_INGEST_URL: preserve(), HEALTHCHECKS_NOTICE_URL: preserve() } : {}),
 ```
 
-Then confirm that `railway config plan --environment production` reports no changes.
+4. In Railway, open the `callout-trader` environment and set the values. A service has to exist before it can hold variables.
+   - **Worker:** set both as soon as the service exists.
+   - **Trader:** leave both unset until it reads `ingest_events` and the first event is stored. Until then `ingest-freshness` would alert constantly.
 
-5. Deploy, and **confirm that `worker-contact` and `ingest-freshness` receive pings**. A check that has never been pinged never alerts. `Healthchecks did not accept the ping: 200 OK (not found)` in the log means the URL is wrong.
-6. Test the notifications with `curl -X POST "<ping URL>/fail"`. The next healthy ping clears the first two checks.
+   Then check that `railway config plan --environment callout-trader` does not plan to delete them. It gives no warning about a `preserve()` variable that was never set.
+5. Deploy, and **confirm that `worker-contact` receives pings**, and `ingest-freshness` once the trader's URL is set. A check that has never been pinged never alerts. `Healthchecks did not accept the ping: 200 OK (not found)` in the log means the URL is wrong.
+6. Test the notifications with `curl -X POST "<ping URL>/fail"`. The next healthy ping clears `worker-contact` and `ingest-freshness`.
 
 A notices check stays down after a notice. That is normal, and pausing it in Healthchecks acknowledges it. The next notice still gets through.
 
@@ -97,23 +106,11 @@ select day, max(silence) as longest_silence from gaps group by day order by long
 
 A day with no rows at all does not appear in the result. The check also adds the end of one session to the start of the next, which this query does not.
 
-## Moving to callout-trader
+## Moving to the RelayDesk version
 
-Everything in `server/src/ops/` depends only on `shared/logger.ts`, so the folder can be copied as it is. What changes around it:
+The RelayDesk version is built in this repo on the `relaydesk` branch and runs in the Railway environment `callout-trader`, with its own database. The live trader on `main` does not change.
 
-**1. The trader reads the newest row from `ingest_events`.** `startIngestMonitor` takes a function that returns the time, so only that function changes:
-
-```ts
-startIngestMonitor({
-  ...ingestAlertSettings(),
-  latestRowAt: () => db.latestIngestAt(), // newest ingest_events.captured_at
-  oneOffAlerts: createOneOffAlerts(noticePingUrl()),
-});
-```
-
-The query is `select captured_at from ingest_events order by captured_at desc limit 1`, which the index on `captured_at` in [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) serves. Do not use `occurred_at`: it is RelayDesk's time, and it can be null.
-
-**2. The RelayDesk worker needs no change.** `relaydesk/index.ts` already reports its own health and its gaps:
+**1. The worker's alerts need no code change.** `relaydesk/index.ts` already reports its own health and its gaps:
 
 ```ts
 const health = startWorkerHealth(isDryRun ? null : workerPingUrl());
@@ -125,7 +122,19 @@ void alerts.send(summary); // for each gap; it never rejects, so there is nothin
 
 Never call `markContact` for a read alone or for socket traffic. The check would stay green while the database is locked and nothing is stored.
 
-**3. Set the variables on the new Railway services.** Set `HEALTHCHECKS_INGEST_URL` after the first event is stored, because an empty table counts as stale. Remove any of these variables from the old services first: two deployments pinging one check hide each other's outages.
+**2. The trader has to read the newest row from `ingest_events`.** `startIngestMonitor` takes a function that returns the time, so only that function changes:
+
+```ts
+startIngestMonitor({
+  ...ingestAlertSettings(),
+  latestRowAt: () => db.latestIngestAt(), // newest ingest_events.captured_at
+  oneOffAlerts: createOneOffAlerts(noticePingUrl()),
+});
+```
+
+The query is `select captured_at from ingest_events order by captured_at desc limit 1`, which the index on `captured_at` in [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) serves. Do not use `occurred_at`: it is RelayDesk's time, and it can be null.
+
+**3. Only then set the trader's variables.** Set `HEALTHCHECKS_INGEST_URL` and the trader's `HEALTHCHECKS_NOTICE_URL` after that change is deployed and the first event is stored. An empty table counts as stale.
 
 ## When an alert fires
 
