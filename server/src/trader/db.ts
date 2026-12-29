@@ -37,9 +37,10 @@
  */
 import { DrizzleQueryError, and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import postgres from 'postgres';
+import type postgres from 'postgres';
 import { config } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
+import { connectPostgres } from '../shared/postgres.js';
 import {
   TERMINAL_ORDER_STATES,
   TradeSettingsSchema,
@@ -311,6 +312,8 @@ export interface TraderDb {
 
   /** The poller's work queue: unjudged rows, oldest first. */
   listUnprocessedMessages(limit: number): Promise<PendingMessage[]>;
+  /** When the newest ingested row was stored; null when there is none. Feeds the stale-ingest alert. */
+  latestIngestAt(): Promise<Date | null>;
   /** Record the pipeline's verdict on a message. `parse` only for 'callout'. */
   setMessageDisposition(
     messageId: string,
@@ -446,24 +449,9 @@ export function databaseErrorReason(err: unknown): string {
   return reason instanceof Error ? reason.message : 'the query failed';
 }
 
-function connect(options: { max?: number } = {}): postgres.Sql {
-  const { hostname } = new URL(config.supabaseDbUrl);
-  const plaintext =
-    /^(localhost|127\.0\.0\.1|host\.docker\.internal)$/i.test(hostname) ||
-    hostname.endsWith('.railway.internal');
-  return postgres(config.supabaseDbUrl, {
-    prepare: false,
-    ssl: plaintext ? false : 'require',
-    // Pooler startups can omit public; unqualified "accounts" then
-    // fails as relation-not-exist and Drizzle reports only the SQL.
-    connection: { options: '-c search_path=public' },
-    ...options,
-  });
-}
-
 /** Apply the additive schema changes in db/startupSchema.ts, on a short-lived connection. */
 export async function ensureTraderSchema(): Promise<void> {
-  const client = connect({ max: 1 });
+  const client = connectPostgres({ max: 1 });
   try {
     await applyStartupSchema(client);
   } finally {
@@ -479,7 +467,7 @@ export function createTraderDb(): TraderDb {
   // TLS stays off for local Postgres, which has none, and on Railway's private
   // network, which WireGuard already encrypts. (The Bun-era leak that first
   // forced this is in docs/reports/2026-10-20-bun-tls-upgrade-leak.md.)
-  const client = connect();
+  const client = connectPostgres();
   return new DrizzleTraderDb(drizzle(client), client);
 }
 
@@ -753,6 +741,16 @@ class DrizzleTraderDb implements TraderDb {
       .orderBy(asc(messages.sentAt))
       .limit(limit);
     return rows.map(toPendingMessage);
+  }
+
+  async latestIngestAt(): Promise<Date | null> {
+    // Ordered by sent_at because it is indexed and captured_at is not.
+    const [row] = await this.db
+      .select({ capturedAt: messages.capturedAt })
+      .from(messages)
+      .orderBy(desc(messages.sentAt))
+      .limit(1);
+    return row?.capturedAt ?? null;
   }
 
   async setMessageDisposition(
