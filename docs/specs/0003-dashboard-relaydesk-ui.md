@@ -1338,7 +1338,7 @@ Needed for the decisions above:
 22. **[Following a whole Caller](#one-caller-several-feeds).** Feeds are grouped into Callers by name, each with its risk label and whether it is a test feed. The operator can correct the grouping.
 23. **The [trim %](#how-much-a-trim-sells)** for every copied trim, with no default, no copied exits without it, and one contract per position that no trim sells. Today a trim sells the share the Caller states, or half.
 24. **The simulated book and recaps are removed**, after moving [what others use](#what-must-keep-working-without-the-book). Today the pipeline and startup call both, and their tables don't exist in the new database.
-25. **An entry whose feed has no name goes to no Caller.** It is `failed` with the code `missing_caller`, nobody buys it, and the operator is alerted. PR #21 marks it risky with the label `unknown` today, a value the new schema doesn't have.
+25. **An entry whose feed has no name goes to no Caller.** It is `failed` with the code `missing_caller`, nobody buys it, and the operator is alerted. The mapper on PR #21 does this; the trader has to save the verdict and send the alert.
 26. **Expirations are recorded.** Nothing does that today: an expired contract is only left out of the checks. See [How each case counts](#how-each-case-counts).
 27. **A sale's fill is saved with its real price and time.** `filledAt` is set today only when an order filled completely, and to the time we noticed. A sale that filled in part needs it too, with the broker's time where it gives one. The Robinhood reader must not take the order's `price` for a fill price.
 
