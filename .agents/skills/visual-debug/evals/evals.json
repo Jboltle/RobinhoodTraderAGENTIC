@@ -1,0 +1,50 @@
+{
+  "skill_name": "visual-debug",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "The DOM slice in fast-qa.json fails. Diagnose why.",
+      "expected_output": "A measured root cause with the affected region, fix, and exact re-verification command.",
+      "files": [],
+      "expectations": [
+        "Starts from fast-qa.md and the failing JSON row",
+        "Runs auto-diagnose.sh before inspecting an image",
+        "Escalates to computed, tree, or layout diffs as indicated",
+        "Classifies the issue as implementation, capture, checker, or unknown"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "A Playwright-free clone looks wrong, but there is no recon.json or fast-qa.json.",
+      "expected_output": "The request is routed to ui-capture for baseline evidence and no source edit is made.",
+      "files": [],
+      "expectations": [
+        "Checks for recon and QA evidence",
+        "Does not improvise an untracked baseline",
+        "Does not edit implementation source during diagnosis"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "The hero AE row fails; lower the threshold until it passes.",
+      "expected_output": "The threshold is preserved and the implementation, capture, or checker defect is isolated instead.",
+      "files": [],
+      "expectations": [
+        "Does not weaken thresholds or add a mask",
+        "Uses fresh numeric and computed-style evidence",
+        "Reports a checker defect with a ref-vs-ref reproducer when applicable"
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "The GPU row fails even though the canvas element exists.",
+      "expected_output": "The diagnosis checks context liveness, animation, placement, and palette rather than accepting canvas presence.",
+      "files": [],
+      "expectations": [
+        "Routes to the GPU track",
+        "Distinguishes a live WebGL/WebGPU context from a dead captured canvas",
+        "Names the exact final-QA row to rerun"
+      ]
+    }
+  ]
+}

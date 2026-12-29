@@ -45,7 +45,12 @@ export default defineRailway((ctx) => {
       // stays a value held in Railway so it can be flipped there without a file change.
       TRADE_EXECUTION_MODE: isProd ? preserve() : "paper_only",
       // No Discord token on staging: a Listener cannot run there.
-      ...(isProd ? { DISCORD_USER_TOKEN: preserve() } : {}),
+      ...(isProd ? { DISCORD_USER_TOKEN: preserve(), LISTENER_DISABLED: preserve() } : {}),
+      // Connecting other brokers through SnapTrade (the owner's Personal key):
+      // on staging only for now, where only a paper account can trade through it.
+      ...(isProd
+        ? {}
+        : { SNAPTRADE_CLIENT_ID: preserve(), SNAPTRADE_CONSUMER_KEY: preserve(), SNAPTRADE_OWNER_EMAIL: preserve() }),
       // Shared Alpaca paper keys (deployment-level). Under paper_only only the
       // paper account trades; production can still use the same keys for testing.
       ALPACA_API_KEY: preserve(),

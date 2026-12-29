@@ -54,17 +54,27 @@ async function main(): Promise<void> {
   // first — but a healthy trader gate keeps startup failures ordered and the
   // logs readable (a broken trader surfaces alone, not interleaved).
   await waitForTraderHealth(trader);
-  // `uv run` syncs the environment from the lockfile before launching, so a
-  // fresh checkout needs only uv on PATH — no separate install step. The image
-  // already ran that sync (Dockerfile.server), and uv would only stay resident
-  // as the Python's parent (~70 MB) to forward signals, so production launches
-  // the venv's interpreter directly.
-  const venvPython = resolve('listener', '.venv', 'bin', 'python');
-  const useVenv = process.env.NODE_ENV === 'production' && existsSync(venvPython);
-  superviseListener(
-    useVenv ? venvPython : 'uv',
-    useVenv ? ['-m', 'listener'] : ['run', 'python', '-m', 'listener']
-  );
+
+  const listenerDisabled =
+    process.env.LISTENER_DISABLED === '1' ||
+    process.env.LISTENER_DISABLED?.toLowerCase() === 'true';
+  if (listenerDisabled) {
+    log.warn(
+      'LISTENER_DISABLED is set; trader only. Run `npm run listener` locally when capturing (one Discord token = one gateway session).'
+    );
+  } else {
+    // `uv run` syncs the environment from the lockfile before launching, so a
+    // fresh checkout needs only uv on PATH — no separate install step. The image
+    // already ran that sync (Dockerfile.server), and uv would only stay resident
+    // as the Python's parent (~70 MB) to forward signals, so production launches
+    // the venv's interpreter directly.
+    const venvPython = resolve('listener', '.venv', 'bin', 'python');
+    const useVenv = process.env.NODE_ENV === 'production' && existsSync(venvPython);
+    superviseListener(
+      useVenv ? venvPython : 'uv',
+      useVenv ? ['-m', 'listener'] : ['run', 'python', '-m', 'listener']
+    );
+  }
   startKeepAlive();
 
   log.info('stack running', {

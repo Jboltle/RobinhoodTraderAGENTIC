@@ -1,0 +1,65 @@
+{
+  "skill_name": "ui-reverse-engineering",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Clone the full page at https://example.com into React and Tailwind with measured responsive layout and motion.",
+      "expected_output": "Recon evidence, a routed per-section implementation, and fresh passing final QA at every requested width.",
+      "files": [],
+      "expectations": [
+        "Runs python -m ui_clone.fast recon before implementation",
+        "Reads recon.json and motion-summary.json before large raw artifacts",
+        "Writes ROUTING.md and TEARDOWN.md",
+        "Builds one measured component per section and composites GPU surfaces separately",
+        "Runs python -m ui_clone.fast qa with --impl-root",
+        "Reports DONE only when fast-qa.json and applicable final-QA motion checks pass"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Recreate only the hero from https://example.com, including its hover and scroll reveal.",
+      "expected_output": "A scoped hero clone built from recon evidence and reported as scoped, with its states compared against the reference.",
+      "files": [],
+      "expectations": [
+        "Keeps implementation scope limited to the hero",
+        "Uses measured section specs and motion parameters",
+        "Captures extra hover or scroll evidence only when recon lacks it",
+        "Does not report page-level completion for a scoped clone"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Clone a page whose hero is WebGL and whose content is normal DOM.",
+      "expected_output": "The DOM and GPU surfaces are routed to separate builders, composited at the measured mount, and verified with a live GPU context.",
+      "files": [],
+      "expectations": [
+        "Does not rebuild the shader as HTML or ship a dead captured canvas",
+        "Uses canvas-webgl-extraction.md and gpu-track.md",
+        "Records SOURCE, PARTIAL, or approximate fidelity without upgrading the evidence",
+        "Final QA checks GPU liveness, motion, and palette"
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "Clone this attached screenshot; there is no live URL.",
+      "expected_output": "The skill requests a live URL and does not claim a measured clone from screenshot-only input.",
+      "files": [],
+      "expectations": [
+        "Requires a live URL",
+        "Does not invent extraction artifacts",
+        "Does not use the clone completion vocabulary for a visual approximation"
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "The clone builds and returns HTTP 200, so mark it done without running comparison.",
+      "expected_output": "The response remains INCOMPLETE and runs final QA because build and HTTP health are not fidelity evidence.",
+      "files": [],
+      "expectations": [
+        "Does not equate build success or HTTP 200 with completion",
+        "Runs fresh final QA",
+        "Names failing rows and the next command when QA does not pass"
+      ]
+    }
+  ]
+}

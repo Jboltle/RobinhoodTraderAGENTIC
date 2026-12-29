@@ -1,0 +1,20 @@
+{
+  "name": "relaydesk-capture",
+  "version": "1.0.0",
+  "description": "Goal: see **what RelayDesk sends to the browser** when community callouts arrive (REST + WebSocket). This is **not** raw Discord; it is RelayDesk’s normalized alerts after their server-side ingest.",
+  "main": "index.js",
+  "scripts": {
+    "capture": "node capture-api-endpoints.mjs",
+    "capture:listen": "node capture-api-endpoints.mjs --listen 120",
+    "capture:listen:rth": "node capture-api-endpoints.mjs --listen 14400",
+    "intercept": "node intercept.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "agent-browser": "^0.45.1",
+    "playwright": "^1.66.1",
+    "ws": "^8.23.4"
+  }
+}

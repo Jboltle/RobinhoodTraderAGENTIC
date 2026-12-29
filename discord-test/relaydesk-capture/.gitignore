@@ -1,0 +1,5 @@
+out/
+relaydesk-capture-*.json
+*.har
+.env
+secrets.env
