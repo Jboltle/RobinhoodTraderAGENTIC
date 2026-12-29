@@ -328,6 +328,45 @@ describe('mapRelayDeskAlertToCallout — messages', () => {
   });
 });
 
+describe('mapRelayDeskAlertToCallout — items RelayDesk marks as needing correction', () => {
+  const marked = (item: object) => ({ ...item, state: 'needs_correction' });
+
+  it.each([
+    ['an entry whose fields look complete', entry],
+    ['an entry with no contract', { ...entry, contract: null }],
+    ['an item of type unknown', { ...entry, eventType: 'unknown', direction: null, alertPrice: null }],
+    ['an item with no event type', { ...entry, eventType: undefined }],
+    ['a message that announces no trade', commentary],
+    ['an Average', { ...management, messagePreview: 'Averaged down on XYZ' }],
+  ])('fails %s as needs_correction', (_case, item) => {
+    expect(mapRelayDeskAlertToCallout(marked(item))).toEqual({
+      disposition: 'failed',
+      code: 'needs_correction',
+      reason: 'RelayDesk marked this item as needing correction',
+    });
+  });
+
+  it.each([
+    ['a trim', management],
+    ['a full exit', { ...management, messagePreview: 'Fully out of XYZ' }],
+    ['a "Close or trim" update', { ...management, messagePreview: 'Close or trim & set SL to BE\nXYZ' }],
+    ['an unclear exit', { ...management, messagePreview: 'Might trim XYZ' }],
+    ['a structured exit', structuredExit],
+  ])('fails %s as exit_unmatched, so it is checked but never sold', (_case, item) => {
+    expect(mapRelayDeskAlertToCallout(marked(item))).toMatchObject({ disposition: 'failed', code: 'exit_unmatched' });
+  });
+
+  it('reads the mark in any case', () => {
+    expect(mapRelayDeskAlertToCallout({ ...entry, state: ' Needs_Correction ' })).toMatchObject({
+      code: 'needs_correction',
+    });
+  });
+
+  it.each(['no_bots_connected', 'source_message', null, undefined])('trades an entry in state %j', (state) => {
+    expect(mapRelayDeskAlertToCallout({ ...entry, state }).disposition).toBe('callout');
+  });
+});
+
 describe('mapRelayDeskAlertToCallout — everything else', () => {
   it.each([
     ['a structured exit', structuredExit],

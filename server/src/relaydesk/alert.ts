@@ -32,11 +32,18 @@ export const RelayDeskActivityItemSchema = z.object({
   kind: z.string().nullish(),
   eventType: z.string().nullish(),
   reasonCode: z.string().nullish(),
+  state: z.string().nullish(),
   symbol: z.unknown().optional(),
   contract: z.unknown().optional(),
 });
 
 export type RelayDeskActivityItem = z.output<typeof RelayDeskActivityItemSchema>;
+
+/** RelayDesk's own mark on an item it could not read properly. Every other state is about its bots. */
+export const RELAYDESK_NEEDS_CORRECTION_STATE = 'needs_correction';
+
+/** The event type RelayDesk gives an item it could not classify. */
+export const RELAYDESK_UNKNOWN_EVENT = 'unknown';
 
 /** RelayDesk's label for a message about a position the Caller already holds. */
 export const RELAYDESK_MANAGEMENT_REASON = 'management';

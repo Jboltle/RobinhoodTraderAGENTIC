@@ -8,7 +8,9 @@ import {
   RELAYDESK_MANAGEMENT_REASON,
   RELAYDESK_MESSAGE_EVENT,
   RELAYDESK_MESSAGE_KIND,
+  RELAYDESK_NEEDS_CORRECTION_STATE,
   RELAYDESK_RECAP_REASON,
+  RELAYDESK_UNKNOWN_EVENT,
   RelayDeskActivityItemSchema,
   RelayDeskAlertSchema,
   RelayDeskMessageSchema,
@@ -27,13 +29,15 @@ const MAX_REASON_LENGTH = 500;
 export type RelayDeskFailureCode =
   /** A missing, malformed or contradictory field: a real mapping failure. */
   | 'invalid_alert'
+  /** RelayDesk itself says the item is wrong, however complete it looks. */
+  | 'needs_correction'
   /** An entry that does not say which contract to buy. */
   | 'missing_contract'
   /** Labelled an entry, but not the way observed entries are. */
   | 'unrecognized_entry'
   /** Neither an entry nor a message. */
   | 'unsupported_event'
-  /** A message that may announce a sale, but is conditional, negated, contradictory or unclear. */
+  /** A message that may announce a sale, but is conditional, negated, contradictory or unclear, or needs correction. */
   | 'exit_unmatched'
   /** RelayDesk says it is about a position the Caller holds, but we find no action in it. */
   | 'management_message';
@@ -71,9 +75,30 @@ export function mapRelayDeskAlertToCallout(raw: unknown): RelayDeskVerdict {
   const item = RelayDeskActivityItemSchema.safeParse(raw);
   if (!item.success) return invalidAlert(item.error);
 
-  if (item.data.eventType === RELAYDESK_ENTRY_EVENT) return judgeEntry(raw, item.data);
-  if (isTextMessage(item.data)) return judgeMessage(raw, item.data);
-  return failed('unsupported_event', `unsupported event type ${item.data.eventType ?? 'missing'}`);
+  const verdict = judgeItem(raw, item.data);
+  return needsCorrection(item.data) ? refuseMarked(verdict, item.data) : verdict;
+}
+
+function judgeItem(raw: unknown, item: RelayDeskActivityItem): RelayDeskVerdict {
+  if (item.eventType === RELAYDESK_ENTRY_EVENT) return judgeEntry(raw, item);
+  if (isTextMessage(item)) return judgeMessage(raw, item);
+  return failed('unsupported_event', `unsupported event type ${item.eventType ?? 'missing'}`);
+}
+
+const needsCorrection = ({ state }: RelayDeskActivityItem): boolean =>
+  state?.trim().toLowerCase() === RELAYDESK_NEEDS_CORRECTION_STATE;
+
+/** Nothing marked ever trades, but a possible exit keeps the code that asks holders to check it. */
+const refuseMarked = (verdict: RelayDeskVerdict, item: RelayDeskActivityItem): RelayDeskVerdict =>
+  mayBeExit(verdict, item)
+    ? failed('exit_unmatched', 'RelayDesk marked this item as needing correction; possible exit, not traded')
+    : failed('needs_correction', 'RelayDesk marked this item as needing correction');
+
+function mayBeExit(verdict: RelayDeskVerdict, { eventType }: RelayDeskActivityItem): boolean {
+  if (verdict.disposition === 'callout') return verdict.kind !== 'entry';
+  if (verdict.disposition === 'not_callout') return false;
+  const isUnclassified = isAbsent(eventType) || eventType === RELAYDESK_UNKNOWN_EVENT;
+  return verdict.code === 'exit_unmatched' || (verdict.code === 'unsupported_event' && !isUnclassified);
 }
 
 const isAbsent = (field: unknown): boolean => field === null || field === undefined;
