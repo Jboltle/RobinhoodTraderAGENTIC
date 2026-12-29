@@ -2,7 +2,7 @@
 
 Status: draft, not built
 Date: 2026-12-29
-Glossary: [`CONTEXT.md`](../../CONTEXT.md). Following semantics: [`0001-caller-following.md`](0001-caller-following.md). Ingest is specified separately, in `0002-relaydesk-ingest.md` (not written yet).
+Glossary: [`CONTEXT.md`](../../CONTEXT.md). Following semantics: [`0001-caller-following.md`](0001-caller-following.md). Ingest is specified separately, in `0002-relaydesk-ingest.md` ([PR #18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18)); the tables it fills are in the `ingest_events` ADR ([PR #17](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/17)).
 
 An earlier draft of this file is on [PR #16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16). This version keeps the decisions that draft marks as locked and adds the wireframes, component map, feed rules and acceptance criteria. Both PRs add this path, so only one version can land.
 
@@ -119,7 +119,7 @@ Layout only. Colors and spacing come from the tokens in [`client/src/styles.css`
 ```
 
 - The avatar row here **filters**. It never changes Following.
-- The nav badge and the "Needs attention" count are the number of trades awaiting approval. Other tabs carry no count, because a paged list cannot give a true one.
+- The nav badge and the "Needs attention" count are the same number, sent by the server. Other tabs carry no count.
 - Dashed border: no order was sent for this account.
 
 ### Activity card, expanded
@@ -341,9 +341,12 @@ Every alert falls in exactly one group. The server decides which, because a page
 | Callout, no decision, Caller not followed | Did not trade | "Not copied: you don't follow Kira" |
 | Callout, no decision, Caller followed | Did not trade | "Not copied by this account" |
 | Disposition `missed` | Did not trade | "Arrived too late to trade" |
-| Disposition `failed` | Did not trade | "Couldn't read this alert" |
+| Disposition `failed`, and this account holds a position from that Caller | Needs attention | "Couldn't read this alert. You hold NVDA $150 call from Demon: check if this was an exit." |
+| Disposition `failed`, no such position | Did not trade | "Couldn't read this alert" |
 | Disposition `not_callout` | Other | the alert text, no outcome line |
 
+- **An unreadable alert can be a missed exit.** The mapper on [PR #21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21) reads entries only and records exits as `failed`. Filing those quietly would leave a user holding a position the Caller has left. The card leaves Needs attention when the position closes.
+- The mapper's own reason is technical, so it appears only in the detail, never as the card's sentence.
 - An order that was cancelled after a partial fill stays in Trades and shows the filled quantity.
 - "Not followed" is judged against Following *now*. Following is not stored per alert, so the card must not claim to know what it was at the time.
 - **Default is Following.** "Everyone" shows the whole roster's alerts. Neither setting affects trading; the trade gate is on the server.
@@ -413,6 +416,10 @@ interface ActivityItem {
   caller: { id: string; displayName: string; avatarUrl: string | null } | null
   text: string | null
   disposition: 'callout' | 'not_callout' | 'failed' | 'missed' | null
+  /** Why it is not a Callout; shown in the detail only. */
+  dispositionReason: string | null
+  /** On a failed alert: positions this account holds from the same Caller. */
+  heldFromCaller: { ticker: string; option: OptionContract | null }[]
   /** Set only when disposition is 'callout'. */
   callout: {
     action: 'buy' | 'sell'
@@ -427,6 +434,7 @@ interface ActivityItem {
 interface ActivityPage {
   items: ActivityItem[]
   nextCursor: string | null
+  attentionCount: number
   ingest: { lastCheckedAt: string | null; isStale: boolean }
 }
 
@@ -457,7 +465,7 @@ interface TradeItem {
 | Reconnecting | stream dropped | "Reconnecting…" |
 | Stale | server says `isStale` | "Alerts may be delayed. Last checked 10:02." as a banner |
 
-`isStale` is based on the worker's last successful check of RelayDesk, not on the last alert. A quiet room is normal; a worker that stopped checking is not. The threshold belongs to spec 0002.
+`isStale` is based on the worker's last successful check of RelayDesk, not on the last alert. A quiet room is normal; a worker that stopped checking is not. The threshold is an open question in spec 0002.
 
 ## Loading, empty and error states
 
@@ -499,8 +507,9 @@ Steps 2 to 5 need `ingest_events` and `ingest_verdicts`. Step 1 does not. Paths 
 6. Saving Settings leaves Following unchanged.
 7. Unfollowing a Caller with an open position shows the dialog first. With none, it does not.
 8. A failed follow request leaves the avatar as it was.
-9. With 200 alerts loaded, a new alert refetches one page and does not move the scroll position.
-10. Activity and Approve work at 390 px wide with no sideways page scroll.
+9. An unreadable alert from a Caller whose position is held appears in Needs attention.
+10. With 200 alerts loaded, a new alert refetches one page and does not move the scroll position.
+11. Activity and Approve work at 390 px wide with no sideways page scroll.
 
 ## Testing Decisions
 
@@ -521,10 +530,10 @@ Steps 2 to 5 need `ingest_events` and `ingest_verdicts`. Step 1 does not. Paths 
 ## Not verified
 
 - **RelayDesk's payloads.** No fixture is committed. The capture script on PR #16 reads `symbol`, `contract`, `title`, `summary`, `state` and `reasonCode` from activity items, but this spec depends on none of them.
-- **Exits.** The mapper planned on PR #16 starts with entries only. Until exits are confirmed in a capture, Activity may show no Sell at all, and users would have to be told that exits are not copied.
+- **Exits.** No capture shows what an exit looks like, and the mapper on [PR #21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21) handles entries only. Until that changes, Activity shows no Sell cards, no Caller exit is copied, and the Callers page must say so above the avatars. Spec 0002 holds the decision on whether to trade live before then.
 - **RelayDesk's signed-in layout.** The parity table comes from public docs and bundle analysis (PRs [#12](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/12), [#15](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/15), [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16)), not from a signed-in session.
 
 ## Open Questions
 
 1. **Should an unfollowed Caller's exits still be copied for positions already held?** Recommended: yes. Unfollowing would then mean "no new entries", and the dialog could go. It changes a rule from spec 0001, so it needs the owner's decision.
-2. **What identifies a Caller from RelayDesk?** If alerts carry no Discord author id, existing Following lists will not match the new ids, and every account must pick its Callers again. Spec 0002 has to settle this before step 3.
+2. **What identifies a Caller from RelayDesk?** If alerts carry no Discord author id, existing Following lists will not match the new ids, and every account must pick its Callers again. The mapper on [PR #21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21) currently uses RelayDesk's signal id. Spec 0002 has the same question open; it has to be settled before step 3.
