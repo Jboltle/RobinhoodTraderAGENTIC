@@ -117,6 +117,21 @@ describe('IngestWorker', () => {
     expect(poll).toHaveBeenCalledTimes(4);
   });
 
+  it('says it is failing from a failed poll until the next good one', async () => {
+    poll.mockRejectedValueOnce(new RelayDeskRequestError('refused', 401));
+    await start();
+    expect(worker.isFailing).toBe(true);
+    await advance(MIN_POLL_GAP_MS);
+    expect(worker.isFailing).toBe(false);
+  });
+
+  it('keeps going through a temporary auth problem', async () => {
+    poll.mockRejectedValueOnce(new RelayDeskAuthError('HTTP 503', 'unavailable'));
+    await start();
+    await advance(MIN_POLL_GAP_MS);
+    expect(poll).toHaveBeenCalledTimes(2);
+  });
+
   it('never waits longer than the backoff cap', async () => {
     poll.mockRejectedValue(new Error('502'));
     await start();

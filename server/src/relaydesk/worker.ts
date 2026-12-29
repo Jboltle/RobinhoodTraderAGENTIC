@@ -24,7 +24,8 @@ interface PollDelay {
   readonly maxMs: number;
 }
 
-const isRejectedLogin = (err: unknown): boolean => err instanceof RelayDeskAuthError && err.kind === 'rejected';
+export const isRejectedLogin = (err: unknown): err is RelayDeskAuthError =>
+  err instanceof RelayDeskAuthError && err.kind === 'rejected';
 
 export class IngestWorker {
   private wake = new AbortController();
@@ -33,6 +34,11 @@ export class IngestWorker {
   private consecutiveFailures = 0;
 
   constructor(private readonly poller: Pick<ActivityPoller, 'poll'>) {}
+
+  /** The last read failed, so nothing is being stored, whatever the socket says. */
+  get isFailing(): boolean {
+    return this.consecutiveFailures > 0;
+  }
 
   /** Read soon: signals may have been missed while the socket was down. */
   onConnected(): void {

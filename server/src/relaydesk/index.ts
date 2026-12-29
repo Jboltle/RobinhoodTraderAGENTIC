@@ -15,6 +15,7 @@ import { connectPostgres } from '../shared/postgres.js';
 import { ActivityClient } from './activityClient.js';
 import { ActivityPoller } from './activityPoller.js';
 import { createRelayDeskAuth } from './auth.js';
+import { runIngest } from './ingest.js';
 import { SignalSocket } from './signalSocket.js';
 import { MemoryIngestStore, PostgresIngestStore, type IngestStore } from './store.js';
 import { IngestWorker } from './worker.js';
@@ -55,13 +56,15 @@ async function main(): Promise<void> {
       auth,
       onConnected: () => worker.onConnected(),
       onSignal: () => worker.onSignal(),
-      onContact: markContact,
+      // A signed-in socket keeps answering pings after reads start to fail, and only reads store events.
+      onContact: () => {
+        if (!worker.isFailing) markContact();
+      },
     });
 
     auth.start();
     log.info('ingest worker running', { isDryRun });
-    void socket.run(shutdown.signal);
-    await worker.run(shutdown.signal);
+    await runIngest({ worker, socket }, shutdown.signal);
   } finally {
     shutdown.abort();
     auth.stop();
