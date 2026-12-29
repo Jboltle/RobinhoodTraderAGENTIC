@@ -70,7 +70,7 @@ _Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
 
 ### Data
 
-The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `b1dff6c`.
+The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `8db0fb0`.
 
 - **`ingest_events`**: `external_id`, `occurred_at`, `captured_at`, the Caller, `raw` jsonb. Never updated by the trader.
 - **`ingest_verdicts`**: one per event, opened by a trigger on insert. Holds the claim, the Disposition, `parse` (present exactly when it is `callout`), `reason`, and a stable `code` when it is `failed`.
@@ -78,7 +78,7 @@ The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), 
 - **`accounts`**: one per connected broker account, holding all of its own rules. `users.selected_account_id` only says which one the dashboard shows. The trader never reads it.
 - **`trades`** and **`exit_lots`**: one decision per account per event, and which purchases each sell closes.
 
-These are not in #23 yet:
+For the rules in this spec it also has:
 
 - **Account work**: one row per account per event, described [below](#one-work-item-per-account).
 - **Per-Caller settings** (`caller_settings`): one row per broker account and Caller, holding only what differs from that account. Spec 0003 defines the fields.
@@ -90,7 +90,9 @@ These are not in #23 yet:
 - **Saved exit rules** (`trades.exit_rules`), **`settings_copies`** and `settings_version` on `accounts`, all defined in spec 0003. See [Which exit rules apply](#which-exit-rules-apply).
 - **`buy_unpriced_callouts` and `slippage_pct`** on `accounts`, and the checks that keep an unbounded buy out of the database. See [Entries with no price](#entries-with-no-price).
 
-**Retention (proposed).** `raw` holds Callers' own words. Keep it 90 days for events that no trade or open notice refers to, then delete those events. Events behind a trade stay, but clearing their `raw`, as when permission ends, needs that column to accept null. List queries never select `raw`.
+Not in it yet: the exit choice "both", the settings for the other stops and the end-of-day close, and the limit for risky callouts.
+
+**Retention (proposed).** `raw` holds Callers' own words. Keep it 90 days for events that no trade or open notice refers to, then delete those events. Events behind a trade stay, but their `raw` can be cleared, as when permission ends. List queries never select `raw`.
 
 ### Judging an event
 
@@ -172,25 +174,26 @@ The exit choice, the targets and Max Loss are looked up **for each purchase**, i
 
 #### Max Loss in dollars
 
-This is the default; the owner may still change it. Within one broker account, open purchases **of the same contract, from the same Caller, with the same dollar limit** share that limit:
+This is the default; the owner may still change it. Within one broker account, open purchases **of the same contract, from the same Caller, under the same exit rules** share one dollar limit. Same rules means that neither has saved `exit_rules`, or that both have identical ones.
 
 - Their gains and losses are added up, each from its own fill price and only for the contracts still open. At the limit all of them are sold, each by its own sale.
-- **A purchase whose saved `exit_rules` hold a different dollar limit is left out.** It is judged by its own limit, together with any others that have that same one. Its loss does not count toward the rest, and their sale does not sell it.
-- **If its saved rules differ only in other ways**, such as targets or a limit in %, it still shares the dollar limit. If its saved dollar limit is off, it is in no group and has no dollar protection.
-- **Different limits add up.** One purchase saved at $200 and another at today's $300 can lose $500 together.
+- **A purchase whose saved `exit_rules` differ is counted apart**, even if only a target differs. It is judged by its own limit, together with any others that have identical saved rules. Its loss does not count toward the rest, and their sale does not sell it. If its saved dollar limit is off, it has no dollar protection.
+- **Limits counted apart add up.** One purchase saved at $200 and another at today's $300 can lose $500 together.
 - A limit in % still judges each purchase alone. Whichever limit is reached first sells.
 - A purchase whose fill price can't be read is left out until it can. The others are still judged.
 - **Applying today's settings to a purchase can put it in a group that is already at its limit.** Before the user confirms, the dashboard says which positions Max Loss would sell at once.
 
 #### Copying settings between brokers
 
-**"Copy settings"** is specified in spec 0003 (#22, read at `b6a5249`). In one transaction it writes:
+**"Copy settings"** is specified in spec 0003 (#22, read at `3616fd8`). In one transaction it writes:
 
 - the ticked settings, on the destination's `accounts` row and in its `caller_settings`;
 - `exit_rules` on each open buy there that the change would affect, holding the rules that applied until then, so the copy can't sell it at once. This includes buys that are waiting, sending or not filled, and leaves rules saved by an earlier copy alone;
 - one `settings_copies` row.
 
-It moves no purchase, waiting sale, work row or notice. It locks the destination's `accounts` row with `for update` first, so a buy saved at the same moment is either seen by the copy or made after it. A buy with no `trades` row yet counts as made after the copy.
+It moves no purchase, waiting sale, work row or notice. **Locks:** the copy locks the destination's `accounts` row with `for no key update`, never `for update`. Saving any trade checks that its account exists, and `for update` makes that check wait, so a Max Loss record would wait too.
+
+`for no key update` does not hold up new buys either. **So every buy first locks its `accounts` row with `for share`**, in the transaction that saves it. A buy saved at the same moment is then either seen by the copy or made after it. Max Loss never takes that lock. A buy with no `trades` row yet counts as made after the copy.
 
 Saved rules must not leave a position less protected than its owner thinks (decided on 2026-12-29):
 
@@ -323,8 +326,8 @@ A Caller's exit, the purchase's own exits, a Close or Trim button, an approved s
 Own exits are targets, breakeven, trailing, progressive and time stops, and the end-of-day close. The user can also press Close or Trim. Spec 0003 defines each of them. These rules hold for all:
 
 1. **The first to reserve the contracts sells them.** Every exit uses the reservation above. One that comes second is sized from what is left. If nothing is left, it sends nothing and says the contracts are already being sold.
-2. **One check sends at most one sale per purchase.** A purchase's own exits are judged together, from one price. If several are due, the one that sells the most goes out.
-3. **One trigger gives one sale**, however long its condition stays true. Its `system_key` is `<exit>:<purchase id>:<trading day>:<number>`, and the next number is used only when the last sale has ended with contracts left. A button press carries its own request id, so a double click is one sale.
+2. **One check sends at most one sale per purchase.** A purchase's own exits are judged together, from one price. If several are due, the one that sells the most goes out. **Targets the price passed since the last check count as one exit**: one sale for all of them together, under the name of the highest. The lower ones are saved as reached with it, so they never sell again.
+3. **One trigger gives one sale**, however long its condition stays true. Its `system_key` is `<exit>:<purchase id>:<trading day>:<number>`. **Each target is a trigger of its own, with its own name in the key**, such as `target-1` and `target-2`, or the second target of a day would look like a repeat of the first. The next number is used only when the last sale has ended with contracts left. A button press carries its own request id, so a double click is one sale.
 4. **An exit that closes the whole purchase takes contracts back from an unfilled limit sale.** Otherwise a target waiting at +50% would block a stop. This covers every stop, the end-of-day close, a Caller's Sell and the Close button. It cancels the limit sale and waits up to 10 seconds. It then sells what is free, by the same [cancel table](#max-loss) as Max Loss. Targets and trims never cancel another sale.
 5. **A market sale that is already working is left to finish**, because it is already getting out.
 6. **Contracts left over are sold later.** Contracts freed after a copied exit's sale went out get one more sale, under the `exit-rest` key above, once every cancel is settled. The same goes for other purchases that a cancelled sale also covered. Own exits simply fire again at the next check.
@@ -525,7 +528,7 @@ Without test 6 they can cost at most $50.01.
 - **Who trades**: one test per cell of the table, through the pipeline with a fake broker. Include an unfollowed account that holds a purchase, one whose position was closed in the broker's app, and two Callers in the same contract.
 - **Per broker account**: one login with two brokers and one callout. One follows the Caller and buys, the other doesn't and gets no trade. With both following, each uses its own size, limits and no-price setting. With one broker hung, the other still submits on time.
 - **Saved exit rules**: one account, one Caller, two purchases, only the first with `exit_rules`. An exit on time, a late exit, a possible exit, a target and a Max Loss breach each follow the right rules for each purchase. Copying a 20% Max Loss onto a position down 25% sells nothing, including when the copy commits in the middle of a Max Loss check. A later edit reaches that position only if the user accepts the offer. A live account with one open purchase lacking Max Loss fails the live check.
-- **Max Loss in dollars**: with a $200 limit, two purchases of one contract from one Caller, each down $120, are both sold. They are not sold if they came from different Callers, sit on different broker accounts, or if one has a saved $300 limit. One down $250 and one up $100 are kept. A purchase with a saved limit of off is never sold by the others' limit.
+- **Max Loss in dollars**: with a $200 limit, two purchases of one contract from one Caller, each down $120, are both sold. They are not sold if they came from different Callers, sit on different broker accounts, or if one has saved rules that differ. One down $250 and one up $100 are kept. A purchase with a saved limit of off is never sold by the others' limit.
 - **Size**: the same entry with and without a share count, contract count or dollar amount buys the same quantity.
 - **No-price seam**: one unpriced event, one account with the setting off and one with it on, gives one skip and one limit buy within that account's slippage. No quote, a zero quote and a failed quote read each send nothing, on arrival and on approval. After rounding, in either adapter, the limit is never above the maximum and never below the quote; when no price step fits between them, nothing is sent.
 - **No unbounded buy**: hand `submitOrder` a market buy and a limit buy with no price, and insert both as trades. Every one is refused and the fake broker receives nothing.
@@ -533,6 +536,8 @@ Without test 6 they can cost at most $50.01.
 - **Verdict seam**: the verdict can't be saved. No order is sent, and once the database is back each account gets exactly one.
 - **Fill seam**: one test per row of the fill table, and one per row of the cancel table: refused, timed out, still pending, and filled during the cancel. The contracts sold never exceed the contracts filled, and none are left without a sale.
 - **Several exits at once**: every pair of exits, and all of them together, for the same purchase: a Caller's Trim and Sell, each own exit, both buttons, an approval and Max Loss. Run in many orders, with restarts, cancels that fail and orders that time out. The account never sells more than it holds, one trigger never sells twice, and nothing that should be closed is left open without a sale waiting or an alert.
+- **Targets**: a price that jumps past targets 1 and 2 between two checks gives one sale, for both shares, and neither sells again after a restart. Reached one after the other on the same day, each gives its own sale.
+- **Copying settings while trading**: with a copy's transaction held open, a Max Loss record saves without waiting, and a buy waits and then follows the new settings. A buy saved just before the copy keeps its old rules.
 - **Max Loss against the others**: with a target resting, a market sale working, and a stop's sale timed out, it always gets out. The timed-out sale is closed once, whether or not it had arrived.
 - **Max Loss seam**: with a lock held, with the links refused and with the database down, it still sells, logs the missing record and saves it later. With its own sale refusing to cancel, it sells the free contracts within 5 seconds and the rest once they are free.
 - **Max Loss retry**: the first order times out and is invisible, then arrives late, never arrives, or fills. Run each against a fake broker that refuses used ids and one that doesn't, with and without a restart, and with and without a saved record. The position is closed when the first order never arrived, and never sold beyond what the account holds.
