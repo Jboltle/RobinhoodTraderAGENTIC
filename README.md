@@ -345,7 +345,7 @@ Every step runs outside market hours with PostgreSQL 18 client tools. To apply a
 
 Railway's `RelayDesk` environment holds the version that reads RelayDesk alerts instead of Discord. It deploys from the `relaydesk` branch once CI passes and has its own Postgres. It has no Discord token and no broker or parser keys, and its services never sleep.
 
-It starts with the dashboard and Postgres only, neither with a public address, and the dashboard answers 503 on `/api`. `RELAYDESK_RUNS` in [`.railway/railway.ts`](.railway/railway.ts) turns on the trader (`paper_only`) and the RelayDesk worker. Set a service's `preserve()` variables in Railway before you turn it on; turning it off again deletes the service.
+It starts with the dashboard and Postgres only, neither with a public address, and the dashboard answers 503 on `/api`. `RELAYDESK_RUNS` in [`.railway/railway.ts`](.railway/railway.ts) turns on the trader (`paper_only`, `DECISION_ENGINE=jev`) and the RelayDesk worker. Set a service's `preserve()` variables in Railway before you turn it on; turning it off again deletes the service.
 
 ```bash
 railway config plan --environment RelayDesk

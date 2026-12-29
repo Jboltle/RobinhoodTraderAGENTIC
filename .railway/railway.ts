@@ -68,7 +68,7 @@ export default defineRailway((ctx) => {
       ...(isProd ? { DISCORD_USER_TOKEN: preserve() } : {}),
       // RelayDesk gets no broker, Discord or parser keys, so none can be the live ones.
       ...(isRelayDesk
-        ? { PORT: RELAYDESK_TRADER_PORT }
+        ? { PORT: RELAYDESK_TRADER_PORT, DECISION_ENGINE: "jev" }
         : {
             // Shared Alpaca paper keys (deployment-level). Under paper_only only the
             // paper account trades; production can still use the same keys for testing.
@@ -79,9 +79,9 @@ export default defineRailway((ctx) => {
             DISCORD_ALLOWED_AUTHOR_IDS: preserve(),
             DISCORD_ALLOWED_CHANNEL_IDS: preserve(),
             DISCORD_RECAP_CHANNEL_IDS: preserve(),
-            JEV_API_KEY: preserve(),
             OPENAI_API_KEY: preserve(),
           }),
+      JEV_API_KEY: preserve(),
       LLM_MODEL: preserve(),
       NODE_ENV: preserve(),
       RH_TOKENS_VAULT_KEY: preserve(),
