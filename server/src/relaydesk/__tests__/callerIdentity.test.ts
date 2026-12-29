@@ -25,6 +25,14 @@ describe('identifyCaller', () => {
     expect(identifyCaller(name)?.riskLabel).toBe(riskLabel);
   });
 
+  it.each([
+    ['Example Alerts — High Risk', false],
+    ['Example Alerts (High Risk)', true],
+    ['Example Alerts — High Risk — Speculative', true],
+  ])('says whether the label of "%s" is still in the name', (name, isLabelInName) => {
+    expect(identifyCaller(name)?.isLabelInName).toBe(isLabelInName);
+  });
+
   it('shows the name as sent, without the label', () => {
     expect(identifyCaller('Example Alerts — High Risk')?.displayName).toBe('Example Alerts');
   });
@@ -37,7 +45,7 @@ describe('identifyCaller', () => {
     expect(identifyCaller(name)?.displayName).toBe(name);
   });
 
-  it.each(['Example Alerts (Testing)', 'Example Alerts (Testing) — High Risk', 'Example Alerts — High Risk (Testing)', 'TEST Example Alerts'])(
+  it.each(['Example Alerts (Testing)', 'Example Alerts (Testing) — High Risk', 'Example Alerts — High Risk (Testing)', 'TEST Example Alerts', 'Example Test2'])(
     'marks "%s" as a test feed, never as the real Caller',
     (name) => {
       expect(identifyCaller(name)?.isTest).toBe(true);
@@ -45,7 +53,7 @@ describe('identifyCaller', () => {
     }
   );
 
-  it.each(['Latest Example', 'Testament Example', 'Contest Example'])('does not take "%s" for a test feed', (name) => {
+  it.each(['Latest Example', 'Testament Example', 'Contest Example', 'Backtest Example', 'ExampleTest'])('does not take "%s" for a test feed', (name) => {
     expect(identifyCaller(name)?.isTest).toBe(false);
   });
 

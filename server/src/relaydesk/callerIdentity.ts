@@ -16,7 +16,7 @@ const RISK_LABELS: readonly (readonly [RegExp, RiskLabel])[] = [
 ];
 const SPACES_AND_DASHES = /[\s\p{Pd}]+/gu;
 /** RelayDesk sends "(Testing)". Wider than that, because skipping a feed is safer than buying what a test feed posts. */
-const TEST_LABEL = /\btest(?:ing)?\b/iu;
+const TEST_LABEL = /\btest(?:ing)?\d*\b/iu;
 /** Postgres cannot index much longer ones. */
 const NAME_MAX_LENGTH = 200;
 
@@ -26,11 +26,15 @@ export interface CallerIdentity {
   /** The same for every signal of one Caller: lower case, without spaces or dashes. */
   readonly nameKey: string;
   readonly displayName: string;
-  /** Never to be followed. */
   readonly isTest: boolean;
   /** Belongs to the signal, not to the Caller. */
   readonly riskLabel: RiskLabel | null;
+  /** The label is written in a way we do not remove, so this may be a Caller we know by another name. */
+  readonly isLabelInName: boolean;
 }
+
+const findRiskLabel = (name: string): RiskLabel | null =>
+  RISK_LABELS.find(([pattern]) => pattern.test(name))?.[1] ?? null;
 
 /** Null when the name cannot tell one Caller from another. */
 export function identifyCaller(signalName: string | null): CallerIdentity | null {
@@ -43,6 +47,7 @@ export function identifyCaller(signalName: string | null): CallerIdentity | null
     nameKey,
     displayName,
     isTest: TEST_LABEL.test(fullName),
-    riskLabel: RISK_LABELS.find(([pattern]) => pattern.test(fullName))?.[1] ?? null,
+    riskLabel: findRiskLabel(fullName),
+    isLabelInName: findRiskLabel(displayName) !== null,
   };
 }

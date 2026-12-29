@@ -1,8 +1,9 @@
-import { getTableColumns, inArray, sql } from 'drizzle-orm';
+import { and, eq, getTableColumns, inArray, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 
 import type { CallerTables, Signals } from './callerDirectory.js';
-import { callers, callerSignals } from './schema.js';
+import { callers, callerSignals, ingestEvents } from './schema.js';
+import { ENTRY_EVENT_TYPE } from './types.js';
 
 /** Overlapping workers write the same rows in the same order, so that neither can deadlock the other. */
 const inKeyOrder = <Value>(byKey: ReadonlyMap<string, Value>): Value[] =>
@@ -18,6 +19,25 @@ export const postgresCallerTables = (db: PostgresJsDatabase): CallerTables => ({
     return new Map(rows.map((signal) => [signal.signalId, signal]));
   },
 
+  async readNewestEntryTimes(signalIds) {
+    if (signalIds.length === 0) return new Map();
+    const rows = await db
+      .select({
+        signalId: ingestEvents.signalId,
+        // A time in the future is a broken one, and would make every later name look old.
+        newest: sql<string | null>`max(least(${ingestEvents.occurredAt}, ${ingestEvents.capturedAt}))
+          filter (where ${ingestEvents.occurredAt} is not null)`,
+      })
+      .from(ingestEvents)
+      .where(
+        and(inArray(ingestEvents.signalId, [...signalIds]), eq(sql`${ingestEvents.raw} ->> 'eventType'`, ENTRY_EVENT_TYPE))
+      )
+      .groupBy(ingestEvents.signalId);
+    return new Map(
+      rows.flatMap(({ signalId, newest }) => (signalId && newest ? [[signalId, new Date(newest)] as const] : []))
+    );
+  },
+
   async findOrCreateCallers(identities) {
     if (identities.length === 0) return new Map();
     const byName = new Map(identities.map((identity) => [identity.nameKey, identity]));
@@ -26,10 +46,10 @@ export const postgresCallerTables = (db: PostgresJsDatabase): CallerTables => ({
       .values(inKeyOrder(byName).map(({ nameKey, displayName }) => ({ nameKey, displayName, lastSeenAt: sql`now()` })))
       .onConflictDoNothing({ target: callers.nameKey });
     const rows = await db
-      .select({ id: callers.id, nameKey: callers.nameKey })
+      .select({ id: callers.id, nameKey: callers.nameKey, displayName: callers.displayName })
       .from(callers)
       .where(inArray(callers.nameKey, [...byName.keys()]));
-    return new Map(rows.flatMap(({ id, nameKey }) => (nameKey === null ? [] : [[nameKey, id] as const])));
+    return new Map(rows.flatMap(({ nameKey, ...caller }) => (nameKey === null ? [] : [[nameKey, caller] as const])));
   },
 
   async saveSignals(signals) {
@@ -43,7 +63,6 @@ export const postgresCallerTables = (db: PostgresJsDatabase): CallerTables => ({
           signalName: sql`excluded.signal_name`,
           riskLabel: sql`excluded.risk_label`,
           isTest: sql`excluded.is_test`,
-          callerId: sql`excluded.caller_id`,
           lastSeenAt: sql`excluded.last_seen_at`,
         },
       });

@@ -18,95 +18,183 @@ export interface Signal {
   readonly signalId: string;
   readonly signalName: string;
   readonly riskLabel: RiskLabel | null;
+  /** Nothing is bought from it. With a Caller, their exits from it still count. */
   readonly isTest: boolean;
-  /** Null only for a test feed, so that nobody can follow it. */
+  /** Null only for a signal that was a test feed from the start, so that nobody can follow it. */
   readonly callerId: string | null;
 }
 
 export type Signals = ReadonlyMap<string, Signal>;
-/** Caller ids by name key. */
-export type CallersByName = ReadonlyMap<string, string>;
+
+export interface NamedCaller {
+  readonly id: string;
+  readonly displayName: string;
+}
+
+/** By name key. */
+export type CallersByName = ReadonlyMap<string, NamedCaller>;
 
 export interface CallerTables {
   readSignals(signalIds: readonly string[]): Promise<Signals>;
-  /** Keeps those that exist. Returns the id of each. */
+  /** The time of each signal's newest stored entry. Leaves out signals without one. */
+  readNewestEntryTimes(signalIds: readonly string[]): Promise<ReadonlyMap<string, Date>>;
+  /** Keeps those that exist. */
   findOrCreateCallers(callers: readonly CallerIdentity[]): Promise<CallersByName>;
+  /** Never changes the Caller of a signal that has a row. */
   saveSignals(signals: Signals): Promise<void>;
   /** Only notes that the signals were heard from, so that it cannot undo a correction made since they were read. */
   touchSignals(signals: Signals): Promise<void>;
   touchCallers(callerIds: readonly string[]): Promise<void>;
 }
 
-/** What an entry says about its signal. */
+export type RenameEffect = 'kept_caller' | 'buys_blocked' | 'buys_restored' | 'still_blocked' | 'still_without_caller';
+
+/** Something about a feed that a person should look at. */
+export type FeedChange =
+  | {
+      readonly kind: 'added';
+      readonly signalId: string;
+      readonly signalName: string;
+      /** Null for a test feed. */
+      readonly callerName: string | null;
+      /** The Caller's name still holds a risk label, so this may be a second row for a Caller we have. */
+      readonly isLabelInCallerName: boolean;
+    }
+  | {
+      readonly kind: 'renamed';
+      readonly signalId: string;
+      readonly oldName: string;
+      readonly newName: string;
+      readonly effect: RenameEffect;
+    }
+  /** It may be an exit, and nobody can tell whose. */
+  | { readonly kind: 'message_from_unknown'; readonly signalId: string | null };
+
+/** What the newest entry in one read says about its signal. */
 interface NamedSignal {
   readonly signalId: string;
   readonly signalName: string;
   readonly identity: CallerIdentity;
-}
-
-/** A signal whose entries now carry another Caller's name, or a test feed's. */
-export interface RenamedSignal {
-  readonly signalId: string;
-  readonly oldName: string;
-  readonly newName: string;
-  /** Has no Caller now. If false, it kept the one it had. */
-  readonly isTest: boolean;
-}
-
-export interface RecordedSignals {
-  /** The signals that have a row, test feeds included. */
-  readonly signalIds: ReadonlySet<string>;
-  readonly renamed: readonly RenamedSignal[];
+  /** Null when the entry has no readable time, so that it cannot be newer than another. */
+  readonly namedAt: Date | null;
 }
 
 const unique = (values: readonly (string | null)[]): string[] => [
   ...new Set(values.filter((value) => value !== null)),
 ];
 
-function toNamedSignals(events: readonly IngestEvent[]): NamedSignal[] {
-  return events.flatMap(({ signalId, callerLabel, raw }) => {
+/** A time in the future is a broken one: it would beat every later name. */
+const notInFuture = (time: Date | null): Date | null => time && new Date(Math.min(time.getTime(), Date.now()));
+
+const isNewer = (time: Date | null, than: Date | null | undefined): boolean =>
+  time !== null && (!than || time.getTime() > than.getTime());
+
+function toNamedSignals(events: readonly IngestEvent[]): Map<string, NamedSignal> {
+  const newest = new Map<string, NamedSignal>();
+  for (const { signalId, callerLabel, occurredAt, raw } of events) {
     const identity = isEntry(raw) ? identifyCaller(callerLabel) : null;
-    return signalId !== null && callerLabel !== null && identity ? [{ signalId, signalName: callerLabel, identity }] : [];
-  });
-}
-
-/** Saves what the events show about their signals. */
-export async function recordSignals(tables: CallerTables, events: readonly IngestEvent[]): Promise<RecordedSignals> {
-  const known = await tables.readSignals(unique(events.map(({ signalId }) => signalId)));
-  const named = toNamedSignals(events);
-  const callersByName = await tables.findOrCreateCallers(
-    named.filter(({ signalId, identity }) => !known.has(signalId) && !identity.isTest).map(({ identity }) => identity)
-  );
-  const changed = toChangedSignals(named, known, callersByName);
-  const unchanged = new Map([...known].filter(([signalId]) => !changed.has(signalId)));
-
-  await tables.saveSignals(changed);
-  await tables.touchSignals(unchanged);
-  await tables.touchCallers(unique([...changed.values(), ...unchanged.values()].map(({ callerId }) => callerId)));
-  return {
-    signalIds: new Set([...known.keys(), ...changed.keys()]),
-    renamed: [...changed.values()].flatMap((signal) => toRenamed(known.get(signal.signalId), signal)),
-  };
-}
-
-function toRenamed(before: Signal | undefined, { signalId, signalName, isTest }: Signal): RenamedSignal[] {
-  if (!before || identifyCaller(before.signalName)?.nameKey === identifyCaller(signalName)?.nameKey) return [];
-  return [{ signalId, oldName: before.signalName, newName: signalName, isTest }];
-}
-
-function toChangedSignals(named: readonly NamedSignal[], known: Signals, callersByName: CallersByName): Signals {
-  const changed = new Map<string, Signal>();
-  for (const { signalId, signalName, identity } of named) {
-    const signal = changed.get(signalId) ?? known.get(signalId);
-    // The row already answers for this name, perhaps as a person corrected it.
-    if (signal?.signalName === signalName) continue;
-
-    // Once a test feed, always one: only a person may decide that it can be traded.
-    const isTest = identity.isTest || signal?.isTest === true;
-    const callerId = isTest ? null : (signal?.callerId ?? callersByName.get(identity.nameKey) ?? null);
-    if (isTest || callerId !== null) {
-      changed.set(signalId, { signalId, signalName, riskLabel: identity.riskLabel, isTest, callerId });
+    if (signalId === null || callerLabel === null || !identity) continue;
+    const namedAt = notInFuture(occurredAt);
+    const other = newest.get(signalId);
+    if (!other || isNewer(namedAt, other.namedAt)) {
+      newest.set(signalId, { signalId, signalName: callerLabel, identity, namedAt });
     }
   }
-  return changed;
+  return newest;
+}
+
+/**
+ * Saves what the events show about their signals. Returns the signals that have
+ * a row, test feeds included. `onChanges` is called as soon as the changes are
+ * saved: a later step can fail, and a retry finds nothing new to report.
+ */
+export async function recordSignals(
+  tables: CallerTables,
+  events: readonly IngestEvent[],
+  onChanges: (changes: readonly FeedChange[]) => void
+): Promise<ReadonlySet<string>> {
+  const known = await tables.readSignals(unique(events.map(({ signalId }) => signalId)));
+  const named = [...toNamedSignals(events).values()];
+  const added = named.filter(({ signalId }) => !known.has(signalId));
+  const callersByName = await tables.findOrCreateCallers(
+    added.filter(({ identity }) => !identity.isTest).map(({ identity }) => identity)
+  );
+  const renamed = await withoutOldNames(
+    tables,
+    // The row already answers for its name, perhaps as a person corrected it.
+    named.filter(({ signalId, signalName }) => known.has(signalId) && known.get(signalId)?.signalName !== signalName)
+  );
+
+  const updates = [
+    ...added.flatMap((signal) => addSignal(signal, callersByName)),
+    ...renamed.flatMap((signal) => renameSignal(signal, known.get(signal.signalId))),
+  ];
+  const saved = new Map(updates.map(({ signal }) => [signal.signalId, signal]));
+  await tables.saveSignals(saved);
+  const changes = updates.flatMap(({ change }) => (change ? [change] : []));
+  if (changes.length > 0) onChanges(changes);
+
+  const unchanged = new Map([...known].filter(([signalId]) => !saved.has(signalId)));
+  await tables.touchSignals(unchanged);
+  await tables.touchCallers(unique([...saved.values(), ...unchanged.values()].map(({ callerId }) => callerId)));
+  return new Set([...known.keys(), ...saved.keys()]);
+}
+
+/** A catch-up reads old entries after new ones. */
+async function withoutOldNames(tables: CallerTables, renamed: readonly NamedSignal[]): Promise<NamedSignal[]> {
+  const newestStored = await tables.readNewestEntryTimes(renamed.map(({ signalId }) => signalId));
+  return renamed.filter(({ signalId, namedAt }) => isNewer(namedAt, newestStored.get(signalId)));
+}
+
+interface SignalUpdate {
+  readonly signal: Signal;
+  readonly change: FeedChange | null;
+}
+
+function addSignal({ signalId, signalName, identity }: NamedSignal, callersByName: CallersByName): SignalUpdate[] {
+  const { isTest, riskLabel, isLabelInName } = identity;
+  const caller = isTest ? null : callersByName.get(identity.nameKey);
+  if (caller === undefined) return [];
+  return [
+    {
+      signal: { signalId, signalName, riskLabel, isTest, callerId: caller?.id ?? null },
+      change: {
+        kind: 'added',
+        signalId,
+        signalName,
+        callerName: caller?.displayName ?? null,
+        isLabelInCallerName: isLabelInName,
+      },
+    },
+  ];
+}
+
+function renameSignal({ signalId, signalName, identity }: NamedSignal, before: Signal | undefined): SignalUpdate[] {
+  if (!before) return [];
+  const oldIdentity = identifyCaller(before.signalName);
+  // A mark that the old name does not explain is a person's decision, so it stays.
+  const isMarkedByHand = before.isTest && oldIdentity?.isTest !== true;
+  const isTest = before.callerId === null || identity.isTest || isMarkedByHand;
+  const signal: Signal = { signalId, signalName, riskLabel: identity.riskLabel, isTest, callerId: before.callerId };
+  const isSameName = oldIdentity?.nameKey === identity.nameKey && before.isTest === isTest;
+  return [
+    {
+      signal,
+      change: isSameName
+        ? null
+        : {
+            kind: 'renamed',
+            signalId,
+            oldName: before.signalName,
+            newName: signalName,
+            effect: renameEffect(before, signal),
+          },
+    },
+  ];
+}
+
+function renameEffect(before: Signal, after: Signal): RenameEffect {
+  if (after.callerId === null) return 'still_without_caller';
+  if (after.isTest) return before.isTest ? 'still_blocked' : 'buys_blocked';
+  return before.isTest ? 'buys_restored' : 'kept_caller';
 }

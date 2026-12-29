@@ -82,17 +82,27 @@ describe('PostgresIngestStore', () => {
     expect(statements.at(-1)).toBe(eventInserts()[0]);
   });
 
-  it('passes on a signal whose entries carry a new name', async () => {
+  it('never writes the Caller of a signal that has a row, where a person may have just corrected it', async () => {
+    const event = eventFrom('a');
+    const entry = { ...event, raw: { ...event.raw, eventType: 'entry' } };
     const answer: Answer = async ({ text }) =>
       text.includes('from "caller_signals"') ? [['signal-a', 'Former Name', null, false, 'caller-1']] : [];
-    const onRenamed = vi.fn();
-    const event = eventFrom('a');
-    const entry = { ...event, raw: { ...event.raw, kind: 'signal', eventType: 'entry' } };
-    await new PostgresIngestStore(() => fakeClient(statements, answer), onRenamed).insertNew([entry]);
+    const onFeedChanges = vi.fn();
+    await new PostgresIngestStore(() => fakeClient(statements, answer), onFeedChanges).insertNew([entry]);
 
-    expect(onRenamed).toHaveBeenCalledExactlyOnceWith([
-      { signalId: 'signal-a', oldName: 'Former Name', newName: CALLER_NAME, isTest: false },
-    ]);
+    const save = statements.find(({ text }) => text.includes('"signal_name" = excluded'));
+    expect(save?.text.split('do update set')[1]).not.toContain('caller_id');
+    expect(onFeedChanges).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ kind: 'renamed', newName: CALLER_NAME })]);
+  });
+
+  it('reports a message from an unknown signal once, and an entry not at all', async () => {
+    const onFeedChanges = vi.fn();
+    const store = new PostgresIngestStore(() => fakeClient(statements), onFeedChanges);
+    const unnamedEntry = { ...eventFrom('c'), signalId: 'signal-c', callerLabel: null, raw: { eventType: 'entry' } };
+    await store.insertNew([eventFrom('a'), eventFrom('b'), unnamedEntry]);
+    await store.insertNew([eventFrom('d')]);
+
+    expect(onFeedChanges).toHaveBeenCalledExactlyOnceWith([{ kind: 'message_from_unknown', signalId: 'signal-a' }]);
   });
 
   it('stores an event without a Caller when the database refuses its signal', async () => {

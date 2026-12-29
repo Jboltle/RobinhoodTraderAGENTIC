@@ -23,7 +23,7 @@ export const callerSignals = pgTable('caller_signals', {
   signalName: text('signal_name').notNull(),
   /** Null means the name carries no label. */
   riskLabel: text('risk_label').$type<RiskLabel>(),
-  /** Has no Caller, so nobody can follow it. Every other signal must have one. */
+  /** Nothing is bought from it. It has a Caller only if it became a test feed later, and their exits still count. */
   isTest: boolean('is_test').notNull().default(false),
   callerId: uuid('caller_id'),
   lastSeenAt: isoTimestamp('last_seen_at').notNull(),

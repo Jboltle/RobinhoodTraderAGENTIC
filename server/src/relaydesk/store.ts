@@ -3,12 +3,12 @@ import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 
 import { createLogger } from '../shared/logger.js';
-import { recordSignals, type RenamedSignal } from './callerDirectory.js';
+import { recordSignals, type FeedChange } from './callerDirectory.js';
 import { postgresCallerTables } from './callerTables.js';
 import { IDENTITY_FIELDS, type EventIdentity } from './reusedIds.js';
 import { callers, callerSignals, ingestEvents, ingestGaps, ingestStatus } from './schema.js';
 import { StoreError, toStoreError } from './storeError.js';
-import type { IngestEvent, IngestGap } from './types.js';
+import { isEntry, type IngestEvent, type IngestGap } from './types.js';
 
 const log = createLogger('relaydesk-store');
 
@@ -118,12 +118,12 @@ interface Connection {
 
 export class PostgresIngestStore implements IngestStore {
   private connection: Connection;
-  private readonly reportedSignals = new Set<string>();
+  private readonly reportedSignals = new Set<string | null>();
 
   /** `connect` is called again whenever a connection stops answering. */
   constructor(
     private readonly connect: () => postgres.Sql,
-    private readonly onRenamed: (signals: readonly RenamedSignal[]) => void = () => undefined
+    private readonly onFeedChanges: (changes: readonly FeedChange[]) => void = () => undefined
   ) {
     this.connection = this.open();
   }
@@ -263,9 +263,8 @@ export class PostgresIngestStore implements IngestStore {
   /** A signal the database refuses must not keep the event itself out. */
   private async recordSignals(events: readonly IngestEvent[]): Promise<void> {
     try {
-      const { signalIds, renamed } = await this.run((db) => recordSignals(postgresCallerTables(db), events));
-      for (const event of events) if (!signalIds.has(event.signalId ?? '')) this.reportUnknownSignal(event);
-      if (renamed.length > 0) this.onRenamed(renamed);
+      const known = await this.run((db) => recordSignals(postgresCallerTables(db), events, this.onFeedChanges));
+      this.reportUnknownSignals(events.filter(({ signalId }) => signalId === null || !known.has(signalId)));
       return;
     } catch (err) {
       if (!(err instanceof StoreError) || !err.isRefusedValue) throw err;
@@ -281,15 +280,13 @@ export class PostgresIngestStore implements IngestStore {
     for (const event of events) await this.recordSignals([event]);
   }
 
-  /** Once per signal: a feed without entries posts all day. */
-  private reportUnknownSignal({ signalId, callerLabel }: IngestEvent): void {
-    const key = signalId ?? '';
-    if (this.reportedSignals.has(key)) return;
-    this.reportedSignals.add(key);
-    log.warn('no entry has named this signal yet; its events have no Caller until one does', {
-      signalId,
-      callerLabel,
-    });
+  /** Once per signal: giving it a row settles the messages after this one too. */
+  private reportUnknownSignals(events: readonly IngestEvent[]): void {
+    const messages = events.filter(({ raw }) => !isEntry(raw));
+    const signalIds = [...new Set(messages.map(({ signalId }) => signalId))].filter((id) => !this.reportedSignals.has(id));
+    for (const signalId of signalIds) this.reportedSignals.add(signalId);
+    if (signalIds.length === 0) return;
+    this.onFeedChanges(signalIds.map((signalId) => ({ kind: 'message_from_unknown', signalId })));
   }
 
   /** Falls back to one event at a time when a value is refused, so that one bad event cannot block the rest. */

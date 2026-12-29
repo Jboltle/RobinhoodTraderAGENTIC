@@ -20,7 +20,7 @@ export interface IngestEvent {
   readonly raw: Record<string, unknown>;
 }
 
-const ENTRY_EVENT_TYPE = 'entry';
+export const ENTRY_EVENT_TYPE = 'entry';
 
 export const isEntry = ({ eventType }: { readonly eventType?: unknown }): boolean => eventType === ENTRY_EVENT_TYPE;
 
