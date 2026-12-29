@@ -192,12 +192,6 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   )
 }
 
-type SettingsFormValues = Omit<TradeSettingsInput, 'followedCallerIds'>
-
-function withoutFollowing({ followedCallerIds: _, ...rest }: TradeSettingsInput): SettingsFormValues {
-  return rest
-}
-
 function SettingsForm({
   account,
   initial,
@@ -579,6 +573,12 @@ function SizingBar({
       </span>
     </div>
   )
+}
+
+type SettingsFormValues = Omit<TradeSettingsInput, 'followedCallerIds'>
+
+function withoutFollowing({ followedCallerIds: _, ...rest }: TradeSettingsInput): SettingsFormValues {
+  return rest
 }
 
 /** Who to copy-trade: the roster of Callers, toggled by clicking their avatar. */
