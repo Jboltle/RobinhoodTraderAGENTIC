@@ -41,6 +41,7 @@ payload's fields in
 | `account_work` | Trader | One row per account per event: state, claim, attempts, last error |
 | `trades`, `exit_lots` | Trader | One decision per account per event, and the purchases each sell closes |
 | `caller_trims` | Trader | What each trim message sold on each account, so that no message trims twice |
+| `caller_positions` | Trader | The fraction of a contract carried to a position's next trim |
 
 ## Capture
 
@@ -361,10 +362,8 @@ record.
 - Both broker adapters have to accept an order id we saved. Today Robinhood's
   makes a random one inside the call and resends by itself after most errors,
   and Alpaca's sends no id.
-- #23 has the tables and checks this needs, as of `26d0fea`, except
-  `caller_signals`, the feed and the "Sold X of Y" numbers on each event,
-  `caller_trims` and `closeOrTrimPct`. The proposal for late buys also needs a
-  "not found" mark and the broker's order id, unique per account.
+- #23 has the tables and checks this needs, as of `3595006`, including those
+  for the late-buy proposal.
 - #21 reads trims and exits from messages, as of `976e1bc`. Its rules have not
   been run on the captured messages yet, and nothing calls it.
 - In market hours, a callout the socket doesn't announce waits up to 5 seconds
