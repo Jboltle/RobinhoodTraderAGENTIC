@@ -103,7 +103,8 @@ payload's fields in
   The trader looks it up in the transaction that writes the verdict. Proposed: a
   ticker alone is not enough while a trade may be missing from our records. That
   means during a catch-up, with an unacknowledged gap, with an earlier event of
-  that Caller still unjudged, or with an entry in that ticker we couldn't read.
+  that Caller still unjudged, or with an entry in that ticker that we couldn't
+  read or that doesn't name its feed.
 - **"Sold X of Y" is a running total, not the size of the latest sale.**
   Compared with the highest total so far in that trade, it only shows whether
   the Caller sold something new:
@@ -141,7 +142,9 @@ payload's fields in
   ended counts as held, even if nothing is recorded as filled.
 - **Both go by Caller, not by feed.** One Caller can have several `signalId`s,
   and their messages arrive under only one of them. Following covers all their
-  feeds except test feeds, which have no Caller and never trade.
+  feeds except test feeds, which have no Caller and never trade. An entry that
+  doesn't name its feed has no Caller either: it is `failed` with
+  `missing_caller`, bought for nobody, and the operator is alerted.
 - **Whether an exit is copied is decided per purchase**, when the account's work
   runs. A purchase follows the Caller's exits, its own, or both, where whichever
   comes first sells. The choice is looked up in `trades.exit_rules`, then
@@ -362,9 +365,9 @@ record.
 - Both broker adapters have to accept an order id we saved. Today Robinhood's
   makes a random one inside the call and resends by itself after most errors,
   and Alpaca's sends no id.
-- #23 has the tables and checks this needs, as of `3595006`, including those
+- #23 has the tables and checks this needs, as of `743561e`, including those
   for the late-buy proposal.
-- #21 reads trims and exits from messages, as of `976e1bc`. Its rules have not
+- #21 reads trims and exits from messages, as of `721758f`. Its rules have not
   been run on the captured messages yet, and nothing calls it.
 - In market hours, a callout the socket doesn't announce waits up to 5 seconds
   for the next check, plus the fetch. Outside them a check runs every 4 minutes,
