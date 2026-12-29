@@ -228,6 +228,9 @@ function contractsInText(text: string, at: number): string[] {
   ];
 }
 
+/** The card leaves the year out. This check takes the nearest one, the mapper next year's once the date is over 30 days old. */
+const isSameButYear = (key: string) => (contract: string): boolean => contract.replace(/ \d{4}-/, ' ') === key.replace(/ \d{4}-/, ' ');
+
 const bucketOf = (value: number, limits: readonly (readonly [number, string])[], beyond: string): string => limits.find(([limit]) => value <= limit)?.[1] ?? beyond;
 const quantile = (values: readonly number[], q: number): number => [...values].sort((a, b) => a - b)[Math.floor(q * (values.length - 1))] ?? 0;
 
@@ -337,7 +340,7 @@ function explainMissingEntries(items: readonly Item[], verdicts: readonly (reado
     missing.push({ group, key, at, caller, text: textOf(item) });
     add(`age|${age}: ${group}`);
     const named = contractsInText(textOf(item), at);
-    add(`missing|${group}: ${named.length === 0 ? 'layout unknown to this check' : named.every((contract) => contract === key) ? "mapper's contract equals the card's own text" : "MAPPER'S CONTRACT DIFFERS FROM THE CARD'S TEXT"}`);
+    add(`missing|${group}: ${named.length === 0 ? 'layout unknown to this check' : named.every((contract) => contract === key) ? "mapper's contract equals the card's own text" : `MAPPER'S CONTRACT DIFFERS FROM THE CARD'S TEXT, ${named.every(isSameButYear(key)) ? 'only in the year' : 'in more than the year'}`}`);
     add(`missing|${group}: Caller ${callersWithContracts.has(caller) ? 'has' : 'has no'} captured contract entries`);
     if (same.length > 0) {
       const next = same.reduce((a, b) => (a.at <= b.at ? a : b));
