@@ -4,7 +4,7 @@ Phase 0 checklist. Prepared Dec 29, 2026. All times UTC.
 
 | | |
 | --- | --- |
-| **Decision** | **TBD.** No go until checks 1 to 3 pass. That now waits only on the capture and live-run results; the account holder reports that [permission](#terms-of-service) is in place. |
+| **Decision** | **TBD.** No go until checks 1 to 3 pass. That now waits only on the capture and live-run results. RelayDesk has given [written permission](#terms-of-service) to use its API. |
 | Decided by / date | TBD |
 | Capture file (JSONL or HAR) behind the decision | TBD |
 
@@ -105,17 +105,17 @@ From the Phase 0 plan: if any of checks 1 to 3 fails, the new build is blocked o
 | 3. Stability | One permanent id per callout | TBD, promising | Build a key from `signalId`, `contract` and `occurredAt`, if those prove stable |
 | 4. Auth | Unattended refresh for a full session | TBD, promising | Manual sign-in; not suitable for 24/5 |
 | 5. Rate limits | A full session with no `429` | TBD | Poll less often, still within N |
-| Terms of Service | Permission covers automated trading, other users' accounts and the community's callouts | Covers all three, as reported by the account holder on Dec 29; no written confirmation on file | No-go for whatever it does not cover |
+| Terms of Service | Permission covers automated trading, other users' accounts and the community's callouts | RelayDesk gave written permission to use its API. The account holder confirmed all three on Dec 29, but the message does not spell them out. | No-go for whatever it does not cover |
 
 ### Terms of Service
 
-On Dec 29, 2026 the account holder reported having permission for all three things the plan needs:
+RelayDesk has given written permission to build on its existing API and to use it now. Official access is expected within about a month. The account holder shared the message on Dec 29, 2026; it is kept out of this public repo.
+
+The message does not mention these three things. The account holder confirmed on Dec 29 that RelayDesk agreed to them:
 
 - placing trades automatically from the alerts
 - copying those trades into other users' accounts
 - using the callouts of the community that posts them
-
-**No written confirmation is on file.** This records what the account holder said, and nobody has checked it independently.
 
 Permission matters because [RelayDesk's Terms](https://www.relaydesk.io/terms) (updated Dec 3, 2026) prohibit:
 
@@ -124,6 +124,10 @@ Permission matters because [RelayDesk's Terms](https://www.relaydesk.io/terms) (
 - to "access, ingest, redistribute, or commercially exploit publisher content, communities, channels, or messages without the necessary permissions" (§16.3)
 
 This section is not legal advice.
+
+### Risk: official access may change the API
+
+Official access may come with different endpoints or a different sign-in from the ones described here. Keep the RelayDesk client easy to swap: hold its URLs, sign-in and response parsing in one module, so the code that builds a `Callout` does not depend on them.
 
 ## Fix the capture script before the next run
 
