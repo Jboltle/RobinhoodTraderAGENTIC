@@ -92,6 +92,8 @@ RelayDesk doesn't say which feeds belong together. **Proposed:**
 - **The operator is told about each new feed**, and can move it to another Caller or mark it as a test feed. Moving it changes the Caller on its events, trades, notices, follows and per-Caller settings in one transaction. If both Callers have settings on an account, the ones of the Caller it moves to stay.
 - **A feed with "test" or "testing" as a word in its name is a test feed.** It has **no Caller**, so nobody can follow it. Its items are stored and judged `not_callout`: they buy nothing, sell nothing, open no notice and are not shown. If a feed is marked later, what was already bought from it keeps its Caller, and that Caller's exits still close it.
 
+**An entry that doesn't name its feed belongs to no Caller.** We can't tell who called it or how risky it is. It is saved, `failed` with code `missing_caller`, traded for no one, and the operator is alerted. That holds even if we know its `signalId` from other entries. It is not traded later either, if the feed gets a name. This matches #22 and #23.
+
 ### Data
 
 The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `3595006`.
@@ -138,6 +140,7 @@ The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), 
 | A `management` message in which the mapper finds no action | `failed` | `management_message` |
 | Any other message: an Average, commentary | `not_callout` | |
 | Any other non-entry | `failed` | `unsupported_event` |
+| Entry that doesn't name [its feed](#callers-and-their-feeds) | `failed` | `missing_caller` |
 | Entry not labelled the way observed entries are | `failed` | `unrecognized_entry` |
 | Entry that names no option contract, such as stock | `failed` | `missing_contract` |
 | Entry with any other missing, malformed or contradictory field, or an expired contract | `failed` | `invalid_alert` |
@@ -414,7 +417,7 @@ Saved rules must not leave a position less protected than its owner thinks (deci
 
 Spec 0003 defines them; the trader applies them per account. A callout is risky in either of two cases (owner's decision, 2026-12-29):
 
-- **Its feed is labeled High Risk or Speculative.** The label is only in the feed's name (`signalName`), so the mapper reads it there, ignoring case, and marks the callout `isRisky` for everybody. An entry whose feed has no name is marked too, because we can't tell.
+- **Its feed is labeled High Risk or Speculative.** The label is only in the feed's name (`signalName`), so the mapper reads it there, ignoring case, and marks the callout `isRisky` for everybody. An entry whose feed has no name isn't risky but [untradable](#callers-and-their-feeds): it is bought for nobody, whatever the account allows.
 - **The user marked its Caller as risky**, for that broker account.
 
 What happens to a risky callout:
@@ -727,6 +730,7 @@ The first two checks are in [#30](https://github.com/Jboltle/RobinhoodTraderAGEN
 - **Worker contact**: no successful read of RelayDesk for 5 minutes, at any hour. The slow check every 4 minutes keeps it quiet at night and on weekends.
 - **Ingest freshness**: no new event for 60 minutes of market hours. A quiet room can trip this one, so the threshold is tuned after a week of RelayDesk data.
 - **Ingest gap**: any gap row nobody has acknowledged.
+- **Entry without a feed name**: any verdict with code `missing_caller`.
 
 ### Where this is built
 
@@ -825,7 +829,7 @@ Without test 6 they can cost at most $50.01.
 - **"Sold X of Y"**: one test per row of that table. "Sold 3 of 15", "6 of 15", "6 of 15", "9 of 15" and "15 of 15" give three trims, nothing for the repeat, and a Sell. "6 of 20" after "6 of 15" sells nothing. A card that arrives after a later one trims nothing. A new entry after a Sell starts again.
 - **Waiting trims**: on an account that asks first, ten trims on one position, updates and the Caller's own mixed, leave one waiting sale. Two updates on 10 contracts at 25% ask for 4, not 5. Approve the first while the second arrives, in both orders: never more than 4 are sold in total. A rejected one sells nothing and changes no later number. Two updates with the same text at different times each trim. The same item read twice, a restart at any point, and a copy with another id trim once. A trim that sold nothing still has its record. Without a %, trading can't be turned on, a buy is refused as `close_or_trim_required` and any trim is flagged, but a Sell still closes.
 - **Trims beside other exits**: one test per row of that table, and 53 updates with targets, a stop and Max Loss running. The account never sells more than it holds.
-- **Feeds**: following a Caller buys from each of their risk feeds, also a new one, and never from a test feed, which has no Caller. Moving a feed changes the Caller everywhere, or nowhere.
+- **Feeds**: following a Caller buys from each of their risk feeds, also a new one, and never from a test feed, which has no Caller. An entry that doesn't name its feed is saved, bought for nobody, also where risky callouts are allowed, and alerts the operator. Moving a feed changes the Caller everywhere, or nowhere.
 - **Partly filled buy**: 1 of 3 is filled and sold, and the user has unfollowed the Caller. A Sell still reaches the account, and what fills later is cancelled or sold.
 - **Two copies at once**, from A to B and from B to A: one wins, the other is refused, and neither waits forever. A copy also reaches a buy that waits for approval.
 - **Stock alerts**: a stock entry is `failed` with `missing_contract`, alerts the operator and buys nothing. A stock exit, and an exit with only a ticker, sell nothing while the account holds options on that ticker, and open a notice.
@@ -846,7 +850,7 @@ Without test 6 they can cost at most $50.01.
 - **Several exits at once**: every pair of exits, and all of them together, for the same purchase: a Caller's Trim and Sell, each own exit, both buttons, an approval and Max Loss. Run in many orders, with restarts, cancels that fail and orders that time out. The account never sells more than it holds, one trigger never sells twice, and nothing that should be closed is left open without a sale waiting or an alert.
 - **Buys that must stop**: unfollow a Caller, turn trading off, and post a Caller's Sell, each with a buy waiting for approval, one being sent and one partly filled, under each exit choice. No new contracts are bought beyond what fills during the cancel, and what filled stays, or is sold where the purchase copies exits.
 - **One stop**: the highest rule fires under its own name. With its sale stuck and the price at the Max Loss level, Max Loss gets out.
-- **Risky**: an entry from a feed whose name ends in "High Risk" or "Speculative", in any case, or that has no name, is risky for everybody. One from a Caller the user marked is risky for that account only. It is never above the limit and never rounded up, on arrival and on approval.
+- **Risky**: an entry from a feed whose name ends in "High Risk" or "Speculative", in any case, is risky for everybody. One from a Caller the user marked is risky for that account only. It is never above the limit and never rounded up, on arrival and on approval.
 - **Targets**: a price that jumps past two targets between two checks gives one sale, for both shares, and neither sells again after a restart. Reached one after the other on the same day, each gives its own sale, also while the first is still working. Two traders that reach one target together sell it once. After +50% has sold, a new +30% target can sell once, and +50% does not sell again that day or the next. Two targets at +50% sell their shares added up, in one sale.
 - **Copying settings while trading**: with a copy's transaction held open, a Max Loss record saves without waiting, and a buy waits and then follows the new settings. A buy saved just before the copy keeps its old rules.
 - **Max Loss against the others**: with a target resting, a market sale working, and a stop's sale timed out, it always gets out. The timed-out sale is closed once, whether or not it had arrived.
