@@ -2,7 +2,18 @@
 
 Goal: see **what RelayDesk sends to the browser** when community callouts arrive (REST + WebSocket). This is **not** raw Discord; it is RelayDesk’s normalized alerts after their server-side ingest.
 
-## Option A — `intercept.mjs` (recommended)
+## Option A — `capture-api-endpoints.mjs` (REST sweep from terminal)
+
+```bash
+cd discord-test/relaydesk-capture
+export RELAYDESK_BEARER='eyJ...'   # Firebase accessToken from logged-in session
+npm run capture                      # one-shot JSON under out/
+npm run capture:listen               # also poll /api/activity for 120s
+```
+
+Optional: `RELAYDESK_WS_URL` from HAR/`intercept.mjs` for a short WebSocket sample.
+
+## Option B — `intercept.mjs` (browser + WebSocket while you click)
 
 ```bash
 cd discord-test/relaydesk-capture

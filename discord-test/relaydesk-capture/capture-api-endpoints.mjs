@@ -1,0 +1,224 @@
+#!/usr/bin/env node
+/**
+ * One-shot (or short poll) capture of RelayDesk REST (+ optional WebSocket) for research.
+ *
+ *   export RELAYDESK_BEARER='eyJ...'   # Firebase ID token from logged-in session
+ *   export RELAYDESK_WS_URL='wss://...' # optional; from HAR / intercept.mjs
+ *   node capture-api-endpoints.mjs
+ *   node capture-api-endpoints.mjs --listen 120   # poll activity every 5s for 120s
+ *
+ * Writes:
+ *   out/relaydesk-api-<timestamp>.json
+ *   out/relaydesk-signals-<date>.jsonl  (when --listen)
+ *
+ * Do not commit files under out/ — they may contain account data.
+ */
+
+import { mkdirSync, appendFileSync, writeFileSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const BASE = "https://app.relaydesk.io";
+
+const REST_PATHS = [
+  "/api/profile",
+  "/api/discord/identity",
+  "/api/partner-access",
+  "/api/partner-access/verify",
+  "/api/bots",
+  "/api/bots/trade-summaries",
+  "/api/activity",
+  "/api/activity/summary",
+  "/api/trades?limit=30",
+  "/api/community-bots/installed-overview",
+  "/api/broker-connections",
+];
+
+const token = process.env.RELAYDESK_BEARER?.trim();
+const wsUrl = process.env.RELAYDESK_WS_URL?.trim();
+const outDir = join(__dirname, "out");
+mkdirSync(outDir, { recursive: true });
+
+function stamp() {
+  return new Date().toISOString().replace(/[:.]/g, "-");
+}
+
+async function fetchEndpoint(path) {
+  const url = BASE + path;
+  const headers = { accept: "application/json" };
+  if (token) headers.authorization = `Bearer ${token}`;
+
+  const res = await fetch(url, { headers });
+  const text = await res.text();
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = text.length > 50_000 ? text.slice(0, 50_000) + "\n<truncated>" : text;
+  }
+  return {
+    path,
+    url,
+    status: res.status,
+    ok: res.ok,
+    headers: {
+      "content-type": res.headers.get("content-type"),
+      "x-ratelimit-limit": res.headers.get("x-ratelimit-limit"),
+      "x-ratelimit-remaining": res.headers.get("x-ratelimit-remaining"),
+    },
+    body,
+  };
+}
+
+function collectAlertIds(payload, into = new Set(), depth = 0) {
+  if (depth > 8 || payload == null) return into;
+  if (typeof payload === "object") {
+    for (const [k, v] of Object.entries(payload)) {
+      if (/^(id|signalId|alertId|eventId|activityId)$/i.test(k) && (typeof v === "string" || typeof v === "number")) {
+        into.add(String(v));
+      }
+      collectAlertIds(v, into, depth + 1);
+    }
+  }
+  return into;
+}
+
+async function captureRest() {
+  const capturedAt = new Date().toISOString();
+  const endpoints = {};
+  for (const path of REST_PATHS) {
+    try {
+      endpoints[path] = await fetchEndpoint(path);
+    } catch (err) {
+      endpoints[path] = { error: String(err) };
+    }
+  }
+  return {
+    capturedAt,
+    base: BASE,
+    authenticated: Boolean(token),
+    endpoints,
+  };
+}
+
+async function captureWebSocket(seconds) {
+  if (!wsUrl) return { skipped: true, reason: "RELAYDESK_WS_URL not set" };
+  if (!token) return { skipped: true, reason: "RELAYDESK_BEARER required for WS" };
+
+  const { default: WebSocket } = await import("ws");
+  const frames = [];
+  const deadline = Date.now() + seconds * 1000;
+
+  return new Promise((resolve) => {
+    const ws = new WebSocket(wsUrl, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+
+    const done = (result) => {
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+      resolve(result);
+    };
+
+    ws.on("open", () => {
+      frames.push({ at: new Date().toISOString(), kind: "open", url: wsUrl });
+    });
+
+    ws.on("message", (data) => {
+      let payload = data.toString();
+      if (payload.length > 100_000) payload = payload.slice(0, 100_000) + "…";
+      frames.push({ at: new Date().toISOString(), kind: "message", payload });
+    });
+
+    ws.on("error", (err) => {
+      frames.push({ at: new Date().toISOString(), kind: "error", message: String(err) });
+    });
+
+    const tick = setInterval(() => {
+      if (Date.now() >= deadline) {
+        clearInterval(tick);
+        done({ url: wsUrl, seconds, frames });
+      }
+    }, 500);
+  });
+}
+
+async function listenActivity(totalSeconds) {
+  const jsonlPath = join(outDir, `relaydesk-signals-${new Date().toISOString().slice(0, 10)}.jsonl`);
+  const seen = new Set();
+  const intervalSec = 5;
+  const end = Date.now() + totalSeconds * 1000;
+
+  console.log(`Listening: GET /api/activity every ${intervalSec}s for ${totalSeconds}s → ${jsonlPath}`);
+
+  while (Date.now() < end) {
+    const snap = await fetchEndpoint("/api/activity");
+    const ids = collectAlertIds(snap.body);
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const line = JSON.stringify({
+        at: new Date().toISOString(),
+        kind: "activity_id_discovered",
+        id,
+        status: snap.status,
+      });
+      appendFileSync(jsonlPath, line + "\n");
+      console.log("[new id]", id);
+    }
+    if (snap.status === 200) {
+      appendFileSync(
+        jsonlPath,
+        JSON.stringify({ at: new Date().toISOString(), kind: "activity_poll", status: snap.status, body: snap.body }) +
+          "\n",
+      );
+    }
+    await new Promise((r) => setTimeout(r, intervalSec * 1000));
+  }
+  return { jsonlPath, uniqueIds: [...seen] };
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const listenIdx = args.indexOf("--listen");
+  const listenSec = listenIdx >= 0 ? Number(args[listenIdx + 1] || 60) : 0;
+  const wsSec = Number(process.env.RELAYDESK_WS_SECONDS || 15);
+
+  if (!token) {
+    console.warn(
+      "RELAYDESK_BEARER is not set — requests will return 401.\n" +
+        "  DevTools → Application → IndexedDB → firebaseLocalStorage → stsTokenManager.accessToken\n" +
+        "  export RELAYDESK_BEARER='eyJ...'\n",
+    );
+  }
+
+  const rest = await captureRest();
+  const ws = await captureWebSocket(wsSec);
+
+  const report = { rest, websocket: ws };
+  const outPath = join(outDir, `relaydesk-api-${stamp()}.json`);
+  writeFileSync(outPath, JSON.stringify(report, null, 2));
+
+  console.log("\nREST summary:");
+  for (const [path, row] of Object.entries(rest.endpoints)) {
+    const status = row.status ?? row.error ?? "?";
+    console.log(`  ${status}\t${path}`);
+  }
+  console.log(`\nWrote ${outPath}`);
+
+  if (listenSec > 0 && token) {
+    const listen = await listenActivity(listenSec);
+    console.log("Listen done:", listen);
+  } else if (listenSec > 0 && !token) {
+    console.log("Skipped --listen (no bearer).");
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
