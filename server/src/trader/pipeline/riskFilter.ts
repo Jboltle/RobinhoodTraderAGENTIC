@@ -37,36 +37,25 @@ function sizePct(
   }
 }
 
+/**
+ * A number the Caller states fits their account, not this user's, so it never
+ * sizes an entry. An exit is sized from what the account holds, never from this.
+ */
 function resolveSize(
   callout: Callout,
   settings: ResolvedTradeSettings
-): { portfolioPct: number; quantityHint: number | null } {
+): number {
   const isOption = callout.assetType === 'option';
   const ceilingPct = sizePct('full', isOption, settings);
-
-  // Explicit share / contract count bypasses percentage sizing entirely.
-  if (callout.sizeHint?.kind === 'shares') {
-    return { portfolioPct: ceilingPct, quantityHint: Math.floor(callout.sizeHint.value) };
-  }
-  if (callout.sizeHint?.kind === 'contracts') {
-    return { portfolioPct: ceilingPct, quantityHint: Math.floor(callout.sizeHint.value) };
-  }
-
-  // Explicit USD amount: honour it up to the ceiling (pipeline enforces it).
-  // We still return portfolioPct = ceilingPct so the pipeline knows the limit.
-  // The pipeline reads callout.sizeHint.kind === 'usd' and uses min(usdAmt, notional_from_ceiling).
-  if (callout.sizeHint?.kind === 'usd') {
-    return { portfolioPct: ceilingPct, quantityHint: null };
-  }
 
   // A lotto has its own size. The label outranks any size word riding along
   // with it: "Super Lotto … Trim Targets:" once sized medium off "trim".
   if (isOption && callout.isLotto) {
-    return { portfolioPct: Math.min(settings.optionsLottoPct, ceilingPct), quantityHint: null };
+    return Math.min(settings.optionsLottoPct, ceilingPct);
   }
 
   const size: PositionSize = callout.positionSize ?? (isOption ? 'small' : 'medium');
-  return { portfolioPct: sizePct(size, isOption, settings), quantityHint: null };
+  return sizePct(size, isOption, settings);
 }
 
 // =============================================================================
@@ -77,6 +66,12 @@ function resolveSize(
 // module-level object backed by state/risk.json, which meant every deploy
 // silently reset the daily cap to zero.
 // =============================================================================
+
+/** The refusal for a buy with no stated price on an account that skips those. */
+export const UNPRICED_BUYS_OFF = {
+  code: 'no_stated_price',
+  reason: 'the callout states no price, and buying those is off in your settings',
+} as const;
 
 /** One user's trading history, reduced to what the guards below need. */
 export interface DerivedRiskState {
@@ -176,6 +171,10 @@ export function checkRisk(
   if (callout.action === 'buy' && callout.isLotto && !settings.allowLottoTrades) {
     return { allow: false, code: 'lotto_blocked', reason: 'lotto trades are off in your settings' };
   }
+  const limitPrice = callout.orderType === 'limit' ? callout.limitPrice : null;
+  if (callout.action === 'buy' && limitPrice === null && !settings.buyUnpricedCallouts) {
+    return { allow: false, ...UNPRICED_BUYS_OFF };
+  }
   if (settings.regularHoursOnly && !isRegularUsTradingHours(now)) {
     return { allow: false, code: 'outside_market_hours', reason: 'outside regular US trading hours' };
   }
@@ -194,14 +193,10 @@ export function checkRisk(
     }
   }
 
-  const { portfolioPct, quantityHint } = resolveSize(callout, settings);
-  const limitPrice = callout.orderType === 'limit' ? callout.limitPrice : null;
-
   return {
     allow: true,
     assetType: callout.assetType,
-    portfolioPct,
-    quantityHint,
+    portfolioPct: resolveSize(callout, settings),
     limitPrice,
     orderType: callout.orderType,
     maxSingleContractPct: settings.maxSingleContractPct,

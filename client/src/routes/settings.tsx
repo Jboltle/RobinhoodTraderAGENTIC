@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check } from 'lucide-react'
+import type { UseQueryResult } from '@tanstack/react-query'
 
 import {
   disconnectBroker,
@@ -16,6 +16,8 @@ import {
   type TradeSettingsInput,
 } from '../lib/api'
 import { AccountBadge } from '../components/AccountMenu'
+import { CallerAvatar } from '../components/callers/CallerAvatar'
+import { FollowingSummary } from '../components/callers/FollowingSummary'
 import { TrimLadder } from '../components/book/TrimLadder'
 import { ConnectDialog } from '../components/ConnectDialog'
 import {
@@ -29,8 +31,9 @@ import {
   viewedAccountConnected,
   type ListedAccount,
 } from '../lib/accounts'
-import { discordDefaultAvatarUrl, toggleCaller } from '../lib/following'
-import { saveSettings } from '../lib/settingsSync'
+import { isFollowed } from '../lib/following'
+import { cacheSavedSettings, saveSettings } from '../lib/settingsSync'
+import { useFollowingDraft, type FollowingDraft } from '../lib/useFollowingDraft'
 
 export const Route = createFileRoute('/settings')({
   component: SettingsPage,
@@ -189,6 +192,9 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   )
 }
 
+/** Mirrors MAX_SLIPPAGE_PCT in server/src/shared/types.ts, which enforces it. */
+const MAX_SLIPPAGE_PCT = 10
+
 function SettingsForm({
   account,
   initial,
@@ -198,25 +204,31 @@ function SettingsForm({
   initial: TradeSettingsInput
   defaults: TradeSettings | undefined
 }) {
-  const [form, setForm] = useState<TradeSettingsInput>(initial)
+  // Following is edited apart from the rest: the Callers page saves it too, so
+  // the copy this form opened with must never be written back.
+  const [form, setForm] = useState<SettingsFormValues>(() => withoutFollowing(initial))
+  const callers = useQuery({ queryKey: ['callers'], queryFn: fetchCallers })
+  const following = useFollowingDraft(defaults?.followedCallerIds ?? null, callers.data)
   const queryClient = useQueryClient()
   const accountId = useViewedAccountId()
 
   const mutation = useMutation({
-    mutationFn: (settings: TradeSettingsInput) => saveSettings(settings, accountId),
-    onSuccess: () => {
-      // The account menu shows the execution mode and whether anyone is followed.
-      void queryClient.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEY })
-      return queryClient.invalidateQueries({ queryKey: ['settings'] })
+    mutationFn: (settings: SettingsFormValues) =>
+      following.hasChanges
+        ? saveSettings(settings, accountId, following.change)
+        : saveSettings(settings, accountId),
+    onSuccess: async (saved) => {
+      await cacheSavedSettings(queryClient, saved, accountId)
+      following.discard()
     },
     // A save is refused when another tab has switched accounts: reading the
     // list again brings this page onto the account now selected.
     onError: () => void queryClient.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEY }),
   })
 
-  const set = <K extends keyof TradeSettingsInput>(
+  const set = <K extends keyof SettingsFormValues>(
     key: K,
-    value: TradeSettingsInput[K],
+    value: SettingsFormValues[K],
   ) => setForm((f) => ({ ...f, [key]: value }))
 
   // Placeholder showing the value currently in effect for this account.
@@ -252,10 +264,7 @@ function SettingsForm({
         </p>
       </header>
 
-      <CallersSection
-        followed={form.followedCallerIds ?? null}
-        onChange={(v) => set('followedCallerIds', v)}
-      />
+      <CallersSection callers={callers} draft={following} disabled={mutation.isPending} />
 
       <FormSection title="Execution">
         <SelectField
@@ -267,15 +276,43 @@ function SettingsForm({
         />
       </FormSection>
 
+      <FormSection title="Callouts with no price">
+        <p className="-mt-2 text-xs leading-relaxed text-ink-400">
+          Some callouts say what to buy but not at what price. Skip them, or buy
+          at the live price. Slippage is how far above the live price you will
+          pay. It applies only to buys with no stated price: a callout that
+          states one is bought at that price or better. With no live price,
+          nothing is bought.
+        </p>
+        <SelectField
+          label="When a callout states no price"
+          value={form.buyUnpricedCallouts === undefined ? undefined : String(form.buyUnpricedCallouts)}
+          options={['false', 'true']}
+          labels={{ false: 'Skip it', true: 'Buy at the live price' }}
+          placeholder="default: skip it"
+          onChange={(v) => set('buyUnpricedCallouts', v === undefined ? undefined : v === 'true')}
+        />
+        <NumberField
+          label="Slippage (%), for buys with no stated price"
+          value={form.slippagePct}
+          onChange={(v) => set('slippagePct', v)}
+          placeholder="default: 5"
+          min={0}
+          max={MAX_SLIPPAGE_PCT}
+          step={0.25}
+        />
+      </FormSection>
+
       <FormSection title="Position sizing">
         <p className="-mt-2 text-xs leading-relaxed text-ink-400">
           Each number below is a slice of your buying power. A stock callout
           that says <em>medium size</em> deploys{' '}
           {Math.min(form.equityMediumPct ?? 0, form.equityFullPct ?? 0)}% of it.
           A callout with no size word uses Medium for stock and Small for
-          options; one the Caller labels a lotto uses Lotto. Full is the
-          ceiling nothing gets past: a callout asking for $5,000 is trimmed to
-          it, and so is a Small, Medium or Lotto you set above it.
+          options; one the Caller labels a lotto uses Lotto. A share count,
+          contract count or dollar amount the Caller states on a buy is
+          ignored. Full is the ceiling: a Small, Medium or Lotto you set above
+          it is trimmed to it.
         </p>
 
         <SizingPreview form={form} accountLabel={account?.label ?? UNNAMED_ACCOUNT} />
@@ -471,7 +508,7 @@ function SizingPreview({
   form,
   accountLabel,
 }: {
-  form: TradeSettingsInput
+  form: SettingsFormValues
   accountLabel: string
 }) {
   // Shares the dashboard's cache; `retry: false` so a disconnected broker
@@ -569,43 +606,27 @@ function SizingBar({
   )
 }
 
+type SettingsFormValues = Omit<TradeSettingsInput, 'followedCallerIds'>
+
+function withoutFollowing({ followedCallerIds: _, ...rest }: TradeSettingsInput): SettingsFormValues {
+  return rest
+}
+
 /** Who to copy-trade: the roster of Callers, toggled by clicking their avatar. */
 function CallersSection({
-  followed,
-  onChange,
+  callers,
+  draft,
+  disabled,
 }: {
-  followed: string[] | null
-  onChange: (value: string[] | null) => void
+  callers: UseQueryResult<Caller[]>
+  draft: FollowingDraft
+  disabled: boolean
 }) {
-  const callers = useQuery({ queryKey: ['callers'], queryFn: fetchCallers })
   const roster = callers.data ?? []
-  const isFollowed = (authorId: string): boolean =>
-    followed === null || followed.includes(authorId)
-  const followedCount = roster.filter((c) => isFollowed(c.authorId)).length
 
   return (
     <FormSection title="Callers">
-      <div className="flex flex-wrap items-center gap-3 text-xs">
-        <span className="text-ink-400">
-          {followed === null
-            ? 'Following everyone — including Callers added later'
-            : `Following ${followedCount} of ${roster.length} Callers`}
-        </span>
-        <button
-          type="button"
-          className="text-brand hover:underline"
-          onClick={() => onChange(roster.map((c) => c.authorId))}
-        >
-          Select all
-        </button>
-        <button
-          type="button"
-          className="text-ink-400 hover:underline"
-          onClick={() => onChange([])}
-        >
-          Clear all
-        </button>
-      </div>
+      <FollowingSummary draft={draft} roster={roster} disabled={disabled} />
       {callers.isPending && (
         <p className="text-sm text-ink-400">Loading Callers…</p>
       )}
@@ -620,16 +641,9 @@ function CallersSection({
             <CallerTile
               key={caller.authorId}
               caller={caller}
-              followed={isFollowed(caller.authorId)}
-              onToggle={() =>
-                onChange(
-                  toggleCaller(
-                    followed,
-                    roster.map((c) => c.authorId),
-                    caller.authorId,
-                  ),
-                )
-              }
+              followed={isFollowed(draft.followed, caller.authorId)}
+              disabled={disabled}
+              onToggle={() => draft.toggle(caller.authorId)}
             />
           ))}
         </div>
@@ -641,31 +655,23 @@ function CallersSection({
 function CallerTile({
   caller,
   followed,
+  disabled,
   onToggle,
 }: {
   caller: Caller
   followed: boolean
+  disabled: boolean
   onToggle: () => void
 }) {
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={onToggle}
       title={followed ? `Unfollow ${caller.displayName}` : `Follow ${caller.displayName}`}
       className="flex w-16 flex-col items-center gap-1.5"
     >
-      <span className="relative">
-        <img
-          src={caller.avatarUrl ?? discordDefaultAvatarUrl(caller.authorId)}
-          alt=""
-          className={`h-14 w-14 rounded-full ${followed ? 'ring-2 ring-brand' : 'grayscale opacity-40'}`}
-        />
-        {followed && (
-          <span className="absolute -right-0.5 -bottom-0.5 flex size-4 items-center justify-center rounded-full bg-brand text-ink-900">
-            <Check className="size-3" />
-          </span>
-        )}
-      </span>
+      <CallerAvatar caller={caller} followed={followed} />
       <span
         className={`w-full truncate text-center text-xs ${followed ? 'text-white' : 'text-ink-400'}`}
       >

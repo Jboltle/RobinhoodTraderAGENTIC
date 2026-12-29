@@ -7,7 +7,7 @@
  * dimmed. Every row expands on click into a detail panel (same local-state
  * pattern as performance/LeaderboardTable.tsx).
  */
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   createColumnHelper,
@@ -18,7 +18,7 @@ import {
 } from '@tanstack/react-table'
 
 import { useViewedAccountId } from '../lib/accounts'
-import { approveTrade, rejectTrade } from '../lib/api'
+import { approveTrade, isStillPending, rejectTrade } from '../lib/api'
 import type {
   Caller,
   CalloutItem,
@@ -28,6 +28,7 @@ import type {
   SubmittedOrder,
 } from '../lib/api'
 import { callerPrice, priceGapPct } from '../lib/callerPrice'
+import { DEAD_ORDER_STATES } from '../lib/decisions'
 import { resolveTradeCaller, type TradeCallerFace } from '../lib/following'
 
 /** Decision kinds that belong in the trades table at all. */
@@ -122,9 +123,6 @@ export const SHORT_TIME: Intl.DateTimeFormatOptions = {
   minute: '2-digit',
 }
 
-/** Broker states after which an order will never change again. */
-const DEAD_ORDER_STATES = new Set(['cancelled', 'canceled', 'rejected', 'failed', 'expired'])
-
 export interface OrderStateLabel {
   text: string
   tone: 'gain' | 'loss' | 'muted'
@@ -153,14 +151,14 @@ export function orderStateLabel(order: SubmittedOrder | null): OrderStateLabel {
   return { text: 'working', tone: 'muted' }
 }
 
-const TONE_CLASS: Record<OrderStateLabel['tone'], string> = {
+export const TONE_CLASS: Record<OrderStateLabel['tone'], string> = {
   gain: 'bg-gain/10 text-gain',
   loss: 'bg-loss/10 text-loss',
   muted: 'bg-ink-700 text-ink-400',
 }
 
 /** "AAPL $150 call 9/26" for options, plain ticker for equities. */
-function contractText(decision: Decision): string {
+export function contractText(decision: Decision): string {
   const ticker = decision.order?.symbol ?? decision.ticker
   if (!ticker) return '—'
   const option = decision.order?.option
@@ -584,7 +582,7 @@ function matchPosition(
   })
 }
 
-function CallerCell({ caller }: { caller: TradeCallerFace | null }) {
+export function CallerCell({ caller }: { caller: TradeCallerFace | null }) {
   if (!caller) return <span className="text-ink-500">—</span>
   return (
     <span className="flex min-w-0 items-center gap-2 font-normal">
@@ -598,7 +596,7 @@ function CallerCell({ caller }: { caller: TradeCallerFace | null }) {
   )
 }
 
-function SideChip({ side }: { side: string }) {
+export function SideChip({ side }: { side: string }) {
   if (side !== 'buy' && side !== 'sell')
     return <span className="text-ink-500">{side}</span>
   const tone = side === 'buy' ? 'bg-gain/10 text-gain' : 'bg-loss/10 text-loss'
@@ -624,17 +622,36 @@ export const chipClass =
 function ApprovalControls({ decision }: { decision: Decision }) {
   const queryClient = useQueryClient()
   const accountId = useViewedAccountId()
-  // The server pushes the resolved decision over SSE, so the mutation only
-  // needs to refresh the callout feed's copy of the same outcome.
+  // `disabled` takes effect a redraw after the click; a second click can come sooner.
+  const sending = useRef(false)
+  // The server pushes the resolved decision over SSE; the callout feed and the
+  // book each carry a copy of it that does not. After an error too: the trade
+  // may have been handled in another tab.
+  const refreshCopies = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['callouts'] }),
+      queryClient.invalidateQueries({ queryKey: ['book'] }),
+    ])
   const act = useMutation({
     mutationFn: (action: 'approve' | 'reject') =>
       action === 'approve'
         ? approveTrade(decision.messageId, accountId)
         : rejectTrade(decision.messageId, accountId),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['callouts'] }),
+    onSuccess: refreshCopies,
+    onError: () => void refreshCopies(),
+    onSettled: () => {
+      sending.current = false
+    },
   })
+  const send = (action: 'approve' | 'reject') => {
+    if (sending.current) return
+    sending.current = true
+    act.mutate(action)
+  }
 
-  if (act.isError) {
+  // Buttons come back only when the trader says nothing was sent: after any
+  // other error a second Approve could buy twice.
+  if (act.isError && !isStillPending(act.error)) {
     return (
       <span
         className={`${chipClass} bg-loss/10 text-loss`}
@@ -647,11 +664,12 @@ function ApprovalControls({ decision }: { decision: Decision }) {
 
   // stopPropagation: these buttons live inside a click-to-expand row.
   return (
-    <span className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+    <span className="flex flex-wrap items-center gap-2" onClick={(e) => e.stopPropagation()}>
       <button
         type="button"
-        disabled={act.isPending}
-        onClick={() => act.mutate('approve')}
+        disabled={act.isPending || decision.order === null}
+        title={decision.order === null ? 'There is no order to place for this one' : undefined}
+        onClick={() => send('approve')}
         className="rounded-md bg-gain/15 px-2.5 py-1 text-xs font-medium text-gain transition-colors hover:bg-gain/25 disabled:opacity-50"
       >
         {act.isPending ? 'Working…' : 'Approve'}
@@ -659,11 +677,16 @@ function ApprovalControls({ decision }: { decision: Decision }) {
       <button
         type="button"
         disabled={act.isPending}
-        onClick={() => act.mutate('reject')}
+        onClick={() => send('reject')}
         className="rounded-md bg-ink-700 px-2.5 py-1 text-xs font-medium text-ink-400 transition-colors hover:text-white disabled:opacity-50"
       >
         Reject
       </button>
+      {act.isError && (
+        <span role="alert" className="basis-full whitespace-normal text-xs text-loss">
+          {act.error.message}
+        </span>
+      )}
     </span>
   )
 }
@@ -697,6 +720,13 @@ export function Outcome({ decision }: { decision: Decision }) {
         </span>
       )
     case 'execution_failed':
+      if (decision.code === 'order_unknown') {
+        return (
+          <span className={`${chipClass} bg-warn/15 text-warn`} title={decision.reason}>
+            order state unknown: check your broker
+          </span>
+        )
+      }
       return (
         <span
           className={`${chipClass} bg-loss/10 text-loss`}

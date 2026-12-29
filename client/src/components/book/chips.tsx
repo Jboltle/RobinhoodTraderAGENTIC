@@ -1,4 +1,5 @@
 import type { Caller, Decision } from '../../lib/api'
+import { CalledAt } from '../CalledAt'
 import { Outcome, chipClass } from '../TradesTable'
 
 /** Avatar + name for the Caller behind a tracked position. */
@@ -23,9 +24,20 @@ export function CallerChip({ caller, authorId }: { caller: Caller | undefined; a
  * that a tracking-only site cannot. Null decision = the entry was never run
  * for this account (before it connected, or an unfollowed Caller).
  */
-export function MyOutcome({ decision }: { decision: Decision | null | undefined }) {
+export function MyOutcome({
+  decision,
+  calledAt,
+}: {
+  decision: Decision | null | undefined
+  calledAt: string
+}) {
   if (!decision) {
     return <span className={`${chipClass} bg-ink-700 text-ink-500`}>not traded</span>
   }
-  return <Outcome decision={decision} />
+  return (
+    <>
+      {decision.kind === 'pending_approval' && <CalledAt at={calledAt} />}
+      <Outcome decision={decision} />
+    </>
+  )
 }

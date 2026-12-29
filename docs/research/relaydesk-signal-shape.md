@@ -61,7 +61,7 @@ Items come newest first, 25 to a page. A typical full weekday has about 236 item
 | `eventType` | string | live | `entry`, `source_message`, `unknown` (see 3.3) |
 | `occurredAt` | string | live | ISO 8601, UTC, milliseconds. Whether it is the Discord post time or RelayDesk's receive time is TBD |
 | `signalId` | string | live | UUID of the RelayDesk signal. One Caller can have up to three, one per risk label, so it is not a Caller id. No Discord author id was seen |
-| `signalName` | string | live | Display name. Some end in `— High Risk` (441 entries) or `— Speculative` (85). It is the only risk label on an entry |
+| `signalName` | string | live | Display name. Some end in `— High Risk` (441 entries) or `— Speculative` (85). It is the only risk label on an entry. **Take it from `kind: signal` items only:** the messages of the same `signalId` usually carry a different name. See section 5 |
 | `sourceId` | string or null | live | UUID on `source_observation`, `null` on `signal` |
 | `symbol` | string or null | live | Underlying ticker. `null` on 633 entries and every `source_observation` |
 | `contract` | string or null | live | `null` on the same items as `symbol`. See 3.5 |
@@ -247,11 +247,17 @@ Target: `CalloutSchema` in [`server/src/shared/types.ts`](../../server/src/share
 | `ticker` | `symbol`, which must equal the symbol in `contract` | Ready |
 | `option` | `contract`; the type must agree with `direction` | Ready |
 | `limitPrice` | `alertPrice` as a number | Ready. An entry without a usable price is stored and not traded: a `null` limit would become a market order |
-| Caller | `signalId`, through a table that groups the ids of one Caller | **Gap.** One Caller can have up to three ids, so following one id does not follow the whole Caller. The grouping is inferred from the names. Existing Following settings hold Discord author ids, so they need a mapping too |
+| Caller | `signalId`, through a table that groups the ids of one Caller | **Partial.** One Caller can have up to three ids, so following one id does not follow the whole Caller. They can be grouped by name; see below. Existing Following settings hold Discord author ids, so they need a mapping too |
 | Staleness check | `occurredAt` | Ready, subject to its meaning (3.2) |
 | `isAddition` | No such field | **Risk.** An Average must never be copied, and nothing separates one from a new entry. A Caller entered the same contract again 103 times. About half were copies seconds apart, and none came within 5 minutes of a message announcing an Average. The safe rule is to skip a second entry while the Caller's trade in that contract is open |
 | `isLotto`, `positionSize`, `sizeHint` | No such field, and entries carry no Caller text to read them from | **Gap.** The only hint is the risk suffix on `signalName` (3.2). Both suffixes line up with lottos: a "lotto" note appeared on about half of the messages matched to trades with a suffix, and on none for trades without one. Treating both as lottos is the cautious reading |
 | `action: "sell"`, `exitPortion` | No structured source | **Gap.** Only `messagePreview` can supply them. See below |
+
+**Grouping `signalId`s into Callers.** No field says which ids belong together, but the names on `kind: signal` items do so cleanly. Each of the 35 ids with entries has one name, and no two share one. All 15 names with a risk label end in exactly ` — High Risk` or ` — Speculative`, with an em dash between spaces. Without the label, the 35 names form 20 groups: 8 with one id, 9 with two and 3 with three. Two ids, both in one group, are marked `(Testing)`.
+
+- **Never name a `signalId` from a message.** 12 ids post messages. For 10 of the 11 that also have entries, the message name would put the id in the wrong group. The twelfth has no entries, so it can't be grouped.
+- **Attach messages by `signalId`.** At most one id in each group posts messages, and it is always the one without a risk label.
+- **Some Callers never post a message.** Apart from the test ids and the seven signals without contracts, one group has entries but no messages, so its exits can't be copied from this feed.
 
 **Exits from message text.** Of the 3,870 `management` items, 1,925 announce a trim or an exit. Matched to the same Caller's earlier entries:
 
@@ -269,6 +275,15 @@ Target: `CalloutSchema` in [`server/src/shared/types.ts`](../../server/src/share
 - **"Close or trim" alerts are not exits.** Another 1,707 items are automatic price updates that say "Close or trim & set SL to breakeven", up to 53 for one contract. Most name a contract that matches, so they need their own rule.
 - **Closes can be posted twice,** as two cards seconds apart. The second must do nothing.
 - **Don't filter on `management` alone.** Another 190 trims and exits have other reason codes.
+
+**"Sold X of Y" is a running total.** X is everything the Caller has sold so far, not the size of the latest sale:
+
+- All 1,136 trim cards that say how many contracts are still running give exactly Y minus X.
+- Of 929 cards that follow another card for the same contract, 896 repeat Y with a higher X. None restarts from what was left.
+
+**Don't size a User's trim from X and Y.** A Caller's own trim sells the User's fixed percentage of what is left (owner's decision, 2026-12-29). Selling X/Y of what is still held on every card would sell too much from the second card on.
+
+The numbers still matter for one check. On 15 of the 929 cards X had not changed, so the Caller had sold nothing new and the card should not trigger another trim. On 12, Y had grown, probably because the Caller bought more (inferred). On 6, X or Y had dropped, with no known reason.
 
 **The same call can arrive twice.** Some signals are near copies of another. Within 60 seconds, 50 pairs of entries from different signals had the same contract, usually at the same price and 7 to 20 seconds apart. Each copy has its own `id` and `alertId`, so de-duplicating by id does not catch them. Following both signals would trade the call twice.
 
@@ -393,12 +408,11 @@ Do not use the tooling on PR #16 for this:
 
 ### Open questions
 
-1. In a message such as "Sold 3 of 15", is the first number a running total or only the latest sale? It decides how much a second trim should sell.
-2. Does an Average ever arrive as an entry? Nothing seen so far shows one, but some repeat entries are unexplained.
-3. What do the seven signals without contracts represent, and does any RelayDesk response say which contract to use?
-4. Which `signalId`s belong to one Caller? The names suggest the grouping, but no field confirms it.
-5. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
-6. Does every entry that reaches a running bot get a socket frame? The live run had one example.
-7. What does `/api/signals/{id}/history` return? The path itself is inferred, and no body has been recorded.
+1. Does an Average ever arrive as an entry? Nothing seen so far shows one, but some repeat entries are unexplained.
+2. What do the seven signals without contracts represent, and does any RelayDesk response say which contract to use?
+3. Do names keep grouping `signalId`s correctly? They did for the whole capture, but no field confirms it, and a rename would break it.
+4. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
+5. Does every entry that reaches a running bot get a socket frame? The live run had one example.
+6. What does `/api/signals/{id}/history` return? The path itself is inferred, and no body has been recorded.
 
 Commit only fixtures with invented ids, names, prices and message text. For what RelayDesk permits, see the Terms of Service section of the feasibility note in [PR #25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25).
