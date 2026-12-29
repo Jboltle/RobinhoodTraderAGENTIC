@@ -10,7 +10,7 @@ that trader.
 
 The Discord user token behind the Listener was invalidated, so nothing writes
 `messages` any more. The same room's callouts still reach us through
-RelayDesk, already structured. RelayDesk becomes the only source.
+RelayDesk, entries in fixed fields and exits as text. RelayDesk becomes the only source.
 
 We keep ADR-0001's rule, that the database is the entire interface between
 capture and trading, and replace the table it runs through. A RelayDesk worker
@@ -33,11 +33,13 @@ payload's fields in
 | Table | Written by | Holds |
 | --- | --- | --- |
 | `ingest_events` | Worker, insert only | `external_id` (unique), `occurred_at`, `caller_id`, a caller label, `raw` |
-| `callers` | Worker | One row per Caller under our own id, with RelayDesk's `signalId` beside it |
+| `callers` | Worker | One row per Caller, under our own id |
+| `caller_signals` | Worker | One row per RelayDesk feed (`signalId`): its Caller, risk label, and whether it is a test feed |
 | `ingest_gaps` | Worker | Start, end and reason of a stretch it could not read |
 | `ingest_verdicts` | A trigger opens it with the event; then the trader | The claim, `disposition`, `code`, `reason`, `parse` (a Callout), `processed_at` |
 | `account_work` | Trader | One row per account per event: state, claim, attempts, last error |
 | `trades`, `exit_lots` | Trader | One decision per account per event, and the purchases each sell closes |
+| `caller_trims` | Trader | One record per trim message and purchase, so that no message trims twice |
 
 ## Capture
 
@@ -56,10 +58,11 @@ payload's fields in
 - **What triggers a fetch is separate from fetching and saving.** A frame, a
   reconnect, the check and a later push all start the same fetch, which knows
   nothing about its cause. Replacing the check then changes only the trigger.
-- **After an outage the worker reads back to the last stored event**, however
-  long ago that was. Only the very first run is limited to 24 hours. A stretch
-  it cannot read is saved as a gap, before the events that came after it, so a
-  crash cannot hide it. A gap alerts the operator, and accounts holding a
+- **After an outage the worker stores the newest events first**, then reads back
+  to the last one stored before it, however long ago that was. Only the very
+  first run is limited to 24 hours. The missed period is recorded before any
+  newer event is stored, so a crash cannot hide it. A stretch that cannot be
+  read is saved as a gap. A gap alerts the operator, and accounts holding a
   purchase that copies exits are told that calls were not seen.
 - **The worker wakes the trader with `pg_notify`**, in the same transaction as
   the rows. The rows are the queue and the trader also polls, so a lost
@@ -72,20 +75,35 @@ payload's fields in
 
 ## Judging
 
-- **The mapper is structured and fails closed.** A validated alert becomes a
-  Callout with no Jev or LLM call. Anything else is `not_callout`, or `failed`
-  with a code. Neither trades, and an unrecognized payload is never assumed to
-  be an entry.
+- **The mapper follows fixed rules and fails closed.** It makes no Jev or LLM
+  call. An entry comes only from fixed fields, a trim or exit only from message
+  text, because RelayDesk has no fields for one. Anything else is `not_callout`,
+  or `failed` with a code. Neither trades, and an unrecognized payload is never
+  assumed to be an entry.
 - **An entry that states no price is a `callout` marked `unpriced`.** The
   verdict is shared by every account, so it records what the alert said and
   each account decides what to do about it. Until the trader supports that, it
   stays `failed` with `missing_price`. A price that is present but unreadable,
   zero or negative is always `failed`.
-- **A message that may be an exit never sells anything by itself.** A sale needs
-  the Caller, the exact contract and whether it is a Trim or a Sell, all in
-  fixed fields. Text, a ticker alone, or holding only one position from that
-  Caller is never enough. Such a message is `failed`, and an account holding a
-  purchase from that Caller that copies exits gets a notice to check it.
+- **An exit is copied from the message text when it is clear which trade it
+  means** (owner's decision, Dec 29, 2026). The message has to announce a trim
+  or an exit, and name one of these:
+  - the full contract: ticker, strike, call or put, and expiration; or
+  - a ticker in which that Caller has **exactly one open trade**, with nothing
+    in the message that contradicts it.
+
+  It is then a `callout`, a Trim or a Sell, that names the contract, so every
+  account sells the same one. No approval is needed, unless the account asks
+  before every trade or the exit is late.
+- **An open trade here is the Caller's, not the user's**: a contract that any of
+  their feeds entered, that has not expired, and that no Sell has closed since.
+  The trader looks it up in the transaction that writes the verdict. Proposed: a
+  ticker alone is not enough while a trade may be missing from our records. That
+  means during a catch-up, with an unacknowledged gap, with an earlier event of
+  that Caller still unjudged, or with an entry in that ticker we couldn't read.
+- **Any other message that may be an exit sells nothing.** It is `failed` with
+  `exit_unmatched`, and an account holding a purchase from that Caller that
+  copies exits gets a notice to check it. Only the user's press then sells.
 - **Age is checked after mapping, and matters differently for each side.** An
   event is late once it is more than two minutes old.
   - A late buy is `missed` and never bought.
@@ -103,7 +121,11 @@ payload's fields in
   crash after it loses no account. If the write fails, nothing trades.
 - **Following decides who buys, holding decides who sells.** A buy is in scope
   for accounts that follow the Caller. A trim or sell is also in scope for
-  accounts that still hold something bought from them.
+  accounts that still hold something bought from them. A buy whose order has not
+  ended counts as held, even if nothing is recorded as filled.
+- **Both go by Caller, not by feed.** One Caller can have several `signalId`s,
+  and their messages arrive under only one of them. Following covers all their
+  feeds except test feeds, which have no Caller and never trade.
 - **Whether an exit is copied is decided per purchase**, when the account's work
   runs. A purchase follows the Caller's exits, its own, or both, where whichever
   comes first sells. The choice is looked up in `trades.exit_rules`, then
@@ -119,6 +141,19 @@ payload's fields in
   runs one at a time, in event order.
 - **Only the account's settings decide how much an entry buys.** A share count,
   contract count or dollar amount in the alert is ignored.
+- **A trim sells a share of what is left of each purchase, and never its last
+  contract** (owner's decision, Dec 29, 2026). That one stays until the Caller
+  is fully out, an own exit or Max Loss fires, or the user closes it.
+  - An automatic "Close or trim" update sells the user's own `closeOrTrimPct`,
+    each time one arrives. The setting has no default, and an account that
+    copies exits needs it before it can trade.
+  - The Caller's own trim, such as "Sold 2 of 10", sells the share it states, or
+    half if it states none.
+  - What is left is worked out while the purchase is locked, less every sale
+    that is sending, working or unanswered. Two quick updates therefore never
+    count the same contracts twice.
+  - #18 has the rest, under "How much a trim sells": fractions, waiting updates
+    and trims beside other exits.
 - **An unpriced entry is skipped unless the account turned it on.**
   - Off, the default: `risk_rejected` with `no_stated_price`.
   - On: a limit buy at the live price plus at most the account's `slippagePct`,
@@ -275,12 +310,18 @@ record.
 - **Store WebSocket signal frames too.** The 40 minutes captured on Dec 29 held
   three of them. None had a contract, price or Caller, so there was nothing to
   trade on, and none had the alert's id, so they could not be matched to it.
+- **Never sell from message text, only show a notice.** Safest against a wrong
+  sale, but RelayDesk sends exits in no other form, so none would be copied. The
+  owner chose copying. In the capture, 86% of trims and exits name a contract
+  the Caller had entered.
+- **Let a model read the messages.** It would read more of the free text, but
+  could also guess a contract. A message the fixed rules can't read opens a
+  notice instead.
 - **Rely on the socket alone.** No repeated requests, but a callout no bot
   follows would wait for the next frame or reconnect, and a silent socket looks
   the same as a quiet market.
-- **Only check, every 30 seconds.** Simpler, and what #31 does today with an
-  early read on a frame. The owner prefers listening, and 30 seconds is slow for
-  whatever the socket does not announce.
+- **Only check, every 30 seconds.** Simpler. The owner prefers listening, and 30
+  seconds is slow for whatever the socket does not announce.
 - **Give an approved retry a new order id.** If the first order then arrives,
   the broker sees two different orders and sells twice, even if it refuses used
   ids.
@@ -299,21 +340,22 @@ record.
 - Both broker adapters have to accept an order id we saved. Today Robinhood's
   makes a random one inside the call and resends by itself after most errors,
   and Alpaca's sends no id.
-- #23 has the tables and checks this needs, as of `26d0fea`.
+- #23 has the tables and checks this needs, as of `26d0fea`, except
+  `caller_signals`, the feed on each event, `caller_trims` and `closeOrTrimPct`.
+- #21 has to read messages. As of `4e3825c` it judges all of them `failed`.
 - In market hours, a callout the socket doesn't announce waits up to 5 seconds
-  for the next check, plus the fetch. Outside them it waits for the next frame,
-  reconnect or market open.
-- #31 has to change: it checks every 30 seconds at any hour, and makes a frame
-  wait until 5 seconds after the last read.
-- #30's alert for 5 minutes without a read, at any hour, would go off every
-  evening once checks stop at the close. It needs a check outside market hours
-  too, or a rule of its own for that time.
+  for the next check, plus the fetch. Outside them a check runs every 4 minutes,
+  which also keeps #30's alert for 5 minutes without a read quiet. #31 does
+  both, as of `eea6ddc`.
+- #31 stores no Caller yet, as of `eea6ddc`. Until it does, nothing it stores
+  can be followed or sold.
+- Not every exit is copied. About one in ten is flagged instead, and more for
+  Callers who write in their own words. A purchase on the Caller's exits alone,
+  without a Max Loss, then stays open until the user acts.
 - After downtime, late buys land as `missed` and late exits wait for approval.
   Nothing late trades on its own, so an exit can sit until the user acts.
-- New events wait while the worker catches up, which can take ten minutes after
-  a long outage. Entries posted meanwhile can be `missed`.
-- #31 reads back as described, as of `9b50c27`, but only logs a gap. Saving it
-  in `ingest_gaps` and alerting on it are still to be built.
+- New events don't wait for a catch-up, so they can be judged before older ones.
+  That is why a ticker alone sells nothing until the catch-up is done.
 - RelayDesk is a single point of failure. Alerts on stale ingest and on worker
   health are part of this design.
 - The worker only reads from RelayDesk, and the dashboard never calls it.
@@ -321,20 +363,28 @@ record.
 
 ## Before live trading
 
-Capture has shown usable entries, and no exit. These need an answer first:
+Capture has shown usable entries, and exits only as text. These need an answer
+first:
 
-1. **Exits.** RelayDesk sends none we can act on. All 3,870 messages about open
-   positions in the capture are text, with no symbol or contract. Unless that
-   changes, a purchase on the Caller's exits alone closes only by hand or at its
-   Max Loss, so live accounts need own exits, or both, with a Max Loss.
+1. **Exits.** All 3,870 messages about open positions in the capture are text,
+   with no contract in a fixed field.
+   - A full session of messages, checked by hand, must show no sale of the wrong
+     contract, and nothing read as an exit that wasn't one. If it fails, exits
+     are not copied live, and live accounts need own exits, or both, with a Max
+     Loss.
+   - Is "Sold 2 of 10" that sale, or the total so far? If it is a total, each
+     trim must sell only the difference, or later trims sell too much. This has
+     to be known before the Caller's own trims are built.
 2. **Averages.** No field separates one from a new entry, and an Average must
-   never be copied. In the capture, 48 contracts got a second entry.
-3. **Ids.** Does an exit get its own `id`? If it reuses the entry's, it is
-   dropped as a duplicate and `external_id` must become a compound key.
+   never be copied. So a second entry from the same feed waits for approval
+   while the account still holds that contract from it.
+3. **Ids.** Does an exit get its own `id`? #31 stores one that reuses an entry's
+   id as a second event, so that it isn't dropped as a duplicate.
 4. **Edits.** The first write wins. Does an entry's contract or price ever
    change under the same `id`?
-5. **Callers.** Is one `signalId` always one person? No Discord author id has
-   been seen.
+5. **Callers.** Which feeds belong to one Caller? RelayDesk doesn't say, and no
+   Discord author id has been seen. The operator checks the grouping, because a
+   wrong one can miss exits or match them to another Caller's trades.
 6. **Delay.** Do callouts arrive well inside two minutes, and is
    `occurredAt` the time of the post?
 7. **Socket.** Does it announce every callout a bot follows, and does it ever
