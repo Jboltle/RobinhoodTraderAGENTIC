@@ -3,6 +3,7 @@ set -eu
 REPO=${REPO:-/workspace}
 OUT=${OUT:-$REPO/discord-test/relaydesk-capture/out}
 SHA=${SHA:-143e9b33d5f82f71c75fa7b2eb4376d6cd9c81d5}
+BASE=${BASE:-976e1bc477f45d7f85261bfeb075d2c6754548fd}
 fail() { echo "STOPPED: $1"; exit 1; }
 
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' </dev/null || fail "needs Node 22 or newer"
@@ -20,9 +21,13 @@ cleanup() { cd /; git_ worktree remove --force "$T/wt" 2>/dev/null || true; rm -
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-git_ cat-file -e "$SHA^{commit}" 2>/dev/null ||
-  git_ fetch -q --no-tags --no-write-fetch-head origin "$SHA" 2>"$T/log" || fail "could not fetch the PR commit from GitHub"
+for commit in "$SHA" "$BASE"; do
+  git_ cat-file -e "$commit^{commit}" 2>/dev/null ||
+    git_ fetch -q --no-tags --no-write-fetch-head origin "$commit" 2>"$T/log" || fail "could not fetch a PR commit from GitHub"
+done
 git_ worktree add -q --detach "$T/wt" "$SHA" 2>"$T/log" || fail "could not add the worktree"
+mkdir "$T/wt/server/base"
+git_ archive -o "$T/base.tar" "$BASE" server/src 2>"$T/log" && tar -xf "$T/base.tar" -C "$T/wt/server/base" --strip-components=1 || fail "could not read the base commit"
 
 cat > "$T/wt/server/replay.ts" <<'REPLAY_TS'
 /**
@@ -34,6 +39,7 @@ cat > "$T/wt/server/replay.ts" <<'REPLAY_TS'
 import { createReadStream, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import MAPPER_STRINGS from './labels.json' with { type: 'json' };
+import { mapRelayDeskAlertToCallout as mapBefore } from './base/src/relaydesk/mapAlertToCallout.js';
 import { mapRelayDeskAlertToCallout as map } from './src/relaydesk/mapAlertToCallout.js';
 
 type Item = Record<string, unknown>;
@@ -110,6 +116,184 @@ async function load(paths: readonly string[]): Promise<{ items: Item[]; unreadab
   return { items: [...byId.values()], unreadable };
 }
 
+// ---- Bot cards before and after: which ones changed, message by message.
+
+const withoutMarkup = (text: string): string => text.replace(/[*_`~]/g, '');
+const CARD_HEAD = String.raw`\b[^\n]*\b\d+(?:\.\d+)?[CP]\b`;
+const SOLD_OUT = /\bposition\s+closed\b|\bsold\s+(\d+)\s+of\s+\1\b/i;
+/** What a card says it is, read from its layout alone and not by the mapper. The first layout that fits counts. */
+const CARD_LAYOUTS: readonly { name: string; says: string; fits: (text: string) => boolean }[] = [
+  { name: 'SOLD ALL card', says: 'full_exit', fits: (text) => new RegExp(String.raw`^[^\w\n]*SOLD ALL${CARD_HEAD}`, 'm').test(text) },
+  { name: 'TRIM card that closes', says: 'full_exit', fits: (text) => new RegExp(String.raw`^[^\w\n]*TRIM${CARD_HEAD}`, 'm').test(text) && SOLD_OUT.test(text) },
+  { name: 'TRIM card', says: 'trim', fits: (text) => new RegExp(String.raw`^[^\w\n]*TRIM${CARD_HEAD}`, 'm').test(text) },
+  { name: 'Trimming card', says: 'trim', fits: (text) => /^\W*Trimming \$?[A-Z]{1,6} \d+(?:\.\d+)? ?[CP] \d/m.test(text) },
+  { name: 'update card', says: 'close_or_trim', fits: (text) => /\bclose or trim\b/i.test(text) && /\b\d+(?:\.\d+)?[CP]\b/.test(text) },
+];
+
+/** Sale wording that a refused full-exit card holds below its first line. */
+const CARD_BODY_WORDING: Record<string, RegExp> = {
+  'fully / completely / all / stopped out': /\b(?:fully|completely|all|stopped)\s+out\b/i,
+  'out of': /\bout\s+of\b/i,
+  "I'm out": /\bi'?m\s+out\b/i,
+  'sold all / everything / the rest': /\bsold\s+(?:all|everything|the\s+rest)\b/i,
+  'closed + position / trade': /\bclosed\s+(?:out\s+)?(?:(?:the|my|this)\s+)?(?:position|trade)\b/i,
+  'closed + rest / remaining / final / last': /\bclosed\s+(?:out\s+)?(?:(?:the|my)\s+)?(?:rest|remaining|remainder|final|last)\b/i,
+  'closed + at / for / with / on / by / in': /\bclosed\s+(?:out\s+)?(?:at|for|with|on|by|in)\b/i,
+  'closed + a number': /\bclosed\s+(?:out\s+)?\$?\d/i,
+  'closed + any other word': /\bclosed\s+(?:out\s+)?(?!(?:the|my|this|position|trade|rest|remaining|remainder|final|last|at|for|with|on|by|in|out|all|everything)\b)[a-z]/i,
+  'exited / exiting / closing': /\b(?:exited|exiting|closing)\b/i,
+};
+
+const problemOf = (reason: string): string => knownToMapper(reason.replace(/^message /, '').replace(/; possible exit, not traded$/, ''), UNCLEAR_PROBLEMS);
+
+function outcomeOf(verdict: Verdict): string {
+  if (verdict.disposition !== 'failed') return knownToMapper(verdict.kind, ['entry']);
+  return verdict.code === 'exit_unmatched' ? `exit_unmatched (${problemOf(verdict.reason)})` : knownToMapper(verdict.code, FAILURE_CODES);
+}
+
+function compareWithBase(item: Item, after: Verdict): void {
+  if (item.kind !== 'source_observation') return;
+  const before = mapBefore(item) as Verdict;
+  const text = withoutMarkup(textOf(item));
+  const layout = CARD_LAYOUTS.find(({ fits }) => fits(text));
+  const from = outcomeOf(before);
+  const to = outcomeOf(after);
+  const isOtherContract = isExit(before) && isExit(after) && JSON.stringify(before.target) !== JSON.stringify(after.target);
+  if (!layout) {
+    if (from !== to && (isExit(before) || isExit(after))) add(`handChange|${from} -> ${to}`);
+    if (isOtherContract) add('handChange|SELLS ANOTHER CONTRACT THAN BEFORE');
+    return;
+  }
+
+  const { name, says } = layout;
+  add(`card|${name}: ${from === to ? `${from}, unchanged` : `${from} -> ${to}`}`);
+  add(`cardTotal|${says}, on cards`);
+  if (isExit(before)) add(`cardTotal|${before.kind}, before`);
+  if (isExit(after)) add(`cardTotal|${after.kind}, after`);
+  if (isExit(before) && before.kind === says && !(isExit(after) && after.kind === says)) add(`cardTotal|${says}, lost`);
+  if (isExit(after) && after.kind === says && !(isExit(before) && before.kind === says)) add(`cardTotal|${says}, gained`);
+  if (isExit(after) && after.kind !== says) add(`cardTotal|${says}, sold as something else`);
+  if (isOtherContract) add(`cardTotal|${says}, other contract`);
+  if (says === 'full_exit' && !isExit(after)) {
+    const body = text.replace(new RegExp(String.raw`^[^\w\n]*(?:SOLD ALL|TRIM)${CARD_HEAD}`, 'm'), ' ');
+    const wording = Object.entries(CARD_BODY_WORDING).filter(([, pattern]) => pattern.test(body)).map(([label]) => label);
+    for (const label of wording.length > 0 ? wording : ['none of these']) add(`cardBody|${name}: ${label}`);
+  }
+}
+
+function printCardCheck(): void {
+  const count = (key: string): number => counts.get(`cardTotal|${key}`) ?? 0;
+  const columns = ['on cards', 'before', 'after', 'lost', 'gained', 'sold as something else', 'other contract'];
+  console.log('\nBOT CARD CHECK: before is the BASE commit, after is the SHA commit');
+  for (const kind of EXIT_KINDS) console.log(`  ${kind}: ${columns.map((column) => `${column} ${count(`${kind}, ${column}`)}`).join(' | ')}`);
+  const isWorse = EXIT_KINDS.some((kind) => count(`${kind}, lost`) + count(`${kind}, sold as something else`) + count(`${kind}, other contract`) > 0);
+  console.log(`  RESULT: ${isWorse ? 'NEEDS A LOOK' : 'PASS, no card lost, changed kind or changed contract'}`);
+}
+
+// ---- Contracts without an earlier captured entry: the mapper, the capture's start, or a missing entry?
+
+interface CapturedEntry { readonly key: string; readonly at: number; readonly caller: string | null }
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const MONTH_NAMES = 'JanFebMarAprMayJunJulAugSepOctNovDec';
+const callerOf = (name: unknown): string | null => (typeof name === 'string' ? (name.match(/[A-Za-z0-9]+/)?.[0].toLowerCase() ?? null) : null);
+const newYorkDay = (ms: number): string => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(ms);
+
+/** Every entry that names a contract, read without the mapper, so one the mapper refused still counts. */
+function readEntries(items: readonly Item[]): CapturedEntry[] {
+  return items.flatMap((item) => {
+    const parts = item.eventType === 'entry' && typeof item.contract === 'string' ? item.contract.trim().toUpperCase().match(/^([A-Z0-9]+)\s+(\d{4}-\d\d-\d\d)\s+([\d.]+)\s+(CALL|PUT)$/) : null;
+    const at = Date.parse(String(item.occurredAt));
+    if (!parts || Number.isNaN(at)) return [];
+    const [, ticker = '', expiration = '', strike = '', type = ''] = parts;
+    return [{ key: contractKey(ticker, { expiration, strike: Number(strike), optionType: type.toLowerCase() }), at, caller: callerOf(item.signalName) }];
+  });
+}
+
+/** The contracts a card's fixed layout names, read by plain patterns that share nothing with the mapper. */
+function contractsInText(text: string, at: number): string[] {
+  const near = (month: number, day: number): string => {
+    const year = new Date(at).getUTCFullYear();
+    const dates = [year - 1, year, year + 1].map((y) => Date.UTC(y, month - 1, day)).sort((a, b) => Math.abs(a - at) - Math.abs(b - at));
+    return new Date(dates[0] ?? at).toISOString().slice(0, 10);
+  };
+  const key = (ticker = '', strike = '', type = '', expiration = ''): string => contractKey(ticker, { expiration, strike: Number(strike), optionType: type === 'C' ? 'call' : 'put' });
+  const plain = withoutMarkup(text);
+  return [
+    ...[...plain.matchAll(/\b([A-Z]{1,6})\s+(\d+(?:\.\d+)?)([CP])\s*·\s*(?:(0DTE)|([A-Z][a-z]{2})[a-z]*\s+(\d{1,2}))/g)].map(([, ticker, strike, type, sameDay, month, day]) =>
+      key(ticker, strike, type, sameDay ? newYorkDay(at) : near(MONTH_NAMES.indexOf(month ?? '') / 3 + 1, Number(day)))),
+    ...[...plain.matchAll(/\b([A-Z]{1,6})\s+(\d+(?:\.\d+)?)([CP])\s+(\d{4}-\d\d-\d\d)\b/g)].map(([, ticker, strike, type, date]) => key(ticker, strike, type, date)),
+    ...[...plain.matchAll(/\bTrimming\s+\$?([A-Z]{1,6})\s+(\d+(?:\.\d+)?)\s?([CP])\s+(\d{1,2})[./](\d{1,2})\b/g)].map(([, ticker, strike, type, month, day]) => key(ticker, strike, type, near(Number(month), Number(day)))),
+  ];
+}
+
+const bucketOf = (value: number, limits: readonly (readonly [number, string])[], beyond: string): string => limits.find(([limit]) => value <= limit)?.[1] ?? beyond;
+const quantile = (values: readonly number[], q: number): number => [...values].sort((a, b) => a - b)[Math.floor(q * (values.length - 1))] ?? 0;
+
+function explainMissingEntries(items: readonly Item[], verdicts: readonly (readonly [Item, Verdict])[]): void {
+  const entries = readEntries(items);
+  const byContract = Map.groupBy(entries, ({ key }) => key);
+  const callerOfFeed = new Map(items.filter((item) => item.eventType === 'entry').map((item) => [item.signalId, callerOf(item.signalName)]));
+  const callersWithContracts = new Set(entries.map(({ caller }) => caller));
+  const itemTimes = items.map((item) => Date.parse(String(item.occurredAt))).filter((at) => !Number.isNaN(at)).sort((a, b) => a - b);
+  const start = Math.min(...entries.map(({ at }) => at));
+
+  const missing: { group: string; key: string; at: number }[] = [];
+  const holds: number[] = [];
+  for (const [item, verdict] of verdicts) {
+    if (!isExit(verdict) || verdict.target.kind !== 'contract') continue;
+    const { ticker, option } = verdict.target;
+    const key = contractKey(ticker, option);
+    const at = Date.parse(String(item.occurredAt));
+    const caller = callerOfFeed.get(item.signalId) ?? null;
+    const same = byContract.get(key) ?? [];
+    const earlier = same.filter((entry) => entry.at <= at);
+    const own = earlier.filter((entry) => entry.caller === caller);
+    const age = bucketOf((at - start) / DAY_MS, [[1, 'day 1'], [3, 'days 2 to 3'], [7, 'days 4 to 7'], [14, 'days 8 to 14']], 'after day 14');
+    const group = earlier.length > 0 ? (own.length > 0 ? 'entered earlier by the same Caller' : 'entered earlier, but only by another Caller') : same.length > 0 ? 'ONLY LATER' : 'NO ENTRY';
+    add(`entered|${verdict.kind}: ${group}`);
+    add(`age|${age}: all`);
+    if (own.length > 0) holds.push(at - Math.max(...own.map((entry) => entry.at)));
+    if (earlier.length > 0) continue;
+
+    missing.push({ group, key, at });
+    add(`age|${age}: ${group}`);
+    const named = contractsInText(textOf(item), at);
+    add(`missing|${group}: ${named.length === 0 ? 'layout unknown to this check' : named.every((contract) => contract === key) ? "mapper's contract equals the card's own text" : "MAPPER'S CONTRACT DIFFERS FROM THE CARD'S TEXT"}`);
+    add(`missing|${group}: Caller ${callersWithContracts.has(caller) ? 'has' : 'has no'} captured contract entries`);
+    if (same.length > 0) {
+      const next = same.reduce((a, b) => (a.at <= b.at ? a : b));
+      const wait = bucketOf((next.at - at) / 60_000, [[1, 'within 1 minute'], [60, 'within 1 hour'], [1440, 'within 1 day']], 'after more than 1 day');
+      add(`missing|${group}: the entry came ${wait}, ${same.some((entry) => entry.caller === caller) ? 'same' : 'another'} Caller`);
+    } else {
+      const live = entries.filter((entry) => entry.at <= at && entry.key.startsWith(`${ticker} `)).map((entry) => entry.key.split(' '));
+      const [, expiration, strike, type] = key.split(' ');
+      const differs = (e?: string, s?: string, t?: string): string[] => [...(e === expiration ? [] : ['date']), ...(s === strike ? [] : ['strike']), ...(t === type ? [] : ['call/put'])];
+      const closest = live.map(([, e, s, t]) => differs(e, s, t)).sort((a, b) => a.length - b.length)[0];
+      add(`missing|${group}: ${closest === undefined ? 'no earlier entry in the ticker' : closest.length === 1 ? `an earlier entry differs only in ${closest[0]}` : 'earlier entries in the ticker differ in two or more parts'}`);
+    }
+  }
+
+  for (const group of ['ONLY LATER', 'NO ENTRY']) {
+    const found = missing.filter((one) => one.group === group);
+    const within = (hold: number): number => found.filter(({ at }) => at - start <= hold).length;
+    counts.set(`missing|${group}: messages`, found.length);
+    counts.set(`missing|${group}: distinct contracts`, new Set(found.map(({ key }) => key)).size);
+    counts.set(`missing|${group}: START DATE COULD EXPLAIN, at most (within the longest hold seen)`, within(quantile(holds, 1)));
+    counts.set(`missing|${group}: START DATE COULD EXPLAIN, likely (within 95% of holds)`, within(quantile(holds, 0.95)));
+  }
+
+  const hours = (q: number): string => (quantile(holds, q) / HOUR_MS).toFixed(1);
+  const days = new Set(itemTimes.map(newYorkDay));
+  let emptyWeekdays = 0;
+  for (let day = (itemTimes[0] ?? 0) + DAY_MS; day < (itemTimes.at(-1) ?? 0); day += DAY_MS) {
+    if (!days.has(newYorkDay(day)) && ![0, 6].includes(new Date(`${newYorkDay(day)}T12:00:00Z`).getUTCDay())) emptyWeekdays++;
+  }
+  console.log('\nCONTRACTS WITHOUT AN EARLIER CAPTURED ENTRY');
+  console.log(`  First entry with a contract: ${Number.isFinite(start) ? newYorkDay(start) : 'none'}. Weekdays without any item: ${emptyWeekdays}.`);
+  console.log(`  Hours from the Caller's last entry to a sale or update of it: half within ${hours(0.5)}, 95% within ${hours(0.95)}, longest ${hours(1)}.`);
+}
+
 const contractKey = (ticker: string, option: { strike: number; optionType: string; expiration: string }): string =>
   [ticker, option.expiration, option.strike, option.optionType].join(' ');
 
@@ -173,11 +357,12 @@ async function main(): Promise<void> {
   }
 
   for (const [item, verdict] of verdicts) {
+    compareWithBase(item, verdict);
     const reasonCode = known(item.reasonCode ?? 'none', REASON_CODES);
     if (verdict.disposition === 'failed') {
       const code = knownToMapper(verdict.code, FAILURE_CODES);
       add(`code|${code}`);
-      if (code === 'exit_unmatched') add(`unclear|${knownToMapper(verdict.reason.replace(/^message /, '').replace(/; possible exit, not traded$/, ''), UNCLEAR_PROBLEMS)}`);
+      if (code === 'exit_unmatched') add(`unclear|${problemOf(verdict.reason)}`);
       if (code === 'invalid_alert') add(`invalid|${item.eventType === 'entry' ? 'entry' : 'message or other'}`);
       if (reasonCode === 'management') add(`management|${code}`);
     } else if (isExit(verdict)) {
@@ -206,11 +391,19 @@ async function main(): Promise<void> {
   print('NO TRADE', 'other');
   print('EXITS BY REASON CODE', 'exitReason');
   print('EXIT TARGETS', 'target');
-  print('EXIT TARGETS AGAINST CAPTURED ENTRIES (any feed)', 'match');
+  print('TARGETS OF TRIMS, FULL EXITS AND UPDATES, AGAINST CAPTURED ENTRIES (any feed)', 'match');
   print('TRIMS AND FULL EXITS: WHO WROTE THEM', 'style');
   print('HAND-WRITTEN TRIMS AND FULL EXITS THAT NEED A LOOK (one message can count twice)', 'suspect');
   print('WHY exit_unmatched', 'unclear');
   print('INVALID ALERTS', 'invalid');
+  printCardCheck();
+  print('EVERY BOT CARD, BEFORE AND AFTER', 'card');
+  print('FULL-EXIT CARDS REFUSED NOW: SALE WORDING BELOW THE FIRST LINE (one card can count twice)', 'cardBody');
+  print('HAND-WRITTEN MESSAGES THAT CHANGED', 'handChange');
+  explainMissingEntries(items, verdicts);
+  print('  By kind', 'entered');
+  print('  By time since the first captured entry', 'age');
+  print('  Those without an earlier entry', 'missing');
 }
 
 // Error text can quote the capture, so only the error's type is printed.
@@ -223,8 +416,7 @@ REPLAY_TS
 cd "$T/wt/server"
 node -e '
 const { readdirSync, readFileSync, writeFileSync } = require("node:fs");
-const folder = "src/relaydesk/";
-const source = readdirSync(folder).filter((name) => name.endsWith(".ts")).map((name) => readFileSync(folder + name, "utf8")).join("\n");
+const source = ["src/relaydesk/", "base/src/relaydesk/"].flatMap((folder) => readdirSync(folder).filter((name) => name.endsWith(".ts")).map((name) => readFileSync(folder + name, "utf8"))).join("\n");
 const strings = [...source.matchAll(/\x27([^\x27\n]{3,120})\x27|"([^"\n]{3,120})"/g)].map(([, single, double]) => (single ?? double).replace(/; possible exit, not traded$/, ""));
 writeFileSync("labels.json", JSON.stringify([...new Set(strings)]));
 ' 2>"$T/log" </dev/null || fail "could not read the mapper source"
