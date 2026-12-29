@@ -318,6 +318,7 @@ Supporting stock callouts would be a new decision for the owner.
 - **Following defaults to nobody and is always an explicit list.** "Everyone, including future Callers" is gone.
 - **Each row of this table is decided per broker account.** Two accounts under one login are two accounts here: each has its own follows, purchases, daily limits and notices, and a purchase on one never sells on the other.
 - **Unfollowing a Caller, or turning the account's trading off, cancels their buys that wait for approval or have not filled**, by the [cancel table](#when-the-buy-has-to-be-cancelled). What has filled stays. With trading off (`trading_enabled`), a new buy is recorded as `trading_off` and not sent. Both are read again just before a buy is sent.
+- **An unfollowed Caller's exits still close what was copied from them, and never open anything** (owner's decision, 2026-12-29). In today's trader such an exit sells nothing.
 - **Exits never stop for either.** Copied exits, own exits, Max Loss, waiting sales and the buttons all keep running.
 - **Ticker lists, minimum confidence and regular hours apply to buys only**, so none of them can strand a position.
 - **A buy needs a Max Loss** by the rules that will apply to it: always on a live account, and on paper when its exit choice is own or both. Without one it is refused as `max_loss_required`.
