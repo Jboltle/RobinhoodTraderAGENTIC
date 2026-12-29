@@ -14,7 +14,10 @@ It covers capture scripts, workers and code review, whichever repository they li
 
 These are the ingest worker's reads (`server/src/relaydesk/`). Any other path needs the owner's approval first.
 
-**Cadence:** poll `GET /api/activity` no more than once every 30 seconds.
+**Cadence of `GET /api/activity`:**
+
+- **Ingest worker:** its regular check runs every 5 seconds in market hours, the pace of RelayDesk's own Activity screen. That is about 4,700 requests per trading day, approved by the owner on 2026-12-29. Outside market hours it runs every 4 minutes. After a rate limit (429) it waits as long as RelayDesk asks, or at least a minute if RelayDesk doesn't say, then runs every 30 seconds for an hour. A socket signal or reconnect adds a read of its own.
+- **Everything else,** such as research and capture scripts: no more than one poll every 30 seconds.
 
 **Storage:** a worker keeps the full raw payload on insert, validates it with a schema and alerts when the shape changes.
 
@@ -50,7 +53,7 @@ The owner approved one read of each on 2026-12-29, for research into Caller metr
 
 ```text
 [ ] Only GET, plus the Firebase refresh
-[ ] Poll interval of 30s or more, or a read-only WebSocket
+[ ] Poll interval of 30s or more (ingest worker: 5s or more in market hours), or a read-only WebSocket
 [ ] No /ingest/* requests
 [ ] Only paths listed under "What we allow"
 [ ] Upsert idempotent on the RelayDesk event id
