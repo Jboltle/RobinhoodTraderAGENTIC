@@ -1398,6 +1398,8 @@ function toSettings(row: AccountRecord): ResolvedTradeSettings {
     minConfidence: row.minConfidence,
     regularHoursOnly: row.regularHoursOnly,
     allowLottoTrades: row.allowLottoTrades,
+    buyUnpricedCallouts: row.buyUnpricedCallouts,
+    slippagePct: row.slippagePct,
     followedCallerIds: row.followedCallerIds,
     maxLossPct: row.maxLossPct,
     maxLossUsd: row.maxLossUsd,

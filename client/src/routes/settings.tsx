@@ -189,6 +189,9 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   )
 }
 
+/** Mirrors MAX_SLIPPAGE_PCT in server/src/shared/types.ts, which enforces it. */
+const MAX_SLIPPAGE_PCT = 10
+
 function SettingsForm({
   account,
   initial,
@@ -264,6 +267,33 @@ function SettingsForm({
           options={['immediate', 'approval']}
           placeholder={ph('executionMode')}
           onChange={(v) => set('executionMode', v)}
+        />
+      </FormSection>
+
+      <FormSection title="Callouts with no price">
+        <p className="-mt-2 text-xs leading-relaxed text-ink-400">
+          Some callouts say what to buy but not at what price. Skip them, or buy
+          at the live price. Slippage is how far above the live price you will
+          pay. It applies only to buys with no stated price: a callout that
+          states one is bought at that price or better. With no live price,
+          nothing is bought.
+        </p>
+        <SelectField
+          label="When a callout states no price"
+          value={form.buyUnpricedCallouts === undefined ? undefined : String(form.buyUnpricedCallouts)}
+          options={['false', 'true']}
+          labels={{ false: 'Skip it', true: 'Buy at the live price' }}
+          placeholder="default: skip it"
+          onChange={(v) => set('buyUnpricedCallouts', v === undefined ? undefined : v === 'true')}
+        />
+        <NumberField
+          label="Slippage (%), for buys with no stated price"
+          value={form.slippagePct}
+          onChange={(v) => set('slippagePct', v)}
+          placeholder="default: 5"
+          min={0}
+          max={MAX_SLIPPAGE_PCT}
+          step={0.25}
         />
       </FormSection>
 

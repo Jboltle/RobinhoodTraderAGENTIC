@@ -41,6 +41,7 @@ const SETTINGS: ResolvedTradeSettings = TradeSettingsSchema.parse({
   optionsFullPct: 2,
   optionsLottoPct: 0.25,
   maxSingleContractPct: 5,
+  buyUnpricedCallouts: true,   // BASE_EQUITY states no price
 });
 
 const checkRisk = (callout: Callout, now?: Date) =>
@@ -100,6 +101,15 @@ describe('riskFilter — guards', () => {
     const result = await checkRisk({ ...BASE_EQUITY, ticker: 'GME' });
     expect(result.allow).toBe(false);
     expect((result as { reason: string }).reason).toMatch(/blocked/);
+  });
+
+  it('rejects a buy with no stated price unless the user buys those', async () => {
+    const skipping = { ...SETTINGS, buyUnpricedCallouts: false };
+    const check = (callout: Callout) => checkRiskWithSettings(callout, skipping, NO_TRADES_YET);
+
+    expect(await check(BASE_EQUITY)).toMatchObject({ allow: false, code: 'no_stated_price' });
+    expect(await check({ ...BASE_EQUITY, orderType: 'limit', limitPrice: 20 })).toMatchObject({ allow: true });
+    expect(await check({ ...BASE_EQUITY, action: 'sell' })).toMatchObject({ allow: true });
   });
 
   it('rejects low-confidence callout', async () => {

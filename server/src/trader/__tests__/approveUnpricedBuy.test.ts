@@ -1,6 +1,6 @@
 /**
  * Approving a held buy whose callout stated no price: the limit is set again
- * from a quote read at that moment. Contracts and prices are invented.
+ * from a quote read at that moment and the account's slippage. Contracts and prices are invented.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -43,6 +43,7 @@ beforeEach(() => {
   harness = makeHarness();
   harness.db.addUser(USER, TOKEN);
   harness.db.seedBrokerTokens(ACCOUNT_ID, fakeTokens('access-token'));
+  harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: true });
 });
 
 const post = (verb: 'approve' | 'reject' = 'approve') =>
@@ -93,6 +94,29 @@ describe('approving a held unpriced buy', () => {
       kind: 'submitted',
       order: { orderType: 'limit', limitPrice: 0.84, orderId: 'opt-001' },
     });
+  });
+
+  it('uses the slippage set now, not the one it was held with', async () => {
+    harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: true, slippagePct: 10 });
+
+    const { placed } = await approve(HELD_OPTION, { optionMark: 0.8 });
+
+    expect(placed).toMatchObject([{ type: 'limit', limitPrice: 0.88 }]);
+  });
+
+  it.each([
+    { name: 'held with a quoted limit', order: HELD_OPTION },
+    { name: 'held at market before this rule', order: HELD_AT_MARKET },
+    { name: 'for stock', order: HELD_STOCK },
+  ])('buys nothing once the setting is off: $name', async ({ order }) => {
+    harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: false });
+
+    const { decision, stored, placed, fake } = await approve(order, { optionMark: 0.8 });
+
+    expect(placed).toEqual([]);
+    expect(fake.getMark).not.toHaveBeenCalled();
+    expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'no_stated_price' });
+    expect(stored.reason).toMatch(/states no price.*off in your settings/);
   });
 
   it('cuts the quantity to the size cap when the price has risen, and says so', async () => {
@@ -201,7 +225,8 @@ describe('approving a held unpriced buy', () => {
 });
 
 describe('approving anything else is unchanged', () => {
-  it("a priced buy goes out at the caller's price with no quote or account read", async () => {
+  it("a priced buy goes out at the caller's price with no quote or account read, and the setting off", async () => {
+    harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: false, slippagePct: 10 });
     const { limitFromQuote: _, ...priced } = HELD_OPTION;
     const { fake, placed } = await approve(priced, { optionMark: 4 });
 
@@ -210,7 +235,8 @@ describe('approving anything else is unchanged', () => {
     expect(fake.getAccount).not.toHaveBeenCalled();
   });
 
-  it('a sell goes out at market with no quote and no cash', async () => {
+  it('a sell goes out at market with no quote, no cash and the setting off', async () => {
+    harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: false });
     const { fake, placed } = await approve({ ...HELD_AT_MARKET, side: 'sell' }, { optionMark: null, buyingPowerUsd: 0 });
 
     expect(placed).toMatchObject([{ side: 'sell', type: 'market', quantity: 2 }]);

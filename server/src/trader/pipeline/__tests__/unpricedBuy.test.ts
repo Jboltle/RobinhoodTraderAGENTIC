@@ -1,6 +1,7 @@
 /**
- * A buy whose callout states no price, from message to recorded outcome: it
- * goes out as a limit set from a live quote, or not at all.
+ * A buy whose callout states no price, from message to recorded outcome: it is
+ * skipped unless the account buys those, and then goes out as a limit set from
+ * a live quote and the account's slippage, or not at all.
  *
  * Options run through the real Jev decider with a mocked Jev. Contracts and
  * prices are invented.
@@ -38,6 +39,7 @@ const SETTINGS = {
   followedCallerIds: null,
   regularHoursOnly: false,
   cooldownSeconds: 0,
+  buyUnpricedCallouts: true,
 } as const satisfies TradeSettings;
 
 const jevSays = (choice: Action): CalloutParser => {
@@ -118,12 +120,80 @@ async function run(
 const runOption = (broker?: FakeBrokerOptions, settings?: TradeSettings) =>
   run(jevSays('BUY'), UNPRICED_ENTRY, broker, settings);
 
-const runStock = (broker?: FakeBrokerOptions, callout: Partial<Callout> = {}) =>
-  run(parsesTo({ ...UNPRICED_STOCK, ...callout }), 'grabbing some XYZ here', broker);
+const runStock = (broker?: FakeBrokerOptions, callout: Partial<Callout> = {}, settings?: TradeSettings) =>
+  run(parsesTo({ ...UNPRICED_STOCK, ...callout }), 'grabbing some XYZ here', broker, settings);
 
 const quoteFails = () => {
   throw new Error('quote read failed');
 };
+
+describe('with buying unpriced callouts off', () => {
+  it.each([
+    { name: 'option', settings: { buyUnpricedCallouts: false }, buy: runOption },
+    {
+      name: 'stock',
+      settings: { buyUnpricedCallouts: false },
+      buy: (broker: FakeBrokerOptions, settings: TradeSettings) => runStock(broker, {}, settings),
+    },
+    { name: 'option, by default', settings: { buyUnpricedCallouts: undefined }, buy: runOption },
+    {
+      name: 'option, in approval mode',
+      settings: { buyUnpricedCallouts: false, executionMode: 'approval' },
+      buy: runOption,
+    },
+  ] as const)('skips the buy with a reason: $name', async ({ settings, buy }) => {
+    const { decision, broker } = await buy({}, settings);
+
+    expect(broker.placeOrder).not.toHaveBeenCalled();
+    expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'no_stated_price', order: null });
+    expect(decision.reason).toMatch(/states no price.*off in your settings/);
+  });
+
+  it('still takes a priced buy, at the caller\'s price and whatever the slippage', async () => {
+    const { broker } = await run(jevSays('BUY'), PRICED_ENTRY, {}, { buyUnpricedCallouts: false, slippagePct: 10 });
+
+    expect(placedOrders(broker, 'option')).toMatchObject([{ type: 'limit', limitPrice: 1 }]);
+  });
+
+  it.each([
+    { action: 'SELL', content: 'Out of XYZ 100C 3/15/2030' },
+    { action: 'TRIM', content: 'Trimming half XYZ 100C 3/15/2030' },
+  ] as const)('still sends a $action, which states no price either', async ({ action, content }) => {
+    const { decision } = await run(
+      jevSays(action),
+      content,
+      { positions: [optionPosition('XYZ', CONTRACT.optionType, CONTRACT.strike, CONTRACT.expiration, 4)] },
+      { buyUnpricedCallouts: false }
+    );
+
+    expect(decision).toMatchObject({ kind: 'submitted', order: { side: 'sell', orderType: 'market' } });
+  });
+});
+
+describe('the account\'s slippage', () => {
+  it.each([
+    { slippagePct: 0, option: 2, stock: 20 },
+    { slippagePct: 2.5, option: 2.05, stock: 20.5 },
+    { slippagePct: 10, option: 2.2, stock: 22 },
+  ])('of $slippagePct% sets the highest price paid', async ({ slippagePct, option, stock }) => {
+    const optionBuy = await runOption({ optionMark: 2 }, { slippagePct });
+    const stockBuy = await runStock({ equityMark: 20 }, {}, { slippagePct });
+
+    expect(placedOrders(optionBuy.broker, 'option')).toMatchObject([{ type: 'limit', limitPrice: option }]);
+    expect(placedOrders(stockBuy.broker, 'equity')).toMatchObject([{ type: 'limit', limitPrice: stock }]);
+  });
+
+  it('counts against the size caps', async () => {
+    // 5% of $2,000 is one $1.00 contract: it fits with no slippage and not with 1%.
+    const broker = { optionMark: 1, buyingPowerUsd: 2_000 };
+
+    expect((await runOption(broker, { slippagePct: 0 })).decision.kind).toBe('submitted');
+    expect((await runOption(broker, { slippagePct: 1 })).decision).toMatchObject({
+      kind: 'risk_rejected',
+      code: 'insufficient_capital',
+    });
+  });
+});
 
 describe('an unpriced option buy', () => {
   it.each([

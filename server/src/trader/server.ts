@@ -40,6 +40,7 @@ import { stillHeld, type OpenOptionLot } from './lots.js';
 import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
 import { NoQuoteError, submitOrder, tradeFailure } from './pipeline/execute.js';
 import { summarize } from './pipeline/summarize.js';
+import { UNPRICED_BUYS_OFF } from './pipeline/riskFilter.js';
 import { needsFreshQuote, requoteHeldBuy } from './pipeline/unpricedBuy.js';
 import {
   DEFAULT_RECAP_WINDOW_DAYS,
@@ -924,7 +925,8 @@ async function parkedOrderStillHeld(
 
 /**
  * Approve a held buy whose callout stated no price: quote it again, apply the
- * caps at the new price, and record a reason when it can no longer be bought.
+ * account's slippage and caps as they are now, and record a reason when it can
+ * no longer be bought, or when the account has stopped buying these.
  * With no quote nothing is sent and the row stays pending, to approve again.
  * Reads the row again because an earlier click may have finished since the
  * route read it; null when the trade no longer waits for approval.
@@ -947,9 +949,19 @@ async function approveUnpricedBuy(
       approvedAt,
     });
 
+  const settings = await deps.db.getSettings(accountId);
+  if (!settings.buyUnpricedCallouts) {
+    return applyApproval(deps, accountId, messageId, pending, {
+      kind: 'risk_rejected',
+      ...UNPRICED_BUYS_OFF,
+      order: held,
+      approvedAt,
+    });
+  }
+
   let requoted: SubmittedOrder;
   try {
-    requoted = await requoteHeldBuy(held, await deps.db.getSettings(accountId), broker);
+    requoted = await requoteHeldBuy(held, settings, broker);
   } catch (err) {
     const couldNotQuote = err instanceof NoQuoteError || err instanceof BrokerUnavailableError;
     return couldNotQuote ? { stillPending: `${errorText(err)}. ${APPROVE_AGAIN}` } : fail(err);

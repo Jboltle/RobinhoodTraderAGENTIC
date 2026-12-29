@@ -147,6 +147,7 @@ export type RejectionCode =
   | 'ticker_blocked'
   | 'ticker_not_allowed'
   | 'lotto_blocked'
+  | 'no_stated_price'
   | 'ticker_invalid'
   | 'no_quote'
   | 'broker_unavailable'
@@ -258,6 +259,10 @@ export interface TradeSettings {
   regularHoursOnly: boolean
   /** Take entries the Caller labels a lotto. Off = skipped as lotto_blocked. */
   allowLottoTrades: boolean
+  /** Buy callouts that state no price, at the live price. Off = skipped as no_stated_price. */
+  buyUnpricedCallouts: boolean
+  /** How far above the live price a buy with no stated price may go, in % (0-10). */
+  slippagePct: number
   /** null = follow every Caller including future ones; [] = follow no one. */
   followedCallerIds: string[] | null
   /** Flatten that position at this % drop from entry. null = off. */

@@ -180,6 +180,12 @@ export type Callout = z.infer<typeof CalloutSchema>;
 // =============================================================================
 
 const pct = z.number().positive().max(100);
+/**
+ * When no fill was stored, Max Loss takes a buy's limit as its entry price only
+ * within 10% of the broker's figure (LIMIT_STANDS_FOR_FILL_WITHIN in
+ * maxLoss.ts), so slippage stops there too.
+ */
+export const MAX_SLIPPAGE_PCT = 10;
 const tickerList = z.array(z.string().transform((t) => t.toUpperCase()));
 
 export const TradeSettingsSchema = z.object({
@@ -210,6 +216,10 @@ export const TradeSettingsSchema = z.object({
   regularHoursOnly: z.boolean().default(true),
   /** Take entries the Caller labels a lotto. Off by default: a lotto is skipped until the user opts in. */
   allowLottoTrades: z.boolean().default(false),
+  /** Buy callouts that state no price, at the live price. Off by default: without a price they are skipped. */
+  buyUnpricedCallouts: z.boolean().default(false),
+  /** How far above the live price a buy with no stated price may go, in %. Priced buys never use it. */
+  slippagePct: z.number().min(0).max(MAX_SLIPPAGE_PCT).default(5),
   /**
    * Following: [] = follow no one (default — a new account trades nothing until
    * its owner picks Callers), non-empty = follow exactly those Discord author
@@ -306,6 +316,7 @@ export type RejectionCode =
   | 'ticker_not_allowed'    // ticker missing from a non-empty allowlist
   | 'lotto_blocked'         // entry labelled a lotto and the user has lotto trades off
   | 'ticker_invalid'        // broker has no equity quote for the parsed ticker
+  | 'no_stated_price'       // the callout states no price and the user does not buy those
   | 'no_quote'              // the callout states no price and the broker has no quote to set a limit from
   | 'price_mismatch'        // strike or premium sits outside the live-market band, or the contract does not exist
   | 'own_targets'           // account uses its own trim ladder, so this caller trim is not copied

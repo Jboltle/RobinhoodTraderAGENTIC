@@ -78,6 +78,12 @@ function resolveSize(
 // silently reset the daily cap to zero.
 // =============================================================================
 
+/** The refusal for a buy with no stated price on an account that skips those. */
+export const UNPRICED_BUYS_OFF = {
+  code: 'no_stated_price',
+  reason: 'the callout states no price, and buying those is off in your settings',
+} as const;
+
 /** One user's trading history, reduced to what the guards below need. */
 export interface DerivedRiskState {
   /** Entries (buys) this account has submitted since the start of the local day; exits never count. */
@@ -176,6 +182,10 @@ export function checkRisk(
   if (callout.action === 'buy' && callout.isLotto && !settings.allowLottoTrades) {
     return { allow: false, code: 'lotto_blocked', reason: 'lotto trades are off in your settings' };
   }
+  const limitPrice = callout.orderType === 'limit' ? callout.limitPrice : null;
+  if (callout.action === 'buy' && limitPrice === null && !settings.buyUnpricedCallouts) {
+    return { allow: false, ...UNPRICED_BUYS_OFF };
+  }
   if (settings.regularHoursOnly && !isRegularUsTradingHours(now)) {
     return { allow: false, code: 'outside_market_hours', reason: 'outside regular US trading hours' };
   }
@@ -195,7 +205,6 @@ export function checkRisk(
   }
 
   const { portfolioPct, quantityHint } = resolveSize(callout, settings);
-  const limitPrice = callout.orderType === 'limit' ? callout.limitPrice : null;
 
   return {
     allow: true,

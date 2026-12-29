@@ -14,7 +14,7 @@ import { createLogger } from '../../shared/logger.js';
 
 const log = createLogger('trader:schema');
 
-/** supabase/migrations/20261203191500_trading_expansion.sql, 20261204190000_daily_loss_limit.sql */
+/** supabase/migrations/20261203191500_trading_expansion.sql, 20261204190000_daily_loss_limit.sql, 20261229210000_unpriced_callouts.sql */
 const STATEMENTS: readonly { readonly name: string; readonly sql: string }[] = [
   {
     name: '20261203191500_trading_expansion',
@@ -45,6 +45,13 @@ $expand$`,
     check (max_daily_loss_pct is null or (max_daily_loss_pct >= 0 and max_daily_loss_pct <= 100)),
   add column if not exists max_daily_loss_usd numeric
     check (max_daily_loss_usd is null or max_daily_loss_usd >= 0)`,
+  },
+  {
+    name: '20261229210000_unpriced_callouts',
+    sql: `alter table public.accounts
+  add column if not exists buy_unpriced_callouts boolean not null default false,
+  add column if not exists slippage_pct numeric not null default 5
+    check (slippage_pct >= 0 and slippage_pct <= 10)`,
   },
 ];
 

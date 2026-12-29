@@ -696,7 +696,11 @@ export async function runForAccount(
     }
     const quotedLimit =
       side === 'buy' && risk.limitPrice === null
-        ? await quoteBuyLimit({ symbol, assetType: risk.assetType, option: callout.option }, broker)
+        ? await quoteBuyLimit(
+            { symbol, assetType: risk.assetType, option: callout.option },
+            settings.slippagePct,
+            broker
+          )
         : null;
     const priced: RiskAllow =
       quotedLimit === null ? risk : { ...risk, orderType: 'limit', limitPrice: quotedLimit };

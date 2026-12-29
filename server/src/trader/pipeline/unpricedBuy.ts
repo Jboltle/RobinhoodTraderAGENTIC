@@ -1,7 +1,8 @@
 /**
- * Buys whose callout states no price. They never go out at market: the limit
- * comes from a quote read just before the order, and with no usable quote no
- * order is placed. Exits never come through here.
+ * Buys whose callout states no price, on accounts that take those
+ * (buyUnpricedCallouts). They never go out at market: the limit is a quote read
+ * just before the order plus the account's slippage, and with no usable quote
+ * no order is placed. Exits never come through here.
  */
 import { createLogger } from '../../shared/logger.js';
 import { optionLabel, type ResolvedTradeSettings, type SubmittedOrder } from '../../shared/types.js';
@@ -13,24 +14,20 @@ import { NoQuoteError, capContracts, capShares, requireBuyingPower } from './exe
 
 const log = createLogger('trader:pipeline');
 
-/**
- * How far above the quote the limit may sit. A quote is often the midpoint, so
- * a limit exactly on it can miss the ask; 5% reaches a normal spread and stays
- * inside the 10% gap at which Max Loss stops trusting a limit as the entry
- * price (LIMIT_STANDS_FOR_FILL_WITHIN).
- */
-export const UNPRICED_BUY_ALLOWANCE = 0.05;
-
 /** US stocks trade in cents from $1 up and in hundredths of a cent below it. */
 const STOCK_MIN_TICKS: OptionMinTicks = { aboveTick: 0.01, belowTick: 0.0001, cutoffPrice: 1 };
 
 type OrderedInstrument = Pick<SubmittedOrder, 'symbol' | 'assetType' | 'option'>;
 
 /** The most an unpriced buy may pay per unit, from a quote read now. Throws NoQuoteError without one. */
-export async function quoteBuyLimit(order: OrderedInstrument, broker: Broker): Promise<number> {
+export async function quoteBuyLimit(
+  order: OrderedInstrument,
+  slippagePct: number,
+  broker: Broker
+): Promise<number> {
   const quote = await readUsableQuote(order, broker);
   const minTicks = order.assetType === 'option' ? null : STOCK_MIN_TICKS;
-  return roundPremiumToTick(quote * (1 + UNPRICED_BUY_ALLOWANCE), 'buy', minTicks);
+  return roundPremiumToTick(quote * (1 + slippagePct / 100), 'buy', minTicks);
 }
 
 /**
@@ -52,7 +49,7 @@ export async function requoteHeldBuy(
 ): Promise<SubmittedOrder> {
   const { buyingPowerUsd } = await broker.getAccount();
   requireBuyingPower(buyingPowerUsd);
-  const limitPrice = await quoteBuyLimit(order, broker);
+  const limitPrice = await quoteBuyLimit(order, settings.slippagePct, broker);
   const quantity =
     order.assetType === 'option'
       ? capContracts(order.symbol, order.quantity, limitPrice, buyingPowerUsd, settings)
