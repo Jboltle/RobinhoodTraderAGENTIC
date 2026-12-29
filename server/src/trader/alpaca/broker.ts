@@ -4,12 +4,20 @@
 import { createLogger } from '../../shared/logger.js';
 import type { OrderSide } from '../../shared/types.js';
 import { BrokerAuthRefusedError, BrokerUnavailableError, SymbolNotFoundError } from '../broker/errors.js';
-import { occSymbol, occSymbolForOrder, optionOnly, parseOccSymbol, roundPremiumToTick } from '../broker/instrument.js';
+import {
+  STOCK_MIN_TICKS,
+  occSymbolForOrder,
+  optionOnly,
+  parseOccSymbol,
+  roundPremiumToTick,
+} from '../broker/instrument.js';
+import { livePrice } from '../broker/liveQuote.js';
 import type {
   Broker,
   BrokerAccount,
   BrokerOrder,
   BrokerPosition,
+  BuyQuote,
   Instrument,
   OptionInstrument,
   OrderRequest,
@@ -49,6 +57,18 @@ const ORDER_STATUS: Readonly<Record<string, string>> = {
   pending_replace: 'replace_pending',
   done_for_day: 'done_for_day',
 };
+
+/** Bid and ask price, and when they were quoted. */
+interface AlpacaQuote {
+  readonly bp?: number;
+  readonly ap?: number;
+  readonly t?: string;
+}
+
+interface AlpacaOptionSnapshot {
+  readonly latestTrade?: { readonly p?: number };
+  readonly latestQuote?: AlpacaQuote;
+}
 
 interface AlpacaPosition {
   readonly symbol?: string;
@@ -102,16 +122,48 @@ export class AlpacaBroker implements Broker {
     if (instrument.kind === 'equity') {
       return (await this.getEquityMarks([instrument.symbol])).get(instrument.symbol.toUpperCase()) ?? null;
     }
-    const symbol = compactOcc(optionOnly(instrument));
+    return optionMarkFromSnapshot(await this.optionSnapshot(optionOnly(instrument)));
+  }
+
+  /** ponytail: Alpaca reports no price steps, so options are assumed on the standard grid, as placeOptionOrder does. */
+  async getBuyQuote(instrument: Instrument): Promise<BuyQuote | null> {
+    const isStock = instrument.kind === 'equity';
+    const quote = isStock
+      ? (await this.latestStockQuotes([instrument.symbol.toUpperCase()]))[instrument.symbol.toUpperCase()]
+      : (await this.optionSnapshot(optionOnly(instrument)))?.latestQuote;
+    const price = livePrice({
+      bid: finiteNumber(quote?.bp),
+      ask: finiteNumber(quote?.ap),
+      mark: null,
+      quotedAt: quote?.t ?? null,
+    });
+    return price === null ? null : { price, minTicks: isStock ? STOCK_MIN_TICKS : null };
+  }
+
+  private async optionSnapshot(contract: OptionInstrument): Promise<AlpacaOptionSnapshot | undefined> {
+    const symbol = compactOcc(contract);
     try {
       const params = new URLSearchParams({ symbols: symbol, feed: 'indicative' });
-      const body = await this.client.dataGet<{ snapshots?: Record<string, unknown> }>(
+      const body = await this.client.dataGet<{ snapshots?: Record<string, AlpacaOptionSnapshot> }>(
         '/v1beta1/options/snapshots',
         params
       );
-      return optionMarkFromSnapshot(body.snapshots?.[symbol]);
+      return body.snapshots?.[symbol];
     } catch (err) {
       throw brokerFailure('the option quote read', err);
+    }
+  }
+
+  private async latestStockQuotes(symbols: readonly string[]): Promise<Record<string, AlpacaQuote | undefined>> {
+    try {
+      const params = new URLSearchParams({ symbols: symbols.join(',') });
+      const body = await this.client.dataGet<{ quotes?: Record<string, AlpacaQuote> }>(
+        '/v2/stocks/quotes/latest',
+        params
+      );
+      return body.quotes ?? {};
+    } catch (err) {
+      throw brokerFailure('the equity quote read', err);
     }
   }
 
@@ -119,20 +171,12 @@ export class AlpacaBroker implements Broker {
     const unique = [...new Set(symbols.map((s) => s.toUpperCase()).filter((s) => s.length > 0))];
     const marks = new Map<string, number | null>();
     if (unique.length === 0) return marks;
-    try {
-      const params = new URLSearchParams({ symbols: unique.join(',') });
-      const body = await this.client.dataGet<{ quotes?: Record<string, { ap?: number; bp?: number }> }>(
-        '/v2/stocks/quotes/latest',
-        params
-      );
-      for (const ticker of unique) {
-        const quote = body.quotes?.[ticker];
-        const ask = positiveNumber(quote?.ap);
-        const bid = positiveNumber(quote?.bp);
-        marks.set(ticker, midPrice(bid, ask));
-      }
-    } catch (err) {
-      throw brokerFailure('the equity quote read', err);
+    const quotes = await this.latestStockQuotes(unique);
+    for (const ticker of unique) {
+      const quote = quotes[ticker];
+      const ask = positiveNumber(quote?.ap);
+      const bid = positiveNumber(quote?.bp);
+      marks.set(ticker, midPrice(bid, ask));
     }
     return marks;
   }
@@ -334,12 +378,10 @@ function assertPlaceable(order: OrderRequest): void {
   }
 }
 
-function optionMarkFromSnapshot(snapshot: unknown): number | null {
-  if (typeof snapshot !== 'object' || snapshot === null) return null;
-  const latestTrade = (snapshot as { latestTrade?: { p?: number } }).latestTrade;
-  const trade = positiveNumber(latestTrade?.p);
+function optionMarkFromSnapshot(snapshot: AlpacaOptionSnapshot | undefined): number | null {
+  const trade = positiveNumber(snapshot?.latestTrade?.p);
   if (trade !== null) return trade;
-  const latestQuote = (snapshot as { latestQuote?: { ap?: number; bp?: number } }).latestQuote;
+  const latestQuote = snapshot?.latestQuote;
   return midPrice(positiveNumber(latestQuote?.bp), positiveNumber(latestQuote?.ap));
 }
 

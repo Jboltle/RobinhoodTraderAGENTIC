@@ -24,7 +24,6 @@ import {
   type TradeExecutionMode,
 } from '../shared/types.js';
 import { registerAuth, requireAccount, requireUser } from './auth.js';
-import { BrokerUnavailableError } from './broker/errors.js';
 import { optionOnly } from './broker/instrument.js';
 import { cancelStops } from './stops.js';
 import {
@@ -38,8 +37,8 @@ import type { ApprovalOutcome, AuthUser, StoredCallout, TraderDb, UnusableAccoun
 import type { TraderEvents } from './events.js';
 import { stillHeld, type OpenOptionLot } from './lots.js';
 import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
-import { NoQuoteError, submitOrder, tradeFailure } from './pipeline/execute.js';
-import { summarize } from './pipeline/summarize.js';
+import { CapitalConstraintError, submitOrder, tradeFailure } from './pipeline/execute.js';
+import { summarize, summarizeApprovalChanges } from './pipeline/summarize.js';
 import { UNPRICED_BUYS_OFF } from './pipeline/riskFilter.js';
 import { needsFreshQuote, requoteHeldBuy } from './pipeline/unpricedBuy.js';
 import {
@@ -949,22 +948,23 @@ async function approveUnpricedBuy(
       approvedAt,
     });
 
-  const settings = await deps.db.getSettings(accountId);
-  if (!settings.buyUnpricedCallouts) {
-    return applyApproval(deps, accountId, messageId, pending, {
-      kind: 'risk_rejected',
-      ...UNPRICED_BUYS_OFF,
-      order: held,
-      approvedAt,
-    });
-  }
-
+  // Nothing has been sent until submitOrder below, so whatever goes wrong here
+  // leaves the trade waiting, unless the user's own money or settings refuse it.
   let requoted: SubmittedOrder;
   try {
+    const settings = await deps.db.getSettings(accountId);
+    if (!settings.buyUnpricedCallouts) {
+      return await applyApproval(deps, accountId, messageId, pending, {
+        kind: 'risk_rejected',
+        ...UNPRICED_BUYS_OFF,
+        order: held,
+        approvedAt,
+      });
+    }
     requoted = await requoteHeldBuy(held, settings, broker);
   } catch (err) {
-    const couldNotQuote = err instanceof NoQuoteError || err instanceof BrokerUnavailableError;
-    return couldNotQuote ? { stillPending: `${errorText(err)}. ${APPROVE_AGAIN}` } : fail(err);
+    if (err instanceof CapitalConstraintError) return fail(err);
+    return { stillPending: `${errorText(err)}. ${APPROVE_AGAIN}` };
   }
 
   // From here the broker may have the order, so a failure ends the trade:
@@ -973,14 +973,10 @@ async function approveUnpricedBuy(
   try {
     const placed = await submitOrder(requoted, broker);
     const order = { ...requoted, orderId: placed.orderId, status: placed.status ?? 'submitted' };
-    const cut =
-      order.quantity < held.quantity
-        ? ` Quantity cut from ${held.quantity} to ${order.quantity} to stay within your size limits at the new price.`
-        : '';
     outcome = {
       kind: 'submitted',
       code: null,
-      reason: `Approved — ${summarize(order, null)}${cut}`,
+      reason: `Approved — ${summarize(order, null)}${summarizeApprovalChanges(held, order)}`,
       order,
       approvedAt,
     };

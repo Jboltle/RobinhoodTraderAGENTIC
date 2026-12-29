@@ -7,7 +7,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Decision, SubmittedOrder } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { BrokerUnavailableError } from '../broker/errors.js';
+import type { BuyQuote } from '../broker/types.js';
 import { fakeTokens, firstAccountId } from './fakeDb.js';
+import { BROKER_READ_TIMEOUT_MS } from '../pipeline/unpricedBuy.js';
 import { makeHarness, placedOrders, type BrokerStubOptions, type Harness } from './harness.js';
 
 const USER = { id: 'user-1', email: 'user@example.com' };
@@ -114,7 +116,7 @@ describe('approving a held unpriced buy', () => {
     const { decision, stored, placed, fake } = await approve(order, { optionMark: 0.8 });
 
     expect(placed).toEqual([]);
-    expect(fake.getMark).not.toHaveBeenCalled();
+    expect(fake.getBuyQuote).not.toHaveBeenCalled();
     expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'no_stated_price' });
     expect(stored.reason).toMatch(/states no price.*off in your settings/);
   });
@@ -125,13 +127,52 @@ describe('approving a held unpriced buy', () => {
 
     expect(placed).toMatchObject([{ limitPrice: 4.2, quantity: 1 }]);
     expect(stored.order?.quantity).toBe(1);
-    expect(stored.reason).toMatch(/from 2 to 1/);
+    expect(stored.reason).toMatch(/quantity cut from 2 to 1/);
+  });
+
+  it.each([
+    // The $125 a lotto was given buys one contract at $84; Full would have allowed eleven.
+    { name: 'a lotto', order: { ...HELD_OPTION, quantity: 11, limitPrice: 0.11, budgetUsd: 125 }, broker: { optionMark: 0.8 }, bought: 1 },
+    { name: 'stock', order: { ...HELD_STOCK, quantity: 47, limitPrice: 10.5, budgetUsd: 500 }, broker: { equityMark: 40 }, bought: 11 },
+    { name: 'a row held before budgets were stored', order: { ...HELD_OPTION, quantity: 11, limitPrice: 0.11 }, broker: { optionMark: 0.8 }, bought: 11 },
+  ])('keeps to the budget the trade was given: $name', async ({ order, broker, bought }) => {
+    const { placed } = await approve(order, { ...broker, buyingPowerUsd: 50_000 });
+
+    expect(placed).toMatchObject([{ quantity: bought }]);
+  });
+
+  it('keeps to Full when that is below the budget the trade was given', async () => {
+    // Full is 2% of the $5,000 left: one contract at $0.84.
+    const { placed } = await approve({ ...HELD_OPTION, budgetUsd: 1_000 }, { optionMark: 0.8, buyingPowerUsd: 5_000 });
+
+    expect(placed).toMatchObject([{ quantity: 1 }]);
+  });
+
+  it.each([
+    { name: 'the price', order: HELD_OPTION, optionMark: 0.8, says: /limit changed from \$1\.05 to \$0\.84/ },
+    { name: 'a row held at market', order: HELD_AT_MARKET, optionMark: 0.8, says: /limit changed from market to \$0\.84/ },
+    {
+      name: 'both',
+      order: HELD_OPTION,
+      optionMark: 4,
+      says: /limit changed from \$1\.05 to \$4\.20, quantity cut from 2 to 1/,
+    },
+  ])('says on the receipt what changed from the trade the user saw: $name', async ({ order, optionMark, says }) => {
+    const { stored } = await approve(order, { optionMark });
+
+    expect(stored.reason).toMatch(says);
+  });
+
+  it('says nothing changed on the receipt when nothing did', async () => {
+    const { stored } = await approve(HELD_OPTION, { optionMark: 1, buyingPowerUsd: 50_000 });
+
+    expect(stored.reason).not.toMatch(/changed|cut/);
   });
 
   it('never buys more than was approved when the price has fallen', async () => {
     const { placed } = await approve(HELD_OPTION, { optionMark: 0.1 });
 
-    expect(placed).toMatchObject([{ limitPrice: 0.11, quantity: 2 }]);
+    expect(placed).toMatchObject([{ limitPrice: 0.1, quantity: 2 }]);
   });
 
   it.each([
@@ -173,12 +214,56 @@ describe('approving a held unpriced buy', () => {
     expect(await harness.db.listDecisions(ACCOUNT_ID, 10)).toEqual([before]);
   });
 
+  it('stays pending when no price step fits under the slippage limit', async () => {
+    hold(HELD_OPTION, { optionMark: 0.145 });
+    harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: true, slippagePct: 2 });
+
+    const response = await post();
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ code: 'still_pending' });
+    expect((response.json() as { error: string }).error).toMatch(/live price is \$0\.145.*approve it again/);
+    expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).not.toHaveBeenCalled();
+  });
+
+  it.each(['account', 'settings'] as const)('stays pending when the %s read fails, and buys once it works', async (read) => {
+    hold(HELD_OPTION, { optionMark: 1 });
+    const broker = harness.fakeBroker(ACCOUNT_ID);
+    if (read === 'account') broker.getAccount.mockRejectedValueOnce(new Error('connection reset'));
+    else vi.spyOn(harness.db, 'getSettings').mockRejectedValueOnce(new Error('connection reset'));
+
+    const failed = await post();
+    expect(failed.statusCode).toBe(409);
+    expect(failed.json()).toMatchObject({ code: 'still_pending' });
+    expect((failed.json() as { error: string }).error).toMatch(/connection reset.*approve it again/);
+    expect(broker.placeOrder).not.toHaveBeenCalled();
+
+    expect((await post()).statusCode).toBe(200);
+    expect(broker.placeOrder).toHaveBeenCalledOnce();
+  });
+
+  it.each(['getAccount', 'getBuyQuote'] as const)('stays pending, and can be rejected, when %s never answers', async (read) => {
+    hold(HELD_OPTION, {});
+    harness.fakeBroker(ACCOUNT_ID)[read].mockImplementation(() => new Promise<never>(() => {}));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const approving = post();
+      await vi.waitFor(() => expect(harness.fakeBroker(ACCOUNT_ID)[read]).toHaveBeenCalled());
+      await vi.advanceTimersByTimeAsync(BROKER_READ_TIMEOUT_MS);
+
+      expect((await approving).json()).toMatchObject({ code: 'still_pending' });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await post('reject')).statusCode).toBe(200);
+  });
+
   it('can be approved again once the quote is back', async () => {
     hold(HELD_OPTION, { optionMark: null });
     const broker = harness.fakeBroker(ACCOUNT_ID);
     expect((await post()).statusCode).toBe(409);
 
-    broker.getMark.mockResolvedValue(0.8);
+    broker.getBuyQuote.mockResolvedValue({ price: 0.8, minTicks: null });
     expect((await post()).statusCode).toBe(200);
 
     expect(placedOrders(broker, 'option')).toMatchObject([{ type: 'limit', limitPrice: 0.84, quantity: 2 }]);
@@ -206,16 +291,16 @@ describe('approving a held unpriced buy', () => {
   it('refuses a second approve or a reject while the new quote is being read', async () => {
     hold(HELD_OPTION, {});
     const broker = harness.fakeBroker(ACCOUNT_ID);
-    let answerQuote = (_quote: number): void => {};
-    broker.getMark.mockImplementation(
+    let answerQuote = (_quote: BuyQuote): void => {};
+    broker.getBuyQuote.mockImplementation(
       () => new Promise((resolve) => { answerQuote = resolve; })
     );
 
     const first = post();
-    await vi.waitFor(() => expect(broker.getMark).toHaveBeenCalled());
+    await vi.waitFor(() => expect(broker.getBuyQuote).toHaveBeenCalled());
     expect((await post()).statusCode).toBe(409);
     expect((await post('reject')).statusCode).toBe(409);
-    answerQuote(1);
+    answerQuote({ price: 1, minTicks: null });
 
     expect((await first).statusCode).toBe(200);
     expect(placedOrders(broker, 'option')).toHaveLength(1);
@@ -231,7 +316,7 @@ describe('approving anything else is unchanged', () => {
     const { fake, placed } = await approve(priced, { optionMark: 4 });
 
     expect(placed).toMatchObject([{ type: 'limit', limitPrice: 1.05, quantity: 2 }]);
-    expect(fake.getMark).not.toHaveBeenCalled();
+    expect(fake.getBuyQuote).not.toHaveBeenCalled();
     expect(fake.getAccount).not.toHaveBeenCalled();
   });
 
@@ -240,6 +325,6 @@ describe('approving anything else is unchanged', () => {
     const { fake, placed } = await approve({ ...HELD_AT_MARKET, side: 'sell' }, { optionMark: null, buyingPowerUsd: 0 });
 
     expect(placed).toMatchObject([{ side: 'sell', type: 'market', quantity: 2 }]);
-    expect(fake.getMark).not.toHaveBeenCalled();
+    expect(fake.getBuyQuote).not.toHaveBeenCalled();
   });
 });

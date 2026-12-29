@@ -90,6 +90,17 @@ const EQUITY_LIMIT_MIN_QUOTE_FRACTION = 0.2;
 
 const SHARES_PER_CONTRACT = 100;
 
+/**
+ * What the trade may cost: its size percentage of buying power, or a stock
+ * callout's own dollar amount when that is smaller.
+ */
+export function tradeBudgetUsd(risk: RiskAllow, callout: Callout, buyingPower: number): number {
+  const allocated = (buyingPower * risk.portfolioPct) / 100;
+  return risk.assetType !== 'option' && callout.sizeHint?.kind === 'usd'
+    ? Math.min(callout.sizeHint.value, allocated)
+    : allocated;
+}
+
 /** Resolve the share count for an equity order. Read-only broker calls. */
 export async function sizeEquityOrder(
   symbol: string,
@@ -135,28 +146,22 @@ export async function sizeEquityOrder(
   if (risk.quantityHint !== null) {
     quantity = risk.quantityHint;
   } else {
-    const maxNotional = buyingPower * risk.portfolioPct / 100;
-    const targetNotional =
-      callout.sizeHint?.kind === 'usd'
-        ? Math.min(callout.sizeHint.value, maxNotional)
-        : maxNotional;
-    quantity = Math.floor(targetNotional / price);
+    quantity = Math.floor(tradeBudgetUsd(risk, callout, buyingPower) / price);
   }
 
   requireOneShare(symbol, quantity, price, buyingPower);
   return quantity;
 }
 
-/** Cut a share count to `maxPct` of buying power. Throws when not even one share fits. */
+/** Cut a share count to what `maxUsd` buys. Throws when not even one share fits. */
 export function capShares(
   symbol: string,
   shares: number,
   price: number,
   buyingPower: number,
-  maxPct: number
+  maxUsd: number
 ): number {
-  const affordable = Math.floor((buyingPower * maxPct) / 100 / price);
-  const capped = Math.min(shares, affordable);
+  const capped = Math.min(shares, Math.floor(maxUsd / price));
   requireOneShare(symbol, capped, price, buyingPower);
   return capped;
 }
@@ -173,8 +178,9 @@ function requireOneShare(symbol: string, shares: number, price: number, buyingPo
 type ContractCaps = Pick<ResolvedTradeSettings, 'maxSingleContractPct' | 'optionsFullPct'>;
 
 /**
- * Cut a contract count to the options ceiling (optionsFullPct), wherever the
- * count came from. Throws when one contract alone breaks the single-contract
+ * Cut a contract count to the options ceiling (optionsFullPct) and to
+ * `budgetUsd` when that is lower, wherever the count came from. Either one still
+ * allows a single contract. Throws when one contract alone breaks the single-contract
  * cap: that prevents tiny but over-weighted positions (e.g. a $3 premium on a
  * $5,000 account = 6% per contract).
  */
@@ -183,7 +189,8 @@ export function capContracts(
   contracts: number,
   premium: number,
   buyingPower: number,
-  caps: ContractCaps
+  caps: ContractCaps,
+  budgetUsd = Infinity
 ): number {
   const contractCost = premium * SHARES_PER_CONTRACT;
   const singleContractPct = (contractCost / buyingPower) * 100;
@@ -195,11 +202,12 @@ export function capContracts(
     );
   }
 
-  const hardMax = Math.max(1, Math.floor(buyingPower * caps.optionsFullPct / 100 / contractCost));
+  const maxUsd = Math.min(budgetUsd, (buyingPower * caps.optionsFullPct) / 100);
+  const hardMax = Math.max(1, Math.floor(maxUsd / contractCost));
   if (contracts <= hardMax) return contracts;
   log.warn('capping contracts to hard max', {
     symbol, requested: contracts, capped: hardMax,
-    hardMaxPct: `${caps.optionsFullPct}%`,
+    maxUsd: `$${maxUsd.toFixed(2)}`,
   });
   return hardMax;
 }
@@ -337,6 +345,9 @@ async function sizeOptionExit(
  * the write.
  */
 export async function submitOrder(order: SubmittedOrder, broker: Broker): Promise<PlacedOrder> {
+  if (order.side === 'buy' && (order.orderType !== 'limit' || order.limitPrice === null)) {
+    throw new Error(`refusing to buy ${order.symbol} with no limit price: a buy never goes out at market`);
+  }
   return broker.placeOrder({
     instrument: instrumentOf(order),
     side: order.side,

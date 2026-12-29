@@ -103,6 +103,7 @@ function flagRefusedLogin(broker: Broker, account: AccountRow, mark: MarkNeedsRe
   return {
     getAccount: () => watch(() => broker.getAccount()),
     getMark: (instrument) => watch(() => broker.getMark(instrument)),
+    getBuyQuote: (instrument) => watch(() => broker.getBuyQuote(instrument)),
     confirmInstrument: (instrument) => watch(() => broker.confirmInstrument(instrument)),
     getPositions: (kind) => watch(() => broker.getPositions(kind)),
     getOrders: (orderId) => watch(() => broker.getOrders(orderId)),

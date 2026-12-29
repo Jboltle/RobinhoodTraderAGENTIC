@@ -37,6 +37,7 @@ import {
   CapitalConstraintError,
   brokerErrorCode,
   capShares,
+  tradeBudgetUsd,
   sizeEquityOrder,
   sizeOptionsOrder,
   submitOrder,
@@ -704,6 +705,7 @@ export async function runForAccount(
         : null;
     const priced: RiskAllow =
       quotedLimit === null ? risk : { ...risk, orderType: 'limit', limitPrice: quotedLimit };
+    const budgetUsd = tradeBudgetUsd(risk, callout, buyingPower);
     const requested =
       priced.assetType === 'option'
         ? await sizeOptionsOrder(
@@ -718,7 +720,7 @@ export async function runForAccount(
         : await sizeEquityOrder(symbol, side, priced, callout, buyingPower, broker);
     const quantity =
       quotedLimit !== null && risk.assetType !== 'option'
-        ? capShares(symbol, requested, quotedLimit, buyingPower, risk.portfolioPct)
+        ? capShares(symbol, requested, quotedLimit, buyingPower, budgetUsd)
         : requested;
     const links = sellLots?.kind === 'sized' ? allocateFifo(sellLots.lots, quantity) : undefined;
 
@@ -734,7 +736,7 @@ export async function runForAccount(
       orderId: null,
       status: null,
       ...(links && links.length > 0 ? { lots: links } : {}),
-      ...(quotedLimit === null ? {} : { limitFromQuote: true }),
+      ...(quotedLimit === null ? {} : { limitFromQuote: true, budgetUsd }),
     };
 
     // Approval is the last gate: everything above has already passed, and the

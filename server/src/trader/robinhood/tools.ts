@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { createLogger } from '../../shared/logger.js';
 import type { OptionContract, OptionType, OrderSide } from '../../shared/types.js';
 import { BrokerUnavailableError, SymbolNotFoundError } from '../broker/errors.js';
-import { roundPremiumToTick } from '../broker/instrument.js';
+import { STOCK_MIN_TICKS, roundPremiumToTick } from '../broker/instrument.js';
+import { livePrice } from '../broker/liveQuote.js';
+import type { BuyQuote } from '../broker/types.js';
 import type { RobinhoodMcpClient } from './mcpClient.js';
 import { McpToolError, assertTokenForTrade } from './mcpClient.js';
 import type {
@@ -102,6 +104,24 @@ export class RobinhoodTools {
     } catch {
       return null;
     }
+  }
+
+  /** A live stock price, or null. Unlike getQuote, never a last trade or a previous close. */
+  async getStockBuyQuote(symbol: string): Promise<BuyQuote | null> {
+    const price = await this.callTool(TOOL_NAMES.quote, { symbols: [symbol] }, parseLivePrice);
+    return price === null ? null : { price, minTicks: STOCK_MIN_TICKS };
+  }
+
+  /** A live premium with the contract's own price steps, or null. Unlike getOptionsMarkPrice, a failure rejects. */
+  async getOptionBuyQuote(
+    symbol: string,
+    optionType: OptionType,
+    strike: number,
+    expiration: string
+  ): Promise<BuyQuote | null> {
+    const { optionId, minTicks } = await this.resolveOptionInstrument(symbol, optionType, strike, expiration);
+    const price = await this.callTool(TOOL_NAMES.optionsQuote, { instrument_ids: [optionId] }, parseLivePrice);
+    return price === null ? null : { price, minTicks };
   }
 
   async getBuyingPower(): Promise<BuyingPowerResult> {
@@ -494,6 +514,16 @@ function parseOptionsQuote(result: CallToolResult): OptionsQuoteResult {
     throw new Error(`could not parse options mark price: ${extractText(result).slice(0, 200)}`);
   }
   return { markPrice, raw: data ?? result };
+}
+
+function parseLivePrice(result: CallToolResult): number | null {
+  const data = structuredOrJson(result);
+  return livePrice({
+    bid: deepFindNumber(data, ['bid_price', 'bid']),
+    ask: deepFindNumber(data, ['ask_price', 'ask']),
+    mark: deepFindNumber(data, ['mark_price', 'mark', 'mid_price']),
+    quotedAt: deepFindString(data, ['updated_at']),
+  });
 }
 
 function parseQuote(result: CallToolResult): QuoteResult {
