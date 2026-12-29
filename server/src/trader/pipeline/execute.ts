@@ -91,12 +91,12 @@ const EQUITY_LIMIT_MIN_QUOTE_FRACTION = 0.2;
 const SHARES_PER_CONTRACT = 100;
 
 /**
- * What the trade may cost: its size percentage of buying power, or a stock
- * callout's own dollar amount when that is smaller.
+ * What the trade comes to: its size percentage of buying power, or for a stock
+ * exit the Caller's stated dollar amount when that is smaller.
  */
 export function tradeBudgetUsd(risk: RiskAllow, callout: Callout, buyingPower: number): number {
   const allocated = (buyingPower * risk.portfolioPct) / 100;
-  return risk.assetType !== 'option' && callout.sizeHint?.kind === 'usd'
+  return callout.action === 'sell' && callout.sizeHint?.kind === 'usd'
     ? Math.min(callout.sizeHint.value, allocated)
     : allocated;
 }
@@ -179,7 +179,7 @@ type ContractCaps = Pick<ResolvedTradeSettings, 'maxSingleContractPct' | 'option
 
 /**
  * Cut a contract count to the options ceiling (optionsFullPct) and to
- * `budgetUsd` when that is lower, wherever the count came from. Either one still
+ * `budgetUsd` when that is lower. Either one still
  * allows a single contract. Throws when one contract alone breaks the single-contract
  * cap: that prevents tiny but over-weighted positions (e.g. a $3 premium on a
  * $5,000 account = 6% per contract).
@@ -251,7 +251,7 @@ export async function sizeOptionsOrder(
 
   const contracts = capContracts(
     symbol,
-    risk.quantityHint ?? budgetedContracts(symbol, option, risk, buyingPower, contractCost),
+    budgetedContracts(symbol, option, risk, buyingPower, contractCost),
     premium,
     buyingPower,
     risk

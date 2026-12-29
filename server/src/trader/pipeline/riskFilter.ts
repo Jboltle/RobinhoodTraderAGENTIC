@@ -44,19 +44,11 @@ function resolveSize(
   const isOption = callout.assetType === 'option';
   const ceilingPct = sizePct('full', isOption, settings);
 
-  // Explicit share / contract count bypasses percentage sizing entirely.
-  if (callout.sizeHint?.kind === 'shares') {
-    return { portfolioPct: ceilingPct, quantityHint: Math.floor(callout.sizeHint.value) };
-  }
-  if (callout.sizeHint?.kind === 'contracts') {
-    return { portfolioPct: ceilingPct, quantityHint: Math.floor(callout.sizeHint.value) };
-  }
-
-  // Explicit USD amount: honour it up to the ceiling (pipeline enforces it).
-  // We still return portfolioPct = ceilingPct so the pipeline knows the limit.
-  // The pipeline reads callout.sizeHint.kind === 'usd' and uses min(usdAmt, notional_from_ceiling).
-  if (callout.sizeHint?.kind === 'usd') {
-    return { portfolioPct: ceilingPct, quantityHint: null };
+  // Exits only. A number the Caller states on an entry fits their account, not
+  // this user's, so an entry is sized from the user's own settings alone.
+  if (callout.action === 'sell' && callout.sizeHint) {
+    const isUnitCount = callout.sizeHint.kind !== 'usd';
+    return { portfolioPct: ceilingPct, quantityHint: isUnitCount ? Math.floor(callout.sizeHint.value) : null };
   }
 
   // A lotto has its own size. The label outranks any size word riding along

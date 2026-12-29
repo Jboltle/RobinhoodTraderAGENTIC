@@ -36,7 +36,6 @@ import { REVIEW_MIN } from './decide.js';
 import {
   CapitalConstraintError,
   brokerErrorCode,
-  capShares,
   tradeBudgetUsd,
   sizeEquityOrder,
   sizeOptionsOrder,
@@ -705,8 +704,7 @@ export async function runForAccount(
         : null;
     const priced: RiskAllow =
       quotedLimit === null ? risk : { ...risk, orderType: 'limit', limitPrice: quotedLimit };
-    const budgetUsd = tradeBudgetUsd(risk, callout, buyingPower);
-    const requested =
+    const quantity =
       priced.assetType === 'option'
         ? await sizeOptionsOrder(
             symbol,
@@ -718,10 +716,6 @@ export async function runForAccount(
             sellLots?.kind === 'sized' ? sellLots.held : undefined
           )
         : await sizeEquityOrder(symbol, side, priced, callout, buyingPower, broker);
-    const quantity =
-      quotedLimit !== null && risk.assetType !== 'option'
-        ? capShares(symbol, requested, quotedLimit, buyingPower, budgetUsd)
-        : requested;
     const links = sellLots?.kind === 'sized' ? allocateFifo(sellLots.lots, quantity) : undefined;
 
     const pricedLimit = side === 'sell' && callout.limitPrice !== null;
@@ -736,7 +730,7 @@ export async function runForAccount(
       orderId: null,
       status: null,
       ...(links && links.length > 0 ? { lots: links } : {}),
-      ...(quotedLimit === null ? {} : { limitFromQuote: true, budgetUsd }),
+      ...(quotedLimit === null ? {} : { limitFromQuote: true, budgetUsd: tradeBudgetUsd(risk, callout, buyingPower) }),
     };
 
     // Approval is the last gate: everything above has already passed, and the

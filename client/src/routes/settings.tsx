@@ -303,9 +303,10 @@ function SettingsForm({
           that says <em>medium size</em> deploys{' '}
           {Math.min(form.equityMediumPct ?? 0, form.equityFullPct ?? 0)}% of it.
           A callout with no size word uses Medium for stock and Small for
-          options; one the Caller labels a lotto uses Lotto. Full is the
-          ceiling nothing gets past: a callout asking for $5,000 is trimmed to
-          it, and so is a Small, Medium or Lotto you set above it.
+          options; one the Caller labels a lotto uses Lotto. A share count,
+          contract count or dollar amount the Caller states on a buy is
+          ignored. Full is the ceiling: a Small, Medium or Lotto you set above
+          it is trimmed to it.
         </p>
 
         <SizingPreview form={form} accountLabel={account?.label ?? UNNAMED_ACCOUNT} />

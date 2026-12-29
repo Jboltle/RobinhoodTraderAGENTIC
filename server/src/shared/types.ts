@@ -141,6 +141,7 @@ export const CalloutSchema = z
     isLotto: z.boolean().optional(),
     /** For options this is the per-contract premium, NOT the strike. */
     limitPrice: z.number().positive().nullable(),
+    /** The number the Caller stated. It sizes exits; an entry ignores it. */
     sizeHint: z
       .object({
         kind: z.enum(SIZE_HINT_KINDS),
@@ -348,8 +349,8 @@ export type RiskCheck =
        */
       readonly portfolioPct: number;
       /**
-       * Explicit unit count (shares for equity, contracts for options) when the
-       * message provided one directly. When set, percentage sizing is bypassed.
+       * Exits only: the unit count (shares for equity, contracts for options)
+       * the message stated. Always null for an entry.
        */
       readonly quantityHint: number | null;
       readonly limitPrice: number | null;
