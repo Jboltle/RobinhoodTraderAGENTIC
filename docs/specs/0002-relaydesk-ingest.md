@@ -269,7 +269,8 @@ What happens after a crash or an error depends on how far the row got:
 - **A timeout while sending counts as "answer unknown", not as a failure.** A crash between recording and sending can therefore lose one order, which the user is told about. That is the price of never sending two.
 - **An order with an unknown answer counts as working** until it is settled. Today's code reads a trade without a broker order id as never sent; that has to change.
 - **The adapters need work first.** Both must accept a stored order id, and neither does today. Alpaca orders carry no id of ours. Robinhood orders carry a random one that is created inside the call and lost with the process. Alpaca can look an order up by our id. Robinhood's adapter can't, so there the order is matched by contract, side, quantity and time. If more than one order fits, it goes to review. [Broker behavior](#broker-behavior) has the details.
-- **"This id was already used" means the order arrived.** Robinhood's adapter retries by itself with the same id, then reports the refusal as a failure. In October that recorded 12 filled orders as failed.
+- **An adapter sends an order once per call, buys included.** Robinhood's `withRetry` resends after almost any error, up to three times, and reports only the last one. A first send that timed out but arrived can then be hidden behind a later refusal, and the order looks as if it never existed. If an adapter does resend, it must answer "unknown" when any attempt had an unknown answer. An answer it can't read is also "unknown".
+- **"This id was already used" means the order arrived.** Today Robinhood's adapter reports it as a failure. In October that recorded 12 filled orders as failed.
 - **An exit that follows a buy with an unknown answer goes to review with it**, because we cannot say what there is to sell.
 - **Every broker call has a timeout**, so a hung broker blocks its own account only, and only briefly.
 
@@ -339,7 +340,7 @@ Max Loss waits for none of this. It runs in a check of its own, and can take ove
 1. It does not wait in the account's queue behind other work.
 2. It cancels the account's own unfilled limit sales of that purchase, and waits **at most 5 seconds** for them to end. A market sale already working is left to finish.
 3. It then sells what is free, whatever became of the cancels.
-4. It tries to save its record first, waiting only briefly for a lock. If that fails, it saves without the purchase links. **If that fails too, it sells anyway**, logs an error, alerts the operator and saves the record as soon as it can.
+4. It tries to save its record first, waiting only briefly for a lock. If that fails, it saves without the purchase links. **If the database can't answer at all, it sells anyway**, logs an error, alerts the operator and saves the record as soon as it can. A refusal because the `system_key` already exists is an answer: [another trader is making this sale](#never-selling-twice).
 
 **What is free** is the smaller of two numbers, both from the broker: what is still open of the purchase, and the account's position less everything its working sales could still sell. Open orders are read before the position. A fill between the two reads can then only make it sell too few, and the next check sells the rest.
 
@@ -362,8 +363,11 @@ An order that timed out may exist at the broker before it can be seen there. So 
 1. **Each sale has one id, which can be worked out again without our database.** Its `system_key` is `max-loss:<purchase id>:<trading day in New York>:<number>`, with the contract in place of the purchase id when there is no recorded purchase. The order id is a UUID v5 made from the account id and that key. Numbers start at 1 each day. Max Loss orders are day orders, so none lasts into the next day.
 2. **After an unknown answer, a retry uses the same id.** It never sells more than the first attempt, and is cut to what is free now. If nothing is held any more, there is no retry.
 3. **"Already used" means the first order arrived.** Max Loss follows that order and does not send another.
-4. **The next number is used only when the broker shows the last order ended** with contracts still held, or clearly refused the first attempt. A retry refused for any other reason proves nothing, because the first order may be what holds the contracts.
+4. **The next number is used only when the broker shows the last order ended** with contracts still held, or clearly refused the first attempt. A refusal counts only if no attempt with that id had an unknown answer. A retry refused for any other reason proves nothing, because the first order may be what holds the contracts.
 5. **Every sale is marked as closing a position**, so that the broker refuses it instead of opening a short one. Robinhood's adapter does this for options. Alpaca's has to start sending `position_intent: sell_to_close`.
+
+6. **If the `system_key` already exists, another trader is making that sale.** Two can overlap during a redeploy. This one reads the row and follows its order instead of sending. If that order's answer is unknown, or the other trader stopped before sending, rule 2 applies: the same id, never a new one.
+7. **If the insert only waits** because the other trader is saving that key, it reads the row again once the short wait is over. If there is still no answer, that counts as "the database can't answer". The order then carries the same id as the other trader's, so a broker that refuses used ids takes only one of them.
 
 How soon the retry goes out depends on the broker:
 
@@ -373,7 +377,9 @@ How soon the retry goes out depends on the broker:
 | Is not proven to | Wait 30 seconds. Retry only after two good reads, at least 10 seconds apart, show no such order and an unchanged position. |
 | Is not proven to, and can't list its orders | No automatic retry. The user and the operator are alerted at once. That kind of asset [can't trade live](#go-live-gate) at that broker. |
 
-**Every broker counts as "not proven" until its [test](#broker-tests-before-live-orders) passes.** Either way Max Loss still gets out if the first order never arrived. Without proof, one risk remains: an order that shows up after more than 30 seconds could still sell a second time. Marking the sale as closing should keep that within what the account holds, but it could take contracts from another purchase.
+**Every broker counts as "not proven" until its [test](#broker-tests-before-live-orders) passes.** Either way Max Loss still gets out if the first order never arrived.
+
+**The risk that remains:** at a broker not proven to refuse used ids, an order that first shows up after the wait can still sell twice. No rule here removes that. Marking the sale as closing should keep it within what the account holds, but it could sell contracts of another purchase.
 
 **If the record could not be saved**, the same rules hold:
 
@@ -461,6 +467,7 @@ These could not be confirmed from code or docs. Alpaca's run on a paper account.
 | Test | Alpaca paper | Robinhood live | If it fails |
 | --- | --- | --- | --- |
 | Send a used id again: while the order works, after it filled, was cancelled and was refused, an hour later, and with a smaller quantity | Options, stock | Options, stock | The broker stays "not proven": Max Loss waits 30 seconds before a retry. With no list of orders either, that asset can't trade live. |
+| Send the same id twice at the same moment, from two connections | Options, stock | Options, stock | The broker stays "not proven": two traders that overlap could both sell |
 | Send a used id again with another order type: a limit sale, then a market sale | Options, stock | Options | The broker stays "not proven" |
 | Cut the connection during a send, then time how long the order takes to show up | Options, stock | Options, stock | Raise the 30 seconds above the longest time seen |
 | Time how long the position takes to change after a fill | Options, stock | Options, stock | The same |
@@ -489,8 +496,9 @@ The tests run in regular hours, one at a time, from a script that never retries 
 | 8 | Sell while our own buy of that contract works | Buy 1 at $0.01, then sell 1 left from test 5 | $1 |
 | 9 | Sell more than the account holds, and more than is free | Hold exactly 1, buying it at up to $0.05 if none is left. Sell 2 with a limit far above the market. Then sell 1 with such a limit, and 1 more. Each is cancelled at once if accepted. | $5 if refused, as expected. If one were accepted, filled and could not be bought back: another **$500**, the strike times 100. Testing stops there. |
 | 10 | Look for our `ref_id` in the order list | No order; uses those above | $0 |
+| 11 | Same id twice at the same moment, from two connections | Buy 1 at $0.01, sent twice | $2 |
 
-**Together they can cost at most $70.50, plus about $0.10 in [fees](https://robinhood.com/us/en/support/articles/trading-fees-on-robinhood/) for each contract bought and sold.** Only an accepted oversell in test 9 could cost more. If Robinhood refuses the duplicates and the $0.01 orders don't fill, at most $45 is spent on contracts, and what they sell for comes back.
+**Together they can cost at most $72.50, plus about $0.10 in [fees](https://robinhood.com/us/en/support/articles/trading-fees-on-robinhood/) for each contract bought and sold.** Only an accepted oversell in test 9 could cost more. If Robinhood refuses the duplicates and the $0.01 orders don't fill, at most $45 is spent on contracts, and what they sell for comes back.
 
 **Robinhood stock** needs its own tests before the trader sends any stock order there, Max Loss included. Until then Max Loss does not cover stock held at Robinhood, and the dashboard has to say so. The adapter must first be able to list and cancel stock orders. These use one whole share of a stock at $5 or less, in an account **without margin**, because Robinhood [allows short sales only with margin](https://robinhood.com/us/en/support/articles/short-selling/):
 
@@ -502,8 +510,9 @@ The tests run in regular hours, one at a time, from a script that never retries 
 | 4 | Cut the connection during a send, and time when the order shows up | Buy 1 at half the price, 5 runs | $12.50 |
 | 5 | Same id after a fill, and time when the position changes | Buy 1 at the ask, sent twice | $10 |
 | 6 | Sell more than the account holds, and more than is free | Holding 1: sell 2 at twice the price. Then sell 1 at that price, and 1 more. | Nothing if refused, as expected. A short sale that went through would have **no fixed maximum**, so this never runs in a margin account. |
+| 7 | Same id twice at the same moment, from two connections | Buy 1 at half the price, sent twice | $5 |
 
-Tests 1 to 5 can cost at most $45.01.
+Without test 6 they can cost at most $50.01.
 
 ## Testing Decisions
 
@@ -527,6 +536,8 @@ Tests 1 to 5 can cost at most $45.01.
 - **Max Loss against the others**: with a target resting, a market sale working, and a stop's sale timed out, it always gets out. The timed-out sale is closed once, whether or not it had arrived.
 - **Max Loss seam**: with a lock held, with the links refused and with the database down, it still sells, logs the missing record and saves it later. With its own sale refusing to cancel, it sells the free contracts within 5 seconds and the rest once they are free.
 - **Max Loss retry**: the first order times out and is invisible, then arrives late, never arrives, or fills. Run each against a fake broker that refuses used ids and one that doesn't, with and without a restart, and with and without a saved record. The position is closed when the first order never arrived, and never sold beyond what the account holds.
+- **Two traders at once**: both see the same Max Loss breach. One order goes out, and the trader whose save is refused follows it. Repeat with the first one killed before sending, after sending, and while its save is still open, and with the database down for both.
+- **Hidden first send**: the first attempt times out but arrives, and a second is refused for another reason. The adapter reports "unknown", for a buy and for a sale, and Max Loss does not use a new id.
 - **Isolation seam**: one account's broker never answers. The other accounts submit within the target, on this event and on the next one.
 - **Unknown answer**: the broker accepts an order but the response is lost. It is found by its id and recorded, not sent again.
 - **Late seam**: a late buy never reaches the broker. A late exit becomes a waiting sale for holders, including on an `immediate` account, one that unfollowed and one whose broker is disconnected. An exit that ages past two minutes while retrying does the same. Approving after a partial close sells only what remains.
