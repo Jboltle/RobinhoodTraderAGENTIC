@@ -192,7 +192,7 @@ function printCardCheck(): void {
 
 // ---- Contracts without an earlier captured entry: the mapper, the capture's start, or a missing entry?
 
-interface CapturedEntry { readonly key: string; readonly at: number; readonly caller: string | null }
+interface CapturedEntry { readonly key: string; readonly at: number; readonly caller: string | null; readonly feed: unknown; readonly price: number }
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const MONTH_NAMES = 'JanFebMarAprMayJunJulAugSepOctNovDec';
@@ -201,13 +201,14 @@ const newYorkDay = (ms: number): string => new Intl.DateTimeFormat('en-CA', { ti
 
 /** Every entry that names a contract, read without the mapper, so one the mapper refused still counts. */
 function readEntries(items: readonly Item[]): CapturedEntry[] {
-  return items.flatMap((item) => {
+  const entries = items.flatMap((item) => {
     const parts = item.eventType === 'entry' && typeof item.contract === 'string' ? item.contract.trim().toUpperCase().match(/^([A-Z0-9]+)\s+(\d{4}-\d\d-\d\d)\s+([\d.]+)\s+(CALL|PUT)$/) : null;
     const at = Date.parse(String(item.occurredAt));
     if (!parts || Number.isNaN(at)) return [];
     const [, ticker = '', expiration = '', strike = '', type = ''] = parts;
-    return [{ key: contractKey(ticker, { expiration, strike: Number(strike), optionType: type.toLowerCase() }), at, caller: callerOf(item.signalName) }];
+    return [{ key: contractKey(ticker, { expiration, strike: Number(strike), optionType: type.toLowerCase() }), at, caller: callerOf(item.signalName), feed: item.signalId, price: Number(item.alertPrice ?? NaN) }];
   });
+  return entries.sort((a, b) => a.at - b.at);
 }
 
 /** The contracts a card's fixed layout names, read by plain patterns that share nothing with the mapper. */
@@ -230,6 +231,80 @@ function contractsInText(text: string, at: number): string[] {
 const bucketOf = (value: number, limits: readonly (readonly [number, string])[], beyond: string): string => limits.find(([limit]) => value <= limit)?.[1] ?? beyond;
 const quantile = (values: readonly number[], q: number): number => [...values].sort((a, b) => a - b)[Math.floor(q * (values.length - 1))] ?? 0;
 
+/** The Caller's own entry price and the price after it, as the card states them. */
+function pricesOnCard(text: string): { readonly bought: number; readonly now: number } {
+  const plain = withoutMarkup(text);
+  const [, bought, now] = plain.match(/\$?(\d*\.?\d+)\s*→\s*\$?(\d*\.?\d+)/) ?? [];
+  const [, listed] = plain.match(/\bEntry\s*\n\s*\$?(\d*\.?\d+)/) ?? [];
+  return { bought: Number(bought ?? listed ?? NaN), now: Number(now ?? NaN) };
+}
+
+const isSamePrice = (a: number, b: number): boolean => Math.abs(a - b) <= Math.max(0.011, 0.02 * a);
+
+function comparePrice(entry: number, card: { readonly bought: number; readonly now: number }): string {
+  if (Number.isNaN(entry) || Number.isNaN(card.bought)) return 'a price is missing';
+  const isBought = isSamePrice(entry, card.bought);
+  const isNow = isSamePrice(entry, card.now);
+  if (isBought && isNow) return "entry price fits both the card's entry price and its current price";
+  if (isBought) return "entry price is the card's ENTRY price";
+  if (isNow) return "entry price is the card's CURRENT price";
+  return entry > Math.min(card.bought, card.now) && entry < Math.max(card.bought, card.now) ? 'entry price is between the two prices on the card' : 'entry price is another price';
+}
+
+const secondsApart = (ms: number): string => bucketOf(ms / 1000, [[0, 'same moment'], [1, 'up to 1 s'], [5, '1 to 5 s'], [15, '5 to 15 s'], [60, '15 to 60 s']], 'more than 60 s');
+
+/** The first "Close or trim" update of each contract, beside the entry nearest in time from the same Caller. */
+function countFirstUpdates(updates: readonly { key: string; at: number; caller: string | null; feed: unknown; text: string }[], byContract: ReadonlyMap<string, CapturedEntry[]>): void {
+  const first = new Map<string, (typeof updates)[number]>();
+  for (const update of [...updates].sort((a, b) => a.at - b.at)) {
+    const id = `${update.caller} ${update.key}`;
+    if (!first.has(id)) first.set(id, update);
+  }
+  for (const { key, at, caller, feed, text } of first.values()) {
+    const own = (byContract.get(key) ?? []).filter((entry) => entry.caller === caller);
+    if (own.length === 0) {
+      add('first|no entry from the Caller');
+      continue;
+    }
+    const near = own.reduce((a, b) => (Math.abs(a.at - at) <= Math.abs(b.at - at) ? a : b));
+    const side = near.at > at ? 'BEFORE its entry' : near.at === at ? 'WITH its entry' : 'after its entry';
+    add(`first|update ${side}: ${secondsApart(Math.abs(near.at - at))}`);
+    if (Math.abs(near.at - at) > 60_000) continue;
+    const card = pricesOnCard(text);
+    add(`firstPrice|${side}: ${comparePrice(near.price, card)}`);
+    add(`firstPrice|${side}: ${near.feed === feed ? 'same feed' : 'another feed of the Caller'}`);
+    const gain = card.now / card.bought - 1;
+    add(`firstPrice|${side}: ${Number.isNaN(gain) ? 'gain not stated' : `gain on the card ${bucketOf(gain * 100, [[0, 'zero or less'], [15, 'up to 15%'], [35, '15 to 35%']], 'over 35%')}`}`);
+  }
+}
+
+/** For a contract nobody entered: is an entry that differs in one part the same trade, written differently? */
+function describeNearMiss(key: string, at: number, caller: string | null, text: string, entries: readonly CapturedEntry[], period: string): string {
+  const parts = key.split(' ');
+  const differing = (entry: CapturedEntry): number[] => entry.key.split(' ').flatMap((part, index) => (part === parts[index] ? [] : [index]));
+  const { bought } = pricesOnCard(text);
+  // Several entries can be one part away, so the one at the card's own entry price comes first, then the newest.
+  const near = entries
+    .filter((entry) => entry.at <= at && entry.caller === caller && entry.key.startsWith(`${parts[0]} `))
+    .map((entry) => ({ entry, differs: differing(entry), isOwnPrice: isSamePrice(entry.price, bought) }))
+    .sort((a, b) => a.differs.length - b.differs.length || Number(b.isOwnPrice) - Number(a.isOwnPrice) || b.entry.at - a.entry.at)[0];
+  const PART_NAMES = ['ticker', 'DATE', 'STRIKE', 'CALL/PUT'];
+  if (!near) return 'the Caller entered nothing in the ticker';
+  const [part] = near.differs;
+  if (near.differs.length !== 1 || part === undefined) return "the Caller's entries in the ticker differ in two or more parts";
+  const only = `the Caller's entry differs only in ${PART_NAMES[part]}`;
+  add(`near|${only}: ${comparePrice(near.entry.price, pricesOnCard(text))}`);
+  add(`near|${only}: entered ${bucketOf((at - near.entry.at) / HOUR_MS, [[1, 'up to 1 hour'], [24, '1 to 24 hours'], [168, '1 to 7 days']], 'more than 7 days')} before`);
+  add(`near|${only}: ${period}`);
+  if (part === 1) {
+    const [entryDate = '', cardDate = ''] = [near.entry.key.split(' ')[1], parts[1]];
+    const days = Math.round((Date.parse(cardDate) - Date.parse(entryDate)) / DAY_MS);
+    const size = entryDate.slice(5) === cardDate.slice(5) ? 'by whole years' : `by ${bucketOf(Math.abs(days), [[1, '1 day'], [4, '2 to 4 days'], [7, '5 to 7 days'], [31, '8 to 31 days']], 'more than 31 days')}`;
+    add(`near|${only}: card's date is ${days > 0 ? 'later' : 'earlier'} ${size}`);
+  }
+  return only;
+}
+
 function explainMissingEntries(items: readonly Item[], verdicts: readonly (readonly [Item, Verdict])[]): void {
   const entries = readEntries(items);
   const byContract = Map.groupBy(entries, ({ key }) => key);
@@ -238,7 +313,8 @@ function explainMissingEntries(items: readonly Item[], verdicts: readonly (reado
   const itemTimes = items.map((item) => Date.parse(String(item.occurredAt))).filter((at) => !Number.isNaN(at)).sort((a, b) => a - b);
   const start = Math.min(...entries.map(({ at }) => at));
 
-  const missing: { group: string; key: string; at: number }[] = [];
+  const missing: { group: string; key: string; at: number; caller: string | null; text: string }[] = [];
+  const updates: { key: string; at: number; caller: string | null; feed: unknown; text: string }[] = [];
   const holds: number[] = [];
   for (const [item, verdict] of verdicts) {
     if (!isExit(verdict) || verdict.target.kind !== 'contract') continue;
@@ -252,11 +328,13 @@ function explainMissingEntries(items: readonly Item[], verdicts: readonly (reado
     const age = bucketOf((at - start) / DAY_MS, [[1, 'day 1'], [3, 'days 2 to 3'], [7, 'days 4 to 7'], [14, 'days 8 to 14']], 'after day 14');
     const group = earlier.length > 0 ? (own.length > 0 ? 'entered earlier by the same Caller' : 'entered earlier, but only by another Caller') : same.length > 0 ? 'ONLY LATER' : 'NO ENTRY';
     add(`entered|${verdict.kind}: ${group}`);
+    if (verdict.kind === 'close_or_trim') updates.push({ key, at, caller, feed: item.signalId, text: textOf(item) });
+    if (own.length > 0) add(`calibrate|${comparePrice((own.at(-1) as CapturedEntry).price, pricesOnCard(textOf(item)))}`);
     add(`age|${age}: all`);
     if (own.length > 0) holds.push(at - Math.max(...own.map((entry) => entry.at)));
     if (earlier.length > 0) continue;
 
-    missing.push({ group, key, at });
+    missing.push({ group, key, at, caller, text: textOf(item) });
     add(`age|${age}: ${group}`);
     const named = contractsInText(textOf(item), at);
     add(`missing|${group}: ${named.length === 0 ? 'layout unknown to this check' : named.every((contract) => contract === key) ? "mapper's contract equals the card's own text" : "MAPPER'S CONTRACT DIFFERS FROM THE CARD'S TEXT"}`);
@@ -282,6 +360,20 @@ function explainMissingEntries(items: readonly Item[], verdicts: readonly (reado
     counts.set(`missing|${group}: START DATE COULD EXPLAIN, at most (within the longest hold seen)`, within(quantile(holds, 1)));
     counts.set(`missing|${group}: START DATE COULD EXPLAIN, likely (within 95% of holds)`, within(quantile(holds, 0.95)));
   }
+
+  const LONGEST = quantile(holds, 1);
+  const LIKELY = quantile(holds, 0.95);
+  const seen = new Set<string>();
+  for (const { group, key, at, caller, text } of missing) {
+    if (group !== 'NO ENTRY') continue;
+    const period = at - start <= LIKELY ? 'start date can explain it' : at - start <= LONGEST ? 'start date could just explain it' : 'TOO LATE for the start date';
+    const why = describeNearMiss(key, at, caller, text, entries, period);
+    add(`why|${period}: ${why}`);
+    const id = `${caller} ${key}`;
+    if (!seen.has(id)) add(`whyContracts|${period}: ${why}`);
+    seen.add(id);
+  }
+  countFirstUpdates(updates, byContract);
 
   const hours = (q: number): string => (quantile(holds, q) / HOUR_MS).toFixed(1);
   const days = new Set(itemTimes.map(newYorkDay));
@@ -404,6 +496,12 @@ async function main(): Promise<void> {
   print('  By kind', 'entered');
   print('  By time since the first captured entry', 'age');
   print('  Those without an earlier entry', 'missing');
+  print('  NO ENTRY, by reason, in messages', 'why');
+  print('  NO ENTRY, by reason, in contracts (at the first message)', 'whyContracts');
+  print("  NO ENTRY, the Caller's nearest entry", 'near');
+  print("  Check on matched messages: the Caller's last entry price beside the card", 'calibrate');
+  print('  First update of each contract, and the nearest entry in it', 'first');
+  print('  First updates within 60 s of the entry', 'firstPrice');
 }
 
 // Error text can quote the capture, so only the error's type is printed.
