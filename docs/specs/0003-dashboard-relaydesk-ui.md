@@ -32,7 +32,7 @@ Callouts will now arrive from RelayDesk as structured alerts, so the feed no lon
 - **Exits**: the user copies a Caller's exits, uses their own trim targets and close settings, or runs both, and whichever comes first sells. Exits we can't match to one trade wait under **Exits to check**.
 - **Entry amount**: one per broker, with no starting value. A broker buys nothing until the user sets it.
 - **Risky callouts** are skipped, unless the user allows them and sets the most one may cost.
-- **Dashboard** keeps the user's own positions and trades, and shows their own [profit and loss](#profit-and-loss) per broker. The simulated results of callouts go, and so do Recaps and Performance. [Caller results](#caller-results) will be shown, calculated by us; the method follows.
+- **Dashboard** keeps the user's own positions and trades, and shows their own [profit and loss](#profit-and-loss) per broker. Today's simulated results of callouts go, and so do Recaps and Performance. New [Caller results](#caller-results), with the P&L from callouts, will be shown apart from the user's own; the method follows.
 - **Brokers**: Robinhood, Alpaca or both under one login, each with its own rules and its own on/off switch. "Copy settings" brings one in line with another.
 
 The browser talks only to our API. It never calls RelayDesk, and nothing a user does here changes anything on RelayDesk's side.
@@ -63,8 +63,9 @@ Made by the owner on 2026-12-29, in our words.
 | A Caller's exit is copied by itself when its message names the contract, or a ticker in which that Caller has one open trade. Other exits are flagged for the user | See [Exits from messages](#exits-from-messages) and [Exits to check](#exits-to-check) |
 | Each trim sells a fixed % that the user sets, **of what is left**. That covers a Caller's own trim, such as "Sold 2 of 10", and every "Close or trim" update. Repeats keep trimming. All buys of the same contract from one Caller on that broker count together, and one contract in total stays until "fully out" or one of the user's own exits | No starting value, and required before exits are copied. The setting says all of this, and that many can arrive for one trade. See [How much a trim sells](#how-much-a-trim-sells) |
 | Following covers the whole Caller, with all their risk feeds and without test feeds | One entry per Caller on the Callers page. See [One Caller, several feeds](#one-caller-several-feeds) |
-| For a callout, show only what RelayDesk provides. The simulated results of callouts go | The user's own positions, orders and account results stay. See [Callout metrics](#callout-metrics) |
+| For a callout, show only what RelayDesk provides. Today's simulated results go | The user's own positions, orders and account results stay. See [Callout metrics](#callout-metrics) |
 | Show each Caller's results, calculated by us, because RelayDesk has none | Win rate and average return. The method follows. See [Caller results](#caller-results) |
+| The P&L from callouts is shown on the Dashboard. It works the same whichever broker a user has, with prices through an adapter | Kept apart from the user's own profit and loss. See [Caller results](#caller-results) |
 | The Dashboard shows the profit and loss of the user's own trades for the day, the week and all time, separately for each broker, from real or paper fills. Totals count only trades made through this app | See [Profit and loss](#profit-and-loss) |
 | UI and API first, broker wiring after | |
 | The RelayDesk version is built in this repo on the branch `relaydesk`, with its own Railway environment and database | The live trader keeps running until the switch |
@@ -164,11 +165,11 @@ Before any of these comes the sign-in screen (`AuthScreen`), with an email and a
 
 ## Callout metrics
 
-**For a callout we show only what RelayDesk provides** (owner's decision, 2026-12-29). That is the contract, the Caller's stated entry price and the time. The capture has a price on 1,102 of the 1,107 entries that name a contract, and no result of any kind for a callout or a Caller. [Caller results](#caller-results) are the one exception: we calculate those.
+**For a callout itself we show only what RelayDesk provides** (owner's decision, 2026-12-29). That is the contract, the Caller's stated entry price and the time. The capture has a price on 1,102 of the 1,107 entries that name a contract, and no result of any kind for a callout or a Caller. [Caller results](#caller-results), with the P&L from callouts, are the one exception: we calculate those. They replace the figures below, which go because of how they were made.
 
 | Goes from the screen | Where it is today |
 | --- | --- |
-| P&L for the day, the week and all time; winners, losers and win rate | Dashboard, the cards at the top |
+| Simulated P&L for the day, the week and all time; winners, losers and win rate | Dashboard, the cards at the top |
 | Open and closed callouts, with live P&L, peak %, targets filled, return and how each closed | Dashboard, below those cards, with "Whose book" and the period buttons |
 | Results per trading day and per callout, and "Copy recap" | Recaps, the whole page |
 | Win rates, averages, awards and charts per Caller | Performance, the whole page |
@@ -214,15 +215,27 @@ The live trader on `main` keeps all of it until the switch.
 
 ### Caller results
 
-**Each Caller's results will be shown: win rate and average return, calculated by us** (owner's decision, 2026-12-29). RelayDesk has no results per Caller.
+**What the Callers' callouts made will be shown, calculated by us** (owner's decision, 2026-12-29), because RelayDesk has no results. That is each Caller's win rate and average return, and the **P&L from callouts on the Dashboard**.
 
-- **The method is still being worked out.** It will say what counts, how the figures are calculated, where they are shown and what is stored. Until it is in this spec, no page shows a result for a Caller.
-- **Until then, the code of the simulated book, Recaps and Performance is not deleted.** The method may use parts of it.
-- They are separate from the user's own [profit and loss](#profit-and-loss), which doesn't change.
+- **The method is still being worked out.** It will say what counts, how the figures are calculated, which are shown and where, and what is stored. Until it is in this spec, no page shows a result of a callout or a Caller.
+- **It is the same whichever broker a user has.** Two users see the same result for the same callout. No user's broker, account or fills go into it.
+- **Prices come through an adapter**: one interface for the price of a contract, with the source behind it. The calculation and the Dashboard never name a broker, so a source can be added or replaced without changing them. The shared quotes in `broker/quotes.ts` already work like this, but they need at least one connected account whose broker prices options. Which source is used follows with the method.
+- **It is never mixed with the user's own [profit and loss](#profit-and-loss):**
+
+| | P&L from callouts | The user's own profit and loss |
+| --- | --- | --- |
+| Says | What the callouts made | What this user made |
+| Made from | The callout, and prices through the adapter | The fills at the user's broker, real or paper |
+| Depends on the user's broker | No | Yes, one row per broker |
+| On the Dashboard | A block of its own, whose title says that these are not the user's trades | [Profit and loss](#profit-and-loss) |
+
+No figure adds the two, and neither is used to work out the other.
+
+**Until the method is here, the code of the simulated book, Recaps and Performance is not deleted.** The method may use parts of it.
 
 ## Profit and loss
 
-The Dashboard shows what the user's **own trades** made, from what the broker really filled, on paper or live. Nothing in it comes from a callout or the simulated book.
+The Dashboard shows what the user's **own trades** made, from what the broker really filled, on paper or live. Nothing in it comes from a callout or from [Caller results](#caller-results).
 
 - **One row per broker**, marked PAPER or LIVE. There is no total over brokers, so paper and real money are never added together.
 - **Only purchases made through this app count**, with whatever sold them. Whatever else is in the account does not. So these figures can differ from [My positions](#dashboard) and from the broker's own.
@@ -242,7 +255,7 @@ Both are before fees, and say so: the brokers' order data we read has no fees in
 | What was bought, and for how much | Buy rows in `trades`: `filledQuantity` and `averageFillPrice` in `order_payload` |
 | What was sold, for how much, and when | Sell rows: the same two, and `filledAt` |
 | Which purchase a sale sold | `exit_lots`. A Max Loss sale saved without links counts against the purchase in its key |
-| The price now | The same price as in My positions, from the broker |
+| The price now | The same price as in My positions, through the broker adapter. When a broker can't price options, the adapter layer already takes the shared price |
 
 For each purchase that a sale touched: **(sale price − purchase price) × contracts sold × 100**, or × 1 for stock.
 
@@ -273,9 +286,11 @@ An example with 4 contracts bought at $2.00 and later 4 at $3.00. A sale of 6 fi
 
 **An expired contract counts as a loss only when we know it was worthless.** Our records never see an expiration, so without this the largest losses would be missing. The trader checks after the close on the day of expiration, and again each day until it knows:
 
-1. The broker says so. Alpaca records an expiration and an exercise, on paper only the next day.
-2. If the broker has no such record, all of these are true: it no longer holds the contract, its orders show no sale, and the stock's closing price that day leaves the contract out of the money. Robinhood is read this way, because its tools that we use have no list of expirations.
+1. The broker says so.
+2. If the broker has no record of expirations, all of these are true: it no longer holds the contract, its orders show no sale, and the stock's closing price that day leaves the contract out of the money.
 3. Otherwise it stays "not known yet". That includes index options, unless we can read the closing value of the index.
+
+**Which way applies is the adapter's answer**, not a list of broker names: each adapter either reads what happened to an expired contract or says that its broker doesn't report it. This is the one place where brokers differ here. Today Alpaca reports it, on paper only the next day, and the Robinhood tools we use don't.
 
 What it finds is saved as a sale row that closes the purchase: `exit_reason` `'expired'` with price 0, or `'exercised'` with no price. Its key is `expired:<purchase id>`, so it is saved once. My trades shows "Expired, worth nothing" or "Exercised".
 
@@ -299,7 +314,7 @@ What it finds is saved as a sale row that closes the purchase: `exit_reason` `'e
 | The time of a sale | All time counts it. Today and This week say "1 trade not counted", with "Sold, day not known" in the list |
 | The price now of one position | "+$90, 1 position not counted", and "no price" in its row |
 | Everything a figure needs | "Not known yet", never $0 |
-| The broker can't be read, or is disconnected | Open profit says "Can't reach Robinhood". Closed profit stays, because it comes from our records |
+| The broker can't be read, or is disconnected | Open profit says "Can't reach" and the broker's name. Closed profit stays, because it comes from our records |
 | A price that is not live | The figure, with the time of its oldest price: "prices from 16:00" |
 
 - **$0 means zero:** nothing was sold in that time, and nothing is missing. A broker that never traded here says "No trades yet".
@@ -1344,8 +1359,8 @@ Needed for the decisions above:
 23. **The [trim %](#how-much-a-trim-sells)** for every copied trim, with no default, no copied exits without it, and one contract per position that no trim sells. Today a trim sells the share the Caller states, or half.
 24. **The simulated book and recaps are switched off, not deleted.** Today the pipeline and startup call both, and their tables don't exist in the new database. Their code stays until the method for [Caller results](#caller-results) is decided.
 25. **An entry whose feed has no name goes to no Caller.** It is `failed` with the code `missing_caller`, nobody buys it, and the operator is alerted. The mapper on PR #21 does this; the trader has to save the verdict and send the alert.
-26. **Expirations are recorded.** Nothing does that today: an expired contract is only left out of the checks. See [How each case counts](#how-each-case-counts).
-27. **A sale's fill is saved with its real price and time.** `filledAt` is set today only when an order filled completely, and to the time we noticed. A sale that filled in part needs it too, with the broker's time where it gives one. The Robinhood reader must not take the order's `price` for a fill price.
+26. **Expirations are recorded.** Nothing does that today: an expired contract is only left out of the checks. The broker adapter needs a new read for it, which can answer "this broker doesn't report it". See [How each case counts](#how-each-case-counts).
+27. **A sale's fill is saved with its real price and time.** `filledAt` is set today only when an order filled completely, and to the time we noticed. A sale that filled in part needs it too, with the broker's time where it gives one. Every adapter gives only a real fill price, or none. The Robinhood reader takes the order's `price` when there is none, which must stop.
 
 ## Rules per broker
 
@@ -2135,7 +2150,7 @@ A table check sees one row, so the five checks above cover the account's own set
 81. With 4 and a newer 4 from Avery at 25%, the first trim sells 2 of the older buy, and the contract that stays at the end is from the newer one. If the older buy uses own exits, the trim sells 1 of the newer 4 and nothing of the older.
 82. With 4 saved at 25% and a newer 4 at 50%, a trim sells 4 of 8, and the open position said 50% before it came. Once the newer buy has closed, trims sell 25%.
 83. After a buy fills further, the trim that came before sells nothing more. After a position has closed, a new buy starts with no part kept.
-84. No page shows a P&L, win rate, peak or return for a single callout. There is no Recaps or Performance page. Until the method for Caller results is in this spec, no page shows a result for a Caller either.
+84. Until the method for Caller results is in this spec, no page shows a P&L, win rate, peak or return for a callout or a Caller. There is no Recaps or Performance page.
 85. A callout shows its contract, stated entry price and time. A sell shows no Caller price, also when the message names one.
 86. My positions, portfolio value and My trades show the same figures before and after the book is switched off.
 87. With the book switched off, Max Loss, targets and trailing stops still sell on a broker that gives no option prices, and a new entry is still checked against the market.
@@ -2152,6 +2167,8 @@ A table check sees one row, so the five checks above cover the account's own set
 98. If the proposed rule is confirmed: after a followed Caller's feed is renamed to a test name, its next entry is not bought and shows the `renamed_to_test` text under Following. A waiting buy from it can't be approved. Its next exit still sells what is open from that Caller, from any of their feeds. After it is renamed back, the next entry is bought and the blocked one is not.
 99. An exit from a feed we don't know yet sells nothing and shows only under Everyone. When the feed gets its Caller, each holder who copies their exits gets one notice, except for a purchase called after the exit, and still nothing is sold.
 100. With 4 contracts open and 2 of them in an unfilled target, a late Sell offers 4. Approving it cancels the target and sells 4. If 1 fills before the cancel, it sells 3.
+101. The P&L from callouts is the same for two users with different brokers, and stays the same when one of them trades or connects another broker. It is in a block of its own, and changes no figure in the user's own profit and loss.
+102. The user's own profit and loss gives the same figures for the same fills, whichever broker they came from.
 
 ## Testing Decisions
 
@@ -2175,7 +2192,6 @@ A table check sees one row, so the five checks above cover the account's own set
 - Inverse or fade trading per Caller.
 - A screen for moving feeds between Callers. The operator does it in the database.
 - Notifications outside the browser.
-- Results of a single callout worked out by us. A Caller's results will be added; see [Caller results](#caller-results).
 - A profit total over several brokers, profit in %, profit per Caller, charts, fees and taxes.
 - Keeping two brokers in sync, copying to several at once, copying between logins, and undoing a copy.
 - A limit that spans several brokers.
@@ -2201,7 +2217,7 @@ A table check sees one row, so the five checks above cover the account's own set
 Two are open:
 
 - **Waiting for the owner:** the rule for [a feed renamed to a test name](#one-caller-several-feeds), which PR #18 proposes.
-- **Being worked out:** the method for [Caller results](#caller-results).
+- **Being worked out:** the method for [Caller results](#caller-results), the P&L from callouts included, and where its prices come from.
 
 ### Settled here with safe defaults
 
