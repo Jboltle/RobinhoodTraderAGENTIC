@@ -30,7 +30,9 @@ import {
   type ResolvedTradeSettings,
   type TradeSettings,
 } from '../../shared/types.js';
+import { unknownOrder } from '../db.js';
 import type {
+  ApprovalOutcome,
   AuthUser,
   Caller,
   CalloutFeedStatus,
@@ -186,6 +188,19 @@ export function createFakeDb(): FakeDb {
   /** Bearer token -> session; a null expiry never ends (addUser's tokens). */
   const sessions = new Map<string, { user: AuthUser; expiresAt: Date | null }>();
 
+  const moveApproval = (
+    accountId: string,
+    messageId: string,
+    from: (decision: Decision) => boolean,
+    { kind, code, reason, order }: ApprovalOutcome
+  ): boolean => {
+    const row = trades.find(
+      (r) => r.accountId === accountId && r.decision.messageId === messageId && from(r.decision)
+    );
+    if (row) row.decision = { ...row.decision, kind, code, reason, order };
+    return row !== undefined;
+  };
+
   const record = <T>(method: string, scopeId: string, value: T): T => {
     calls.push({ method, scopeId });
     return value;
@@ -340,22 +355,17 @@ export function createFakeDb(): FakeDb {
       record('recordDecision', accountId, undefined);
     },
     async resolvePendingApproval(accountId, messageId, outcome) {
-      const row = trades.find(
-        (r) =>
-          r.accountId === accountId &&
-          r.decision.messageId === messageId &&
-          r.decision.kind === 'pending_approval'
-      );
-      if (row) {
-        row.decision = {
-          ...row.decision,
-          kind: outcome.kind,
-          code: outcome.code,
-          reason: outcome.reason,
-          order: outcome.order,
-        };
-      }
-      return record('resolvePendingApproval', accountId, row !== undefined);
+      const moved = moveApproval(accountId, messageId, (d) => d.kind === 'pending_approval', outcome);
+      return record('resolvePendingApproval', accountId, moved);
+    },
+    async claimPendingApproval(accountId, messageId, order, approvedAt) {
+      const claim = unknownOrder(order, approvedAt);
+      const moved = moveApproval(accountId, messageId, (d) => d.kind === 'pending_approval', claim);
+      return record('claimPendingApproval', accountId, moved);
+    },
+    async settleClaimedApproval(accountId, messageId, outcome) {
+      moveApproval(accountId, messageId, (d) => d.code === 'order_unknown', outcome);
+      record('settleClaimedApproval', accountId, undefined);
     },
     async updateOrder(accountId, messageId, order) {
       const row = trades.find((r) => r.accountId === accountId && r.decision.messageId === messageId);

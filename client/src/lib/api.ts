@@ -156,6 +156,7 @@ export type RejectionCode =
   | 'cooldown_active'
   | 'insufficient_capital'
   | 'daily_loss_limit'
+  | 'order_unknown'
   | 'execution_error'
 
 /** Live trade lifecycle event from the trader's `stage` SSE frames. */

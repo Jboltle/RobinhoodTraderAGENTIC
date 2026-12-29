@@ -7,7 +7,7 @@
  * dimmed. Every row expands on click into a detail panel (same local-state
  * pattern as performance/LeaderboardTable.tsx).
  */
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   createColumnHelper,
@@ -624,6 +624,8 @@ export const chipClass =
 function ApprovalControls({ decision }: { decision: Decision }) {
   const queryClient = useQueryClient()
   const accountId = useViewedAccountId()
+  // `disabled` takes effect a redraw after the click; a second click can come sooner.
+  const sending = useRef(false)
   // The server pushes the resolved decision over SSE, so the mutation only
   // needs to refresh the callout feed's copy of the same outcome.
   const act = useMutation({
@@ -632,7 +634,15 @@ function ApprovalControls({ decision }: { decision: Decision }) {
         ? approveTrade(decision.messageId, accountId)
         : rejectTrade(decision.messageId, accountId),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['callouts'] }),
+    onSettled: () => {
+      sending.current = false
+    },
   })
+  const send = (action: 'approve' | 'reject') => {
+    if (sending.current) return
+    sending.current = true
+    act.mutate(action)
+  }
 
   // Buttons come back only when the trader says nothing was sent: after any
   // other error a second Approve could buy twice.
@@ -653,7 +663,7 @@ function ApprovalControls({ decision }: { decision: Decision }) {
       <button
         type="button"
         disabled={act.isPending}
-        onClick={() => act.mutate('approve')}
+        onClick={() => send('approve')}
         className="rounded-md bg-gain/15 px-2.5 py-1 text-xs font-medium text-gain transition-colors hover:bg-gain/25 disabled:opacity-50"
       >
         {act.isPending ? 'Working…' : 'Approve'}
@@ -661,7 +671,7 @@ function ApprovalControls({ decision }: { decision: Decision }) {
       <button
         type="button"
         disabled={act.isPending}
-        onClick={() => act.mutate('reject')}
+        onClick={() => send('reject')}
         className="rounded-md bg-ink-700 px-2.5 py-1 text-xs font-medium text-ink-400 transition-colors hover:text-white disabled:opacity-50"
       >
         Reject
@@ -704,6 +714,13 @@ export function Outcome({ decision }: { decision: Decision }) {
         </span>
       )
     case 'execution_failed':
+      if (decision.code === 'order_unknown') {
+        return (
+          <span className={`${chipClass} bg-warn/15 text-warn`} title={decision.reason}>
+            order state unknown: check your broker
+          </span>
+        )
+      }
       return (
         <span
           className={`${chipClass} bg-loss/10 text-loss`}

@@ -33,7 +33,7 @@
  *   allowed_emails      invite list: an email here gets its users row at first
  *                       sign-in
  */
-import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import { config } from '../shared/config.js';
@@ -190,6 +190,17 @@ export interface ApprovalOutcome {
   readonly approvedAt: string;
 }
 
+/** What a claimed trade says until the broker's answer is saved. */
+export const unknownOrder = (order: SubmittedOrder, approvedAt: string): ApprovalOutcome => ({
+  kind: 'execution_failed',
+  code: 'order_unknown',
+  reason:
+    'Approved, but the broker\'s answer was not saved. The order may have been placed: check your broker account ' +
+    'before placing it again. If it was placed, manage it there: the trader may not sell it when the Caller does.',
+  order,
+  approvedAt,
+});
+
 /** A user identified by a live session token. */
 export interface AuthUser {
   readonly id: string;
@@ -255,15 +266,24 @@ export interface TraderDb {
   /**
    * Move a pending-approval row to its post-approval state, in place.
    *
-   * Scoped to `kind = 'pending_approval'` so it doubles as a compare-and-set:
-   * returns false when the row is already gone or already resolved, which is
-   * what stops a double-click from submitting the same order twice.
+   * For outcomes that send nothing. Scoped to `kind = 'pending_approval'` so it
+   * doubles as a compare-and-set: false when the row is already gone, claimed
+   * or resolved.
    */
   resolvePendingApproval(
     accountId: string,
     messageId: string,
     outcome: ApprovalOutcome
   ): Promise<boolean>;
+  /**
+   * Take a pending trade before `order` goes to the broker. Only one caller
+   * gets true, across every trader process; the others must send nothing.
+   * The row says order_unknown until settleClaimedApproval, so a crash in
+   * between leaves it telling the truth and out of reach of another approve.
+   */
+  claimPendingApproval(accountId: string, messageId: string, order: SubmittedOrder, approvedAt: string): Promise<boolean>;
+  /** Record what the broker answered for a claimed trade. */
+  settleClaimedApproval(accountId: string, messageId: string, outcome: ApprovalOutcome): Promise<void>;
   /** Decisions for the given callouts, keyed by message id. */
   decisionsByMessageId(accountId: string, messageIds: readonly string[]): Promise<Map<string, Decision>>;
   /**
@@ -551,6 +571,28 @@ class DrizzleTraderDb implements TraderDb {
     messageId: string,
     outcome: ApprovalOutcome
   ): Promise<boolean> {
+    return this.moveApproval(accountId, messageId, eq(trades.kind, 'pending_approval'), outcome);
+  }
+
+  async claimPendingApproval(
+    accountId: string,
+    messageId: string,
+    order: SubmittedOrder,
+    approvedAt: string
+  ): Promise<boolean> {
+    return this.resolvePendingApproval(accountId, messageId, unknownOrder(order, approvedAt));
+  }
+
+  async settleClaimedApproval(accountId: string, messageId: string, outcome: ApprovalOutcome): Promise<void> {
+    await this.moveApproval(accountId, messageId, eq(trades.code, 'order_unknown'), outcome);
+  }
+
+  private async moveApproval(
+    accountId: string,
+    messageId: string,
+    from: SQL,
+    outcome: ApprovalOutcome
+  ): Promise<boolean> {
     const updated = await this.db
       .update(trades)
       .set({
@@ -564,7 +606,7 @@ class DrizzleTraderDb implements TraderDb {
         and(
           eq(trades.accountId, accountId),
           eq(trades.messageId, messageId),
-          eq(trades.kind, 'pending_approval')
+          from
         )
       )
       .returning({ messageId: trades.messageId });
