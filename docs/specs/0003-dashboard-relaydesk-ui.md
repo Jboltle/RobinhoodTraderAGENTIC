@@ -886,6 +886,7 @@ Every alert is listed once it has been judged, and falls in exactly one group.
 | An update that sold something while [the buy was still filling](#how-much-a-trim-sells) | as for any sale | the order's state | "Close or trim update 1 on this trade: 25% of the 4 filled so far." |
 | An update when only one contract had filled | Other | update | "Not trimmed: you held 1 from Avery then, and a trim never sells the last one." |
 | An update when nothing had filled | Other | update | "Nothing to trim: your buy hadn't filled yet. This update didn't change it." |
+| An update whose sale the [broker refused](#how-much-a-trim-sells) | Did not trade | refused | "Robinhood refused this trim: " and the broker's reason, then "It won't be tried again. The next update trims as usual." |
 | The Caller's own trim, which cancelled the rest of a buy | as for any trim | as for any trim | "Avery trimmed, so the rest of your buy was cancelled. You sell 25% of the 4 that filled." With nothing filled: "Avery trimmed before your buy filled, so it was cancelled." |
 | A trim when [buys keep different exit rules](#when-buys-keep-different-exit-rules) | as for any trim | as for any trim | Own exits on some: "Sold 1 of 4 at 25%. Your other 4 follow your own exits." On the last one that copies: "Not trimmed: this is the last one that copies Avery's exits. Your other 4 follow your own exits." A different trim %: "Sold 4 of 8 at 50%, the trim % of your newest buy." |
 | `not_callout`: a "Sold X of Y" card with the same X as before | Other | update | "Already counted: the Caller sold nothing new." |
@@ -1142,6 +1143,7 @@ Two buys of one contract each, at 50%: the first trim sells the older one and ke
 | None of it has filled | Nothing happens to it | Cancels it |
 
   Either way the % counts everything filled in the position, older buys included, and one filled contract stays. A buy that waits for approval is not touched by an update. "Fully out" always cancels the rest.
+- **If the broker refuses the sale of an update, that update is over**, as in PR #18. It isn't tried again, because a later try could sell at a very different price. Its contracts count as left, so the next update counts them. This can happen while our own buy of the contract is still working. Activity shows the refusal and the broker's reason.
 - **The % has no starting value and is required before exits are copied**, for "Copy their exits" and "Both". Without it:
   - trading can't be turned on, and a save that would copy exits without one is refused while trading is on or a position is open;
   - a buy that gets there anyway is refused as `close_or_trim_required`;
@@ -2281,6 +2283,7 @@ A table check sees one row, so the five checks above cover the account's own set
 109. With 4 of 10 filled at 25%, a "Close or trim" update sells 1, and the other 6 keep waiting at the same limit under the same order. Activity says "25% of the 4 filled so far", also after a reload and after more has filled. When the 6 fill, the position holds 9, and the next update counts all 9.
 110. With nothing filled, an update sells nothing, cancels nothing and opens no notice. With 1 of 10 filled it sells nothing either. Each has its own text under Other, and the buy's row stays as it was. A buy that waits for approval still waits.
 111. In the same case the Caller's own Trim cancels the 6 and sells 1 of the 4, and with nothing filled it cancels the buy. A Sell cancels the rest and sells everything that filled. With own exits, an update and a Trim do nothing, and a Sell only cancels the rest.
+112. The broker refuses the sale of an update. Activity shows it as refused, with the broker's reason, and it isn't sent again, also after a restart or once the buy has ended. The next update counts those contracts again.
 
 ## Testing Decisions
 
