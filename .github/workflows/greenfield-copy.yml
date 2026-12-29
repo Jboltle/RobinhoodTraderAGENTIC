@@ -1,0 +1,24 @@
+name: Greenfield copy
+
+# Only when the copy list itself changes: a new repo is one option, so other
+# work must not fail over it. Run by hand before copying.
+on:
+  pull_request:
+    paths: ['docs/greenfield/**', '.github/workflows/greenfield-copy.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: docs/greenfield/check-copy.sh

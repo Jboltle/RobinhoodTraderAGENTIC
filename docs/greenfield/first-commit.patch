@@ -1,0 +1,17 @@
+diff --git a/server/src/scripts/envAudit.ts b/server/src/scripts/envAudit.ts
+index 4b3f3d8..de4105a 100644
+--- a/server/src/scripts/envAudit.ts
++++ b/server/src/scripts/envAudit.ts
+@@ -39,12 +39,6 @@ const SOURCES: readonly Source[] = [
+       /\brequiredString\(['"]([A-Z][A-Z0-9_]+)['"]\)/g,
+     ],
+   },
+-  {
+-    dir: join(ROOT, 'server/listener/src'),
+-    extensions: ['.py'],
+-    skip: () => false,
+-    patterns: [/\benviron(?:\.get)?\(\s*["']([A-Z][A-Z0-9_]+)["']/g, /\benv\.get\(\s*["']([A-Z][A-Z0-9_]+)["']/g, /_id_list\(env,\s*["']([A-Z][A-Z0-9_]+)["']/g],
+-  },
+   {
+     dir: join(ROOT, 'client'),
+     extensions: ['.ts', '.tsx'],

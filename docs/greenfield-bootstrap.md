@@ -1,159 +1,192 @@
-# Greenfield repo bootstrap
+# Option: move to a new repo
 
-Status: draft. No target repo exists yet, so this is a layout and a copy list,
-plus a small scaffold under [`greenfield/`](greenfield/).
+Status: **proposed, waiting on the owner.** No repo has been created. This
+document shows what a new RelayDesk-only repo would take, so it can be compared
+with [PR #16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16), which
+migrates this repo in place.
 
-The new repo trades RelayDesk alerts instead of Discord messages. It keeps this
-repo's trader, brokers and dashboard, and leaves behind the Listener, the
+The new repo would trade RelayDesk alerts instead of Discord messages. It keeps
+the trader, brokers and dashboard, and ends up without the Listener, the
 `messages` table and the text parsers. The plan calls the parser "Jester"; in
 this codebase it is **Jev** (`pipeline/jev.ts`, `pipeline/decide.ts`).
 
-Source commit for everything below: `407a3bd`.
+Written against commit `407a3bd`.
 
-## Decisions needed
+## Decisions for the owner
 
-1. **New repo or in-place?** This document follows the plan's locked decision, a
-   separate repo. [PR #16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16)
-   describes migrating this repo in place. Only one should go ahead.
-2. **How do positions close?** PR #16's v1 mapper accepts only RelayDesk `entry`
-   events. With default settings (`exitMode: 'caller'`, Max Loss off) nothing
-   would then sell a position automatically. Before live trading, either map
-   RelayDesk exits or require `exitMode: 'ladder'` or Max Loss on every account.
-3. **Repo name and URL.** The scaffold uses the placeholder `greenfield-trader`.
+1. **New repo or this one?** Steps 2 to 7 below are much the same work either way.
 
-## Layout
+   | | New repo | In place |
+   |---|---|---|
+   | Database | Starts empty: users sign in, reconnect brokers and choose Callers again | Existing users and trades stay, and the tables change under a live database |
+   | While building | This repo keeps running untouched | Changes land beside the running trader |
+   | Deployment | New Railway project, database and domain | Existing ones |
 
-`=` copy unchanged, `~` copy then edit, `+` new.
+2. **How do positions close?** No RelayDesk exit has been captured, and the mapper
+   in [PR #21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21) trades
+   entries only. Until exits can be mapped, an account needs its own; see
+   [Before live trading](#before-live-trading).
 
-```text
-greenfield-trader/
-├── .env.example                      ~ scaffold: greenfield/.env.example
-├── .github/workflows/test.yml        =
-├── .railway/railway.ts               ~ RelayDesk secrets replace Discord ones
-├── CONTEXT.md                        ~ Message -> Ingest event; drop Listener
-├── Dockerfile.client                 =
-├── client/                           = except the files listed below
-├── docs/
-│   ├── adr/0001-ingest-events-boundary.md      +
-│   ├── reports/2026-10-20-bun-tls-upgrade-leak.md  = (why the server runs on Node)
-│   └── specs/0001-caller-following.md          =
-├── server/
-│   ├── Dockerfile.server             ~ drop uv, Python and git
-│   ├── docker-compose.yml            ~ drop ollama
-│   ├── package.json                  ~ scaffold: greenfield/server/package.json
-│   └── src/
-│       ├── index.ts                  ~ supervise the RelayDesk worker
-│       ├── relaydesk/                + auth, worker, alert schema, mapper
-│       ├── shared/                   ~ config, types
-│       └── trader/
-│           ├── alpaca/ robinhood/ broker/   =
-│           ├── book/                 = except track.ts
-│           ├── pipeline/             ~ execute, riskFilter, summarize unchanged
-│           ├── db/ db.ts             ~ ingest_events, ingest_verdicts
-│           ├── poller.ts             ~ drains ingest_events
-│           └── fills, lots, stops, maxLoss, dailyLoss, ladderMonitor, auth   =
-├── supabase/migrations/              + one baseline, no history
-└── tools/relaydesk-capture/          = from PR #16
+## The first commit
+
+[`greenfield/copy-list.txt`](greenfield/copy-list.txt) is the exact list of files
+to copy. To build the copy and test it:
+
+```bash
+docs/greenfield/check-copy.sh ../new-repo   # must be empty or not exist yet
 ```
 
-## Copy unchanged
+The script copies the list into the empty folder, applies
+[`first-commit.patch`](greenfield/first-commit.patch), then runs the same install,
+typecheck, tests and `env:audit` as `test.yml`. CI runs it when
+`docs/greenfield/` changes. The patch stops `env:audit` from scanning the Listener
+folder, which is not copied.
 
-| Area | Files |
-|------|-------|
-| Brokers | [`robinhood/`](../server/src/trader/robinhood/), [`alpaca/`](../server/src/trader/alpaca/), [`broker/`](../server/src/trader/broker/), [`adapters.ts`](../server/src/trader/adapters.ts), [`credentials.ts`](../server/src/trader/credentials.ts) |
-| Execution and risk | [`execute.ts`](../server/src/trader/pipeline/execute.ts), [`riskFilter.ts`](../server/src/trader/pipeline/riskFilter.ts), [`summarize.ts`](../server/src/trader/pipeline/summarize.ts), [`dailyLoss.ts`](../server/src/trader/dailyLoss.ts) |
-| Positions and exits | [`lots.ts`](../server/src/trader/lots.ts), [`fills.ts`](../server/src/trader/fills.ts), [`stops.ts`](../server/src/trader/stops.ts), [`brokerStops.ts`](../server/src/trader/brokerStops.ts), [`maxLoss.ts`](../server/src/trader/maxLoss.ts), [`ladderMonitor.ts`](../server/src/trader/ladderMonitor.ts), [`book/ladder.ts`](../server/src/trader/book/ladder.ts), [`book/monitor.ts`](../server/src/trader/book/monitor.ts) |
-| Sessions and events | [`auth.ts`](../server/src/trader/auth.ts), [`events.ts`](../server/src/trader/events.ts), [`logger.ts`](../server/src/shared/logger.ts), [`expansion.ts`](../server/src/shared/expansion.ts) |
-| Dashboard | [`client/`](../client/), including `bun.lock`, minus the files under "Leave behind" |
+**The first commit still contains the parsers, recaps and futures expansion.** The
+trader imports them, so a copy without them does not compile. Copying them and
+removing them one step at a time keeps every commit passing.
 
-Keep `bun.lock`. Most TanStack packages are pinned to `latest`, and a fresh
-install without the lockfile broke vitest in the rehearsal.
+It is not ready to run or deploy: `src/index.ts` and `Dockerfile.server` still
+expect the Listener, and `.railway/railway.ts` still describes this repo's
+Railway project. Do not run a `railway config` command in the copy before step 2.
 
-## Copy, then edit
-
-| File | Edit |
-|------|------|
-| [`pipeline/index.ts`](../server/src/trader/pipeline/index.ts) | Replace the parser step in `resolveCallout` with the RelayDesk mapper. Remove embed flattening, the Jev branches, the options-text guard and expansion routing. Keep the Following gate, risk, daily loss, entry check, sizing, lot matching and submit. |
-| [`poller.ts`](../server/src/trader/poller.ts) | Drain `ingest_events`; remove the recap and deleted-message branches. Keep the rules under "Rules the new queue must keep". |
-| [`db.ts`](../server/src/trader/db.ts), [`db/schema.ts`](../server/src/trader/db/schema.ts) | Replace `messages` with `ingest_events` and `ingest_verdicts`; drop the recap tables. |
-| [`server.ts`](../server/src/trader/server.ts) | Drop `/api/recaps/performance`; build the feed from ingest events. |
-| [`trader/index.ts`](../server/src/trader/index.ts) | Remove parser, recap and expansion wiring. |
-| [`src/index.ts`](../server/src/index.ts) | Start the RelayDesk worker instead of the Python Listener. Keep the restart backoff, so a dead worker does not take down exits and Max Loss. |
-| [`shared/types.ts`](../server/src/shared/types.ts) | Replace `DiscordEnvelope`; drop `DECISION_ENGINES`, `CalloutParser` and `LlmProvider`. |
-| [`shared/config.ts`](../server/src/shared/config.ts) | Remove the Discord, Jev, LLM and futures settings; add the RelayDesk ones. |
-| [`book/track.ts`](../server/src/trader/book/track.ts) | Take the ingest event instead of the Discord envelope. |
-| [`envAudit.ts`](../server/src/scripts/envAudit.ts) | Remove the `server/listener/src` source. |
-| [`fakeDb.ts`](../server/src/trader/__tests__/fakeDb.ts), [`devServer.ts`](../server/src/scripts/devServer.ts) | Mirror the new `TraderDb`; most route and monitor tests depend on `fakeDb.ts`, and the local sandbox runs on it. |
-| [`__root.tsx`](../client/src/routes/__root.tsx), [`recaps.tsx`](../client/src/routes/recaps.tsx) | Remove the two `/performance` links; drop the recap query. Recaps still work from tracked positions. |
-
-Rename `messageId` to `ingestEventId` and `authorId` to `callerId` in a separate
-commit after the build is green, so the copy stays reviewable. The dashboard and
-`/api/trades/:messageId/approve` use the same names.
-
-## Leave behind
+### Never copied
 
 | Files | Reason |
 |-------|--------|
-| [`server/listener/`](../server/listener/) | Discord ingest is retired. |
-| [`jev.ts`](../server/src/trader/pipeline/jev.ts), [`decide.ts`](../server/src/trader/pipeline/decide.ts), [`parseCallout.ts`](../server/src/trader/pipeline/parseCallout.ts), [`llm.ts`](../server/src/shared/llm.ts), [`embedText.ts`](../server/src/shared/embedText.ts) | No text parsing or LLM in v1. |
-| [`recaps/`](../server/src/trader/recaps/), `client/src/routes/performance.tsx`, `client/src/components/performance/` | Built from Discord recap posts, which have no RelayDesk source yet. **Keep `performance/format.ts`**: four other components import it. |
-| [`expansion/`](../server/src/trader/expansion/) | Routes futures callers by Discord id, and futures execution is still a stub. |
-| [`supabase/migrations/`](../supabase/migrations/), [`startupSchema.ts`](../server/src/trader/db/startupSchema.ts) | Replaced by one baseline migration. |
-| `actionDemo.ts`, `layaFinetune.py`, `parseCalloutPlayground.ts`, `parseEval.ts`, `backfillFills.ts`, `tickers.json`, `state-smoke/` | Parser tooling, a one-off repair of old rows, or not imported anywhere. |
-| [`context.md`](../context.md), `docs/business/`, the other reports, ADR 0001 and 0002 | History of this repo. `context.md` also collides with `CONTEXT.md` on macOS and Windows. |
+| `server/listener/` | Discord ingest is retired. |
+| `supabase/migrations/`, `supabase/rollback/` | Replaced by a new starting schema (step 4). |
+| `actionDemo.ts` and its test, `layaFinetune.py`, `parseCalloutPlayground.ts`, `parseEval.ts`, `backfillFills.ts`, `tickers.json`, `server/state-smoke/`, `server/scripts/` | Parser tooling, one-off scripts, or not imported. |
+| `README.md`, `context.md`, `docs/business/`, the other reports, ADR 0001 and 0002 | About this repo. The new repo needs its own README. `context.md` also collides with `CONTEXT.md` on macOS and Windows. |
 | `apisec-scan.yml` | Starter template that still names the sample project `VAmPI`. |
-
-## Traps the compiler will not catch
-
-- **Lots depend on the `messages` join.** `lotRows` in `db.ts` gets each buy's
-  Caller from `messages`, and `openOptionLots` drops any lot without one. If the
-  join is not repointed, Max Loss, stops and the ladder see no positions.
-- **`feedVersion` is raw SQL** against `messages`, so it fails only at runtime.
-- **The Listener sends the wake-up.** Its insert calls
-  `pg_notify('messages_captured', …)`. The new worker must notify too, or the
-  poller falls back to its timer.
-- **`LLM_MODEL` is required at import.** Without the `config.ts` edit the server
-  will not boot.
-- **`npm run env:audit` crashes** while it still scans `server/listener/src`, and
-  CI runs it.
-- **`minConfidence` stops filtering** if the mapper gives every callout a
-  confidence of 1. Hide the setting or define a real value.
-
-## Rules the new queue must keep
-
-These prevent double orders today and must survive the move to `ingest_events`:
-
-1. Claim a row atomically before handling it.
-2. Write the verdict first and `processed_at` only after every account has run.
-3. If a row has a verdict but no `processed_at`, finish the mark. Never fan out again.
-4. Record anything older than two minutes as `missed`; never trade it.
-5. Keep one trade row per account per event, enforced by a unique index.
 
 ## Steps
 
-1. Create an empty repo with fresh history. Record `407a3bd` in the first commit.
-2. Copy the unchanged and to-edit files, then lay `docs/greenfield/` over them.
-3. Fix the compiler errors, then the traps above.
-4. Write the baseline migration ([notes](greenfield/supabase/migrations/README.md)).
-5. Add `relaydesk/` ([notes](greenfield/server/src/relaydesk/README.md)) once the
-   feasibility report is a "go".
-6. Do the rename commit.
-7. Deploy with `TRADE_EXECUTION_MODE=paper_only` until decision 2 is settled.
+1. **Copy.** Run the script, then `git init` in the folder and commit. Record
+   `407a3bd`, or the commit you copied from, in the message.
+2. **Remove the Listener's leftovers.** Edit `src/index.ts` (keep the restart
+   backoff for the RelayDesk worker, so a dead worker does not take down exits and
+   Max Loss), `Dockerfile.server` (drop uv, Python and git), `docker-compose.yml`
+   and `CONTEXT.md`. In `.railway/railway.ts`, change the project, repo and secrets.
+3. **Remove recaps and the futures expansion.** Delete `trader/recaps/`,
+   `trader/expansion/`, `client/src/routes/performance.tsx` and
+   `client/src/components/performance/`, except `format.ts`, which other
+   components import. Run `bun run generate-routes`; the typecheck then points at
+   the two dead links in `__root.tsx`. Recaps still work from tracked positions.
+4. **Switch to `ingest_events`.** Start from the schema in
+   [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23)
+   ([what it lacks](greenfield/supabase/migrations/README.md)), then port the files
+   under [Files to edit](#files-to-edit) with the mapper from PR #21.
+5. **Delete the parser hot path:** `jev.ts`, `decide.ts`, `parseCallout.ts`,
+   `llm.ts`, `embedText.ts` and their tests. Replace `server/package.json` and
+   `.env.example` with the ones in [`greenfield/`](greenfield/), then run
+   `npm install` to update the lockfile. That removes 23 packages and changes no
+   other version.
+6. **Add the worker** from
+   [PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31)
+   ([notes](greenfield/server/src/relaydesk/README.md)) once the
+   [feasibility checklist](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25)
+   is a "go".
+7. **Rename** `messageId` to `ingestEventId` and `authorId` to `callerId` in a
+   separate commit. The dashboard and `/api/trades/:messageId/approve` use the same names.
+8. **Deploy** with `TRADE_EXECUTION_MODE=paper_only` until
+   [Before live trading](#before-live-trading) is met.
 
-Users sign in and connect their brokers again, because no data is migrated.
-Following starts empty, because the saved ids are Discord author ids.
+If the capture tools move too, take them from
+[PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27) once its review
+fixes are in, not from PR #16. Captures are never committed, sanitized or not.
 
-## Rehearsal
+## Files to edit
 
-The copy list was tested on a scratch export of `407a3bd`:
+| File | Edit |
+|------|------|
+| [`pipeline/index.ts`](../server/src/trader/pipeline/index.ts) | Replace the parser step in `resolveCallout` with the mapper. Remove embed flattening, the Jev branches, the options-text guard and expansion routing. Keep risk, daily loss, entry check, sizing, lot matching and submit. Change the Following gate: it decides who **buys**, while a Caller's exit also reaches accounts still holding a position from them ([PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), "Who trades"). |
+| [`poller.ts`](../server/src/trader/poller.ts) | Drain pending `ingest_verdicts`; remove the recap and deleted-message branches. Follow [Queue rules](#queue-rules). |
+| [`db.ts`](../server/src/trader/db.ts), [`db/schema.ts`](../server/src/trader/db/schema.ts) | Replace `messages` and the recap tables with the PR #23 tables. Delete `startupSchema.ts`: the new schema already has its columns. |
+| [`server.ts`](../server/src/trader/server.ts) | Drop `/api/recaps/performance`; build the feed from ingest events. |
+| [`trader/index.ts`](../server/src/trader/index.ts) | Remove parser, recap and expansion wiring. |
+| [`shared/types.ts`](../server/src/shared/types.ts), [`shared/config.ts`](../server/src/shared/config.ts), [`vitest.config.ts`](../server/vitest.config.ts) | Remove the Discord, Jev, LLM and futures types and settings; add the RelayDesk ones. |
+| [`book/track.ts`](../server/src/trader/book/track.ts) | Take the ingest event instead of the Discord envelope. |
+| [`fakeDb.ts`](../server/src/trader/__tests__/fakeDb.ts), [`devServer.ts`](../server/src/scripts/devServer.ts) | Mirror the new `TraderDb`. Most route and monitor tests depend on `fakeDb.ts`. |
+| [`ladderMonitor.ts`](../server/src/trader/ladderMonitor.ts), [`maxLoss.ts`](../server/src/trader/maxLoss.ts) | No change to compile. Per-Caller settings will need both changed ([PR #22](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/22)). |
+
+Everything else is used as copied. Keep `client/bun.lock`: most TanStack packages
+are pinned to `latest`, and a fresh install without it broke vitest.
+
+### Traps the compiler will not catch
+
+- **Lots depend on the `messages` join.** `lotRows` in `db.ts` gets each buy's
+  Caller from `messages`, and `openOptionLots` drops any lot without one. If the
+  join is not repointed, stops and the ladder see no positions.
+- **`feedVersion` is raw SQL** against `messages`, so it fails only at runtime.
+- **The Listener sends the wake-up**, `pg_notify('messages_captured', …)`. The new
+  worker must notify too, or the poller falls back to its timer.
+- **`LLM_MODEL` is required at import.** Without the `config.ts` edit the server
+  will not boot.
+- **`minConfidence` no longer filters.** PR #21 gives every callout a confidence
+  of 1, so hide the setting.
+
+## Queue rules
+
+Keep these from today's code:
+
+1. Claim a row atomically before handling it.
+2. Write the verdict first and `processed_at` only after every account has run.
+3. If a row has a verdict but no `processed_at`, never fan the whole event out again.
+4. Never open a trade from a callout older than two minutes.
+
+**The unique index on `trades` does not prevent a double order.** The order is sent
+first and its row is written afterwards, so the index can only drop the second
+record. The verdict does not fully prevent it either: `setDisposition` logs a failed
+write and trades anyway, and the running trader then retries the callout. With the
+real pipeline and poller on a fake database:
+
+| Failure during one buy | Orders sent | Rows stored |
+|---|---|---|
+| Database down for the verdict, trade and `processed_at` writes, then back | **2** | 1 |
+| Only the trade write fails | 1 | **0** |
+
+The new queue must therefore also:
+
+5. **Stop if the verdict cannot be saved.** No verdict, no fan-out.
+6. **Record, then send.** Save one row per account, in the same transaction as the
+   verdict. Claim that row before sending its order, then update it with the
+   broker's answer. The unique index then does prevent a second order.
+7. **Resume per account after a crash.** Run the rows nobody claimed. Flag rows that
+   were mid-send for a person to check. Today every account not yet reached is
+   skipped, which for an exit means it keeps the position.
+8. **Queue per account, not per event.** Today each callout waits for every account
+   to finish the one before it, so one slow broker delays everybody.
+9. **Give exits their own late rule.** Today an exit older than two minutes is
+   recorded as `missed` and never sold. Alert the user, or sell only what came
+   from that Caller.
+
+## Before live trading
+
+Until RelayDesk exits are mapped, every live account needs **both**:
+
+- **Trim targets** (`exitMode: 'ladder'`), which sell only at or above a gain
+  target. They never sell a losing position. The targets must add up to 100%, or
+  part of a winner is never sold; nothing checks this today.
+- **Max Loss**, which sells only at a loss. It never takes a profit.
+
+Both are off by default, and nothing in the code requires them, so the new repo
+should refuse live trading on an account that lacks either. Even with both on, a
+position that stays between the two levels is held until it expires or someone
+closes it.
+
+## What was tested
+
+On `407a3bd`, Dec 29, 2026:
 
 | Check | Result |
 |-------|--------|
-| Server typecheck after deleting the parser, recap, expansion and poller files | 15 errors in 5 files: `db.ts`, `db/schema.ts`, `trader/index.ts`, `pipeline/index.ts`, `server.ts` |
-| Same, with the scaffold's shorter dependency list | Same 15 errors |
-| Server tests that pass with no edits | 15 suites, 162 tests: brokers, lots, risk, daily loss, ladder |
-| Client without the performance page | 2 type errors, both nav links in `__root.tsx`; all 109 remaining tests pass |
+| `check-copy.sh` into an empty folder | Passes. Server: 1,054 tests passed, 7 skipped because they need Postgres. Client: 109 passed. |
+| The copy after deleting the parsers, recaps, expansion and their tests, with the scaffold's `package.json` | 21 type errors in 9 files, all listed above except the pipeline and poller tests. 16 suites (163 tests) pass unedited. |
+| Client without the performance page | 2 type errors, both links in `__root.tsx`; all 109 tests pass |
 
-The other server suites need `fakeDb.ts`, `server.ts` or `pipeline/index.ts`
-edited before they can load. Nothing was run against RelayDesk, a database or a
-broker.
+Nothing was run against RelayDesk, a database or a broker, and no Docker image was
+built.
+
+The check cannot notice a missing file that install, typecheck and tests never use,
+such as `.gitignore`, the deploy files or `rhConnect.ts`. The list includes them.

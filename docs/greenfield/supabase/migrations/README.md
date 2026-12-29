@@ -1,17 +1,21 @@
 # `supabase/migrations/`
 
-Start with one baseline migration. Do not copy this repo's history: it creates
-tables such as `callouts`, `settings` and `broker_connections` that later files drop.
+Start from the files in `sql/greenfield/` on
+[PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23). Do not copy
+this repo's history: it creates tables such as `callouts`, `settings` and
+`broker_connections` that later files drop.
 
-| Table | Source |
-|-------|--------|
-| `users`, `sessions`, `allowed_emails`, `accounts` | Same columns as `server/src/trader/db/schema.ts`. Include the two daily-loss columns that `startupSchema.ts` adds at boot. |
-| `trades` | Same, with `ingest_event_id` in place of `message_id`. Keep the unique index on account and event. |
-| `callers`, `tracked_callouts` | Same, keyed by `caller_id` and `ingest_event_id`. |
-| `ingest_events`, `ingest_verdicts` | New. The ingest ADR and schema task own their columns. |
+PR #23 defines `users`, `accounts`, `callers`, `ingest_events`, `ingest_verdicts`,
+`trades` and `exit_lots`. A Caller's key is our own uuid, with the Discord and
+RelayDesk ids stored beside it.
 
-Not carried over: `messages`, `callouts`, `recaps`, `recap_insights`, `settings`,
-`broker_connections`.
+Still to add:
+
+| Table | Notes |
+|-------|-------|
+| `sessions`, `allowed_emails` | Sign-in. Same columns as `server/src/trader/db/schema.ts`. |
+| `tracked_callouts` | Same, but keyed by ingest event and the new Caller id. |
+| Settings per account and Caller | Requested by the owner; [PR #22](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/22) describes them. No PR has a table yet. |
 
 Take check constraints and indexes from the old migrations, because `schema.ts`
 leaves them out on purpose. Keep row level security on with no policies.

@@ -3,18 +3,21 @@
 The only new server module. It reads RelayDesk and writes `ingest_events`. It
 never places a trade and never imports from `trader/broker/`.
 
-| File | Job |
-|------|-----|
-| `auth.ts` | Exchange the Firebase refresh token for an ID token before the old one expires (about an hour). |
-| `worker.ts` | Entry point run by `src/index.ts`. Read alerts, insert each one once by `external_id`, then notify the poller. |
-| `alert.ts` | `RelayDeskAlert` Zod schema. |
-| `mapToCallout.ts` | Pure function: a valid alert becomes a `Callout`; anything else becomes `failed` with a reason. Called by the pipeline, not the worker. |
-| `__fixtures__/` | Sanitized captures used by the mapper tests. |
+Two open PRs already contain it. Copy from them instead of writing it again:
+
+| Part | Source |
+|------|--------|
+| Sign-in, activity reader, socket, worker and store | [PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31) |
+| `alert.ts` (Zod schema) and `mapAlertToCallout.ts`, a pure function the pipeline calls | [PR #21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21) |
+
+Still missing: PR #31 does not send the `pg_notify` that wakes the poller.
 
 Rules:
 
-- Read only. Beyond the Firebase refresh, send only `GET` requests or read the
-  live socket. The full allowlist is in
-  [PR #16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16), section 2.
+- **Read only.** Beyond the Firebase refresh, send only `GET` requests or listen to
+  the live socket.
 - Store the full `raw` payload even when the schema rejects it.
-- Do not write `alert.ts` from guesses. Its field names come from a real capture.
+- **Never commit a capture, sanitized or not,** in whole or in part. Real payloads
+  hold paid-room content. In `__fixtures__/`, copy only the shape and RelayDesk's
+  own status words, and invent every other value. The full rules are in
+  [PR #19](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/19).

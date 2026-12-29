@@ -1,0 +1,35 @@
+# Files the first commit of a new repo needs, as git pathspecs.
+# `:(exclude)` lines are left out. Tested by check-copy.sh.
+
+# Repo root
+.dockerignore
+.env.example
+.gitignore
+.github/workflows/test.yml
+.railway
+CONTEXT.md
+Dockerfile.client
+
+# Dashboard
+client
+
+# Trader, with its lockfile, configs and tests
+server
+:(exclude)server/listener
+:(exclude)server/scripts
+:(exclude)server/state-smoke
+:(exclude)server/src/scripts/__tests__/actionDemo.test.ts
+:(exclude)server/src/scripts/actionDemo.ts
+:(exclude)server/src/scripts/backfillFills.ts
+:(exclude)server/src/scripts/layaFinetune.py
+:(exclude)server/src/scripts/parseCalloutPlayground.ts
+:(exclude)server/src/scripts/parseEval.ts
+:(exclude)server/src/shared/tickers.json
+
+# Supabase CLI settings, without this repo's migrations
+supabase/.gitignore
+supabase/config.toml
+
+# Docs the copied code refers to
+docs/reports/2026-10-20-bun-tls-upgrade-leak.md
+docs/specs/0001-caller-following.md
