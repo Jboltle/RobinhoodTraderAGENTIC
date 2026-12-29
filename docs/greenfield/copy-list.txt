@@ -1,5 +1,6 @@
 # Files the first commit of a new repo needs, as git pathspecs.
-# `:(exclude)` lines are left out. Tested by check-copy.sh.
+# `:(exclude)` lines are left out. `pr:<number> <path>` takes a file from an open
+# PR; replace it with the plain path once that PR merges. Tested by check-copy.sh.
 
 # Repo root
 .dockerignore
@@ -30,6 +31,13 @@ server
 supabase/.gitignore
 supabase/config.toml
 
-# Docs the copied code refers to
+# Docs the copied code or the new specs refer to
+docs/adr/0001-database-as-integration-boundary.md
+docs/adr/0002-jev-decides-the-action.md
 docs/reports/2026-10-20-bun-tls-upgrade-leak.md
 docs/specs/0001-caller-following.md
+
+# The design the new repo is built from
+pr:17 docs/adr/0003-ingest-events-boundary.md
+pr:18 docs/specs/0002-relaydesk-ingest.md
+pr:22 docs/specs/0003-dashboard-relaydesk-ui.md
