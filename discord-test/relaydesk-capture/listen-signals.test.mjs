@@ -626,6 +626,55 @@ test("waits out Retry-After when the socket upgrade is rate limited", async (t) 
   assert.equal(h.transport("upgrade_refused")[0].status, 429);
 });
 
+const WEBHOOK_SECRET = "PLANTED-webhook_secret";
+
+test("webhook URLs and credentials are never written or shown", async (t) => {
+  const discord = `https://discord.com/api/webhooks/123/${WEBHOOK_SECRET}`;
+  const item = entry(1, {
+    discordWebhookUrl: `https://hooks.example.test/${WEBHOOK_SECRET}`,
+    webhook: { id: WEBHOOK_SECRET, token: WEBHOOK_SECRET, alertId: "strat-kept" },
+    webhookKind: "discord",
+    signalName: `Caller ${discord}`,
+    messagePreview: [
+      `before (${discord}), after`,
+      `https://ptb.discordapp.com/api/v10/webhooks/123/${WEBHOOK_SECRET}?wait=true`,
+      `https:\\/\\/discord.com\\/api\\/webhooks\\/123\\/${WEBHOOK_SECRET}`,
+      encodeURIComponent(discord),
+      `https://app.relaydesk.io/api/webhook/${WEBHOOK_SECRET}`,
+    ].join(" "),
+  });
+  const h = await startHarness(t, {
+    listener: { pretty: true },
+    onActivity: () => ({ body: { items: [item] } }),
+  });
+  await waitFor(() => h.events().length === 1 && h.transport("authenticated").length === 1, "backlog");
+  h.push({ v: 1, event: "signal_received", data: { alertId: "strat-9", note: discord } });
+  await waitFor(() => h.events().length === 2, "socket event");
+  h.push({ type: "auth_error", message: `refused ${discord}` });
+  await waitFor(() => h.transport("auth_error").length === 1, "refusal");
+  await h.stop();
+
+  const output = JSON.stringify(h.records()) + h.logs.join("\n");
+  assert.ok(!output.includes(WEBHOOK_SECRET));
+  const { raw } = h.events()[0];
+  assert.equal(raw.webhookKind, "discord");
+  assert.equal(raw.webhook.alertId, "strat-kept");
+  assert.match(raw.messagePreview, /^before \(<webhook>\), after <webhook>/);
+});
+
+test("callouts written with @ and no spaces are saved unchanged", async (t) => {
+  const messagePreview = "BTO XYZ 500c@1.25 exp 1/18, XYZ@250.50, 100P@0.45, avg@2.10";
+  const h = await startHarness(t, {
+    onActivity: () => ({ body: { items: [entry(1, { messagePreview })] } }),
+  });
+  await waitFor(() => h.events().length === 1, "backlog");
+  h.push({ v: 1, event: "signal_received", data: { alertId: "strat-9", messagePreview } });
+  await waitFor(() => h.events().length === 2, "socket event");
+  await h.stop();
+  assert.equal(h.events()[0].raw.messagePreview, messagePreview);
+  assert.equal(h.events()[1].raw.data.messagePreview, messagePreview);
+});
+
 test("only the owner can read the output file", async (t) => {
   const h = await startHarness(t, { onActivity: () => ({ body: { items: [entry(1)] } }) });
   await waitFor(() => h.events().length === 1, "a record");

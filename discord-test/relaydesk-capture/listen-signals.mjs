@@ -75,6 +75,18 @@ const PLAUSIBLE_TIME_MS = { min: Date.UTC(2000, 0), max: Date.UTC(2100, 0) };
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const USABLE_TOKEN = /^[\x21-\x7e]+$/;
 const JWT = /eyJ[\w-]+(\.[\w-]*)*/g;
+/** Matches plain, JSON-escaped and percent-encoded URLs, and stops where the callout's text resumes. */
+const WEBHOOK_URL = (() => {
+  const slash = String.raw`(?:\\?/|%2F)`;
+  const scheme = String.raw`(?:https?(?::|%3A)${slash}{2})?(?:[\w-]{1,63}\.){0,3}`;
+  const discord = String.raw`discord(?:app)?\.com(?::\d+)?${slash}api${slash}(?:v\d+${slash})?webhooks`;
+  const relayDesk = String.raw`relaydesk\.io[^\s"'<>]{0,200}?webhooks?`;
+  const rest = String.raw`(?:\\/|[\w\-./?=&%:~+])*`;
+  return new RegExp(`${scheme}(?:${discord}|${relayDesk})${slash}${rest}`, "gi");
+})();
+const WEBHOOK_CREDENTIAL_FIELD = /webhook.*(url|token|id|secret)$/i;
+const CREDENTIAL_FIELD = /^(url|token|id|secret)$/i;
+const REDACTED_WEBHOOK = "<webhook>";
 const MAX_REASON_LENGTH = 200;
 const FRESH_TOKEN_HINT = "paste a fresh RELAYDESK_BEARER into .env";
 const RATE_LIMIT_HEADERS = ["limit", "remaining", "reset"].flatMap((name) => [
@@ -144,6 +156,21 @@ export function createBearerSource(readCandidates) {
 
 const withoutTokens = (text, token) =>
   (token ? text.replaceAll(token, "<token>") : text).replace(JWT, "<token>");
+
+const isWebhookCredential = (name, parentName) =>
+  WEBHOOK_CREDENTIAL_FIELD.test(name) || (/webhook/i.test(parentName) && CREDENTIAL_FIELD.test(name));
+
+/** Anyone holding a webhook URL can send alerts through it, so it is treated like a password. */
+function withoutWebhooks(value, name = "", parentName = "") {
+  if (value == null || typeof value === "boolean") return value;
+  if (isWebhookCredential(name, parentName)) return REDACTED_WEBHOOK;
+  if (typeof value === "string") return value.replace(WEBHOOK_URL, REDACTED_WEBHOOK);
+  if (Array.isArray(value)) return value.map((item) => withoutWebhooks(item, name, parentName));
+  if (!isObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [key, withoutWebhooks(child, key, name)]),
+  );
+}
 
 function refusalReason(body, token) {
   const reason = isObject(body)
@@ -442,14 +469,14 @@ function createRecorder({ outputDir, pretty, log, runId, maxUpdatesPerItem }) {
   const append = (record) => {
     const day = new Date().toISOString().slice(0, 10);
     const path = join(outputDir, `relaydesk-signals-research-${day}.jsonl`);
-    appendFileSync(path, `${JSON.stringify({ runId, ...record })}\n`, { mode: 0o600 });
+    appendFileSync(path, `${JSON.stringify(withoutWebhooks({ runId, ...record }))}\n`, { mode: 0o600 });
   };
 
   /** Connection, auth and rate-limit facts, for the auth and rate-limit questions. */
   const transport = (source, kind, details = {}, { isRoutine = false } = {}) => {
     append({ record: "transport", at: new Date().toISOString(), source, kind, ...details });
     if (isRoutine) return;
-    const text = Object.keys(details).length ? ` ${JSON.stringify(details)}` : "";
+    const text = Object.keys(details).length ? ` ${JSON.stringify(withoutWebhooks(details))}` : "";
     log(`[${source}] ${kind}${text}`);
   };
 
@@ -492,11 +519,12 @@ function createRecorder({ outputDir, pretty, log, runId, maxUpdatesPerItem }) {
         raw: event,
       });
 
+      const shownEvent = withoutWebhooks(event);
       const lag = lagMs == null ? "" : ` lag=${(lagMs / 1000).toFixed(1)}s from ${time.field}`;
       const label = backlog ? `${status}, backlog` : status;
       const changes = match.changedFields ? ` changed=${match.changedFields.join(",")}` : "";
-      log(`[${label}] [${source}] ${summarizeEvent(event)}${lag}${changes}`);
-      if (pretty) log(JSON.stringify(event, null, 2));
+      log(`[${label}] [${source}] ${summarizeEvent(shownEvent)}${lag}${changes}`);
+      if (pretty) log(JSON.stringify(shownEvent, null, 2));
     },
   };
 }

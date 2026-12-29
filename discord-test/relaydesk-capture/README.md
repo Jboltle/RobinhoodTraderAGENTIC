@@ -47,7 +47,7 @@ Output is `out/relaydesk-signals-research-YYYY-MM-DD.jsonl`, one JSON object per
 | `changedFields` | On updates: the fields that differ from the last version seen, such as `counts.filled` |
 | `eventTime`, `eventTimeField` | The payload's own time and the field it came from. `occurredAt` is preferred over a frame's `ts` |
 | `lagMs` | Receive time minus `eventTime`. Null for backlog and updates. Only compare lags that have the same field name in `eventTimeField` |
-| `raw` | The untouched payload |
+| `raw` | The payload, unchanged except that webhook URLs, tokens and ids become `<webhook>` |
 
 The summary's `liveCoverage` counts live alerts:
 
