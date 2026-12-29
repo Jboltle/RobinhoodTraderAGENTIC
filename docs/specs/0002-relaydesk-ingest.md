@@ -182,19 +182,33 @@ Of the 1,925 captured trims and exits, 86% name a contract the Caller had entere
 
 ### How much a trim sells
 
-**Every "Close or trim" update trims by the user's %, also when it repeats** (owner's decision, 2026-12-29). They are automatic price updates, up to 53 for one contract, and the owner chose this knowing that.
+**Every "Close or trim" update trims the user's % of what is left, also when it repeats** (owner's decision, 2026-12-29). So trims get smaller, and **at least one contract stays** until the Caller is fully out, one of the user's own exits or Max Loss fires, or the user closes it. They are automatic price updates, up to 53 for one contract, and the owner chose this knowing that.
 
-- **The setting is `callerTrimPct`**, above 0 and up to 100, per broker account and, if the user wants, per Caller. **It has no default.** Without it an account can't use the Caller's exits or both: trading can't be turned on, and a buy is refused as `caller_trim_required`. If it is missing all the same when a trim comes, the trim is flagged. A Sell needs no %.
-- **Still open: % of what?** Of the contracts first bought, or of what is left. The owner has been asked, and nothing below depends on it. With 10 contracts and 25%:
+- **The setting is `callerTrimPct`**, above 0 and below 100, per broker account and, if the user wants, per Caller. **It has no default.** Without it an account can't use the Caller's exits or both: trading can't be turned on, and a buy is refused as `caller_trim_required`. If it is missing all the same when a trim comes, the trim is flagged. A Sell needs no %.
+- **A purchase with one contract left is never trimmed**, so one that bought a single contract never is.
 
-| The % is of | Contracts sold by each update | All sold after |
+**What is left** is worked out for each purchase, after [locking it](#selling-without-selling-twice). It is what the buy has filled so far, less every contract that a saved sale has sold or may still sell:
+
+| A sale of that purchase | Its contracts |
+| --- | --- |
+| Being sent, working, or with an unknown answer, whoever started it | Gone, from the moment the sale is saved, before the broker answers |
+| Filled | Gone |
+| Ended without filling completely | What filled is gone. The rest is left again, for later trims. |
+| Waiting for approval, never sent | Still left |
+
+If the broker's position less its working sales is lower, the lower number counts.
+
+**So two quick updates never count the same contracts twice.** The trim's sale is saved before the lock is released, and the second update waits for that lock. With 10 contracts and 25%, the first saves a sale of 2. The second then counts 8, even if the first has not filled. If the first sale fails later, the second is not worked out again. The next update counts those 2 as left.
+
+**When the % is not a whole number of contracts (proposal):** whole contracts are sold, and the fraction is kept for that purchase's next trim, as own targets do today. A kept fraction never takes the last contract: the trim then sells all but one, and the fraction is dropped. Without this, 3 contracts at 25% would never be trimmed.
+
+| Bought, at 25% | Sold by each update | Then |
 | --- | --- | --- |
-| What was bought | 2, 3, 2, 3 | 4 updates |
-| What is left | 2, 2, 2, 1, 0, 1, 1, 0, 0, 0, 1 | 11 updates |
+| 10 | 2, 2, 2, 1, 0, 1, 1 | 1 stays |
+| 2 | 0, 1 | 1 stays |
+| 1 | 0 | 1 stays |
 
-"Bought" means what filled. "Left" leaves out contracts that another sale is already selling.
-
-**When the % is less than one contract (proposal):** nothing is sold yet, and the fraction is kept for that purchase's next trim. Whole contracts go out, and the rest carries over, as own targets do today. One contract at 25% is sold by the fourth update. Selling at least one each time would close a small position on the first update; dropping the fraction would never trim it. Activity says "Too small to trim: a quarter of a contract is kept for the next one."
+Activity says "Too small to trim: half a contract is kept for the next one." or "Not trimmed: this is your last contract."
 
 **The same message never trims twice:**
 
@@ -208,17 +222,17 @@ Of the 1,925 captured trims and exits, 86% name a contract the Caller had entere
 | Beside | What happens |
 | --- | --- |
 | Own targets, with "both" | Each sells its own share. An update at +25% and an own target at +25% can both sell at the same moment. A target still sells its share of what was bought, but never more than is left. **Proposed:** a copied trim doesn't count as a target, so it doesn't start breakeven or a trailing stop. |
-| Own stops, time stop and end-of-day close | They close whatever the trims left. |
+| Own stops, time stop and end-of-day close | They close whatever the trims left, the last contract included. |
 | Max Loss | Never waits for a trim. It takes over a trim's sale that got no answer, and leaves a market sale that is working to finish. |
-| A limit sale still waiting to fill, such as an own target | The trim never cancels it and sells only what is free. **Proposed:** what it couldn't get is not made up later. A Sell does take those contracts back. |
+| A limit sale still waiting to fill, such as an own target | Its contracts don't count as left, and the trim never cancels it. A Sell does take those contracts back. |
 | A sale waiting for approval that was never sent | It holds nothing, so the trim goes ahead. On approval the waiting sale is cut to what is left. |
 | A sale that may already have been sent | Its contracts stay taken. The trim sells from the rest. |
 | A buy that has not fully filled | The unfilled rest is [cancelled](#when-the-buy-has-to-be-cancelled), as for any copied exit. |
 | Another closing message seconds later | Nothing is left, so it does nothing. |
 
-- **Several purchases of one contract** from that Caller, from any feed, are each trimmed by their own % and keep their own fraction. They go out as one sale.
+- **Several purchases of one contract** from that Caller, from any feed, are each trimmed by their own % and keep their own fraction. They go out as one sale. **Proposed:** each keeps its last contract, so two purchases keep two.
 - **If the broker refuses a trim,** it is over and the user is told. The next update trims its own share, not the refused one as well.
-- **Trims that wait for approval (proposal)** are late ones, those that come while the market is closed, and all of them on an account that asks first. Their share and fraction are worked out on approval; a rejected one changes nothing. After an outage there can be dozens, so the dashboard shows them as one group per position, with one button for all. A Sell for the same position ends them.
+- **Trims that wait for approval (proposal)** are late ones, those that come while the market is closed, and all of them on an account that asks first. Each is worked out when it is approved, oldest first and one at a time, so they don't count the same contracts either; a rejected one changes nothing. After an outage there can be dozens, so the dashboard shows them as one group per position, with one button for all. A Sell for the same position ends them.
 
 ### If a stock alert arrives
 
@@ -709,7 +723,7 @@ Without test 6 they can cost at most $50.01.
 - **Mapper seam**: one test per row of the judging table. A priced entry gives the expected limit buy; an entry with a null or absent price gives a `callout` marked `unpriced` (`missing_price` until the switch), and an unreadable one gives `invalid_alert`; unknown extra fields are tolerated.
 - **Ingest seam**: the same item read twice gives one event. A signal frame causes a read at once and stores nothing itself. After an outage longer than 24 hours, either every event since the last one stored is read, or a gap row is saved, the operator is alerted and holders get a notice. A crash between the gap and the events after it loses neither. An alert that is hours old but new to us is never bought.
 - **Exits from messages**: one test per row of both tables. A full contract sells across the Caller's feeds. A ticker sells only with one open trade of the Caller, also when the account holds one and the Caller has two. A gap, an event without a verdict, an unreadable entry in that ticker, a contradicting strike and a cut-off message are each flagged and sell nothing. An exit doesn't reach a purchase called after it.
-- **Trims**: 2 contracts at 25% sell 0, 1, 0, 1 if the % is of what was bought. Two updates with the same text at different times each trim. The same item read twice, a restart at any point, and a copy with another id trim once. A purchase that sold nothing still has its record. Without a %, trading can't be turned on and a trim is flagged, but a Sell still closes.
+- **Trims**: At 25%, 10 contracts sell 2, 2, 2, 1, 0, 1, 1 and then nothing more, and 2 sell 0, 1. The last contract is sold only by a Sell, an own exit, Max Loss or the user. Two updates at the same moment, also in two traders, sell 2 and 2 of 10 while the first sale is being sent, working or unanswered. If the first ends unfilled, the third update counts its contracts again. Approving several waiting trims at once gives the same numbers as one by one. Two updates with the same text at different times each trim. The same item read twice, a restart at any point, and a copy with another id trim once. A purchase that sold nothing still has its record. Without a %, trading can't be turned on and a trim is flagged, but a Sell still closes.
 - **Trims beside other exits**: one test per row of that table, and 53 updates with targets, a stop and Max Loss running. The account never sells more than it holds.
 - **Feeds**: following a Caller buys from each of their risk feeds, also a new one, and never from a test feed. Moving a feed changes the Caller everywhere, or nowhere.
 - **Partly filled buy**: 1 of 3 is filled and sold, and the user has unfollowed the Caller. A Sell still reaches the account, and what fills later is cancelled or sold.
@@ -762,8 +776,7 @@ Without test 6 they can cost at most $50.01.
 
 - **Should a slightly late exit sell by itself?** This spec always asks. The alternative is to sell automatically up to a set age, such as 15 minutes: fewer stranded positions while the user is away, at a price further from the Caller's.
 - **How does a user hear about a late exit with the dashboard closed?** Notifications outside the browser are out of scope in spec 0003, so as specified they would not. Max Loss, if set, is the only protection until one exists.
-- **Is the trim % of what was bought, or of what is left?** Asked on 2026-12-29. See [How much a trim sells](#how-much-a-trim-sells).
-- **Are the proposals for copied exits right?** The main ones: the Caller's own trims also sell the user's %, a fraction of a contract is kept for the next trim, and feeds are grouped by name.
+- **Are the proposals for copied exits right?** The main ones: the Caller's own trims also sell the user's %, a fraction of a contract is kept for the next trim, each purchase keeps its own last contract, and feeds are grouped by name.
 - **Is the rule for [a buy that arrives late](#a-buy-that-arrives-late-proposal) right?** It is a proposal.
 - **Is 90 days right for raw events, and what is deleted if permission ends?** Suggested: stop the worker, delete every `raw` payload, and keep our own trades and verdicts.
 
