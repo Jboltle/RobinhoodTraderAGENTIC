@@ -84,8 +84,8 @@ describe('/api/trades/:messageId/approve|reject', () => {
     side: 'buy' as const,
     assetType: 'equity' as const,
     quantity: 4,
-    orderType: 'market' as const,
-    limitPrice: null,
+    orderType: 'limit' as const,
+    limitPrice: 170,
     option: null,
     orderId: null,
     status: null,
@@ -417,6 +417,65 @@ describe('/api/trades/:messageId/approve|reject', () => {
     });
   });
 
+  describe('a parked stock sell', () => {
+    const PARKED_SHARES = 12;
+
+    const parkSell = () =>
+      harness.db.seedDecision(
+        ACCOUNT_ID,
+        decisionFixture('msg-exit', {
+          kind: 'pending_approval',
+          ticker: 'XYZ',
+          action: 'sell',
+          order: {
+            symbol: 'XYZ',
+            side: 'sell',
+            assetType: 'equity',
+            option: null,
+            quantity: PARKED_SHARES,
+            orderType: 'market',
+            limitPrice: null,
+            orderId: null,
+            status: null,
+          },
+        })
+      );
+    const approve = () => send('POST', '/api/trades/msg-exit/approve', {});
+
+    it.each([
+      { held: 20, sold: PARKED_SHARES },
+      { held: 5, sold: 5 },
+    ])('approving it with $held shares held sells $sold', async ({ held, sold }) => {
+      parkSell();
+      harness.fakeBroker(ACCOUNT_ID).getPositions.mockResolvedValue([equityPosition('XYZ', held)]);
+
+      expect((await approve()).json()).toMatchObject({ decision: { kind: 'submitted', order: { quantity: sold } } });
+      expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ side: 'sell', quantity: sold })
+      );
+    });
+
+    it('approving it once the shares are gone submits nothing', async () => {
+      parkSell();
+      harness.fakeBroker(ACCOUNT_ID).getPositions.mockResolvedValue([]);
+
+      expect((await approve()).json()).toMatchObject({ decision: { kind: 'rejected' } });
+      expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).not.toHaveBeenCalled();
+    });
+
+    it('stays pending when the shares held cannot be read', async () => {
+      parkSell();
+      harness.fakeBroker(ACCOUNT_ID).getPositions.mockRejectedValue(new Error('positions unavailable'));
+
+      const response = await approve();
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ code: 'still_pending' });
+      expect((await harness.db.listDecisions(ACCOUNT_ID, 1))[0]?.kind).toBe('pending_approval');
+      expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).not.toHaveBeenCalled();
+    });
+  });
+
   it('with broker-side stops off: approve sells with no cancel attempt and leaves the stored stop id', async () => {
     const option = { optionType: 'call' as const, strike: 707, expiration: '2026-06-11' };
     const optionOrder = { symbol: 'QQQ', assetType: 'option' as const, option, orderType: 'limit' as const };
@@ -531,6 +590,27 @@ describe('/api/settings', () => {
 
   it('PUT rejects settings that fail schema validation', async () => {
     expect((await send('PUT', '/api/settings', { minConfidence: 5 })).statusCode).toBe(400);
+  });
+
+  it('GET defaults to skipping callouts with no stated price, with 5% slippage', async () => {
+    const { settings } = (await get('/api/settings')).json() as { settings: Record<string, unknown> };
+    expect(settings).toMatchObject({ buyUnpricedCallouts: false, slippagePct: 5 });
+  });
+
+  it.each([0, 2.5, 10])('PUT stores a slippage of %d%%', async (slippagePct) => {
+    expect((await send('PUT', '/api/settings', { buyUnpricedCallouts: true, slippagePct })).statusCode).toBe(200);
+
+    const { settings } = (await get('/api/settings')).json() as { settings: Record<string, unknown> };
+    expect(settings).toMatchObject({ buyUnpricedCallouts: true, slippagePct });
+  });
+
+  it.each([-0.01, 10.01, 500, '5', null])('PUT rejects a slippage of %j and keeps the stored one', async (slippagePct) => {
+    await send('PUT', '/api/settings', { slippagePct: 3 });
+
+    expect((await send('PUT', '/api/settings', { slippagePct })).statusCode).toBe(400);
+
+    const { settings } = (await get('/api/settings')).json() as { settings: Record<string, unknown> };
+    expect(settings.slippagePct).toBe(3);
   });
 
   it('PUT rejects unknown keys instead of silently stripping them', async () => {

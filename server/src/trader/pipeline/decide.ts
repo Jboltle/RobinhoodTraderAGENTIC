@@ -29,8 +29,8 @@ export const REVIEW_MIN = 0.6;
 export const ACT_NOW_MIN = 0.3;
 
 /** A Trim that doesn't say how much sells half. */
-const DEFAULT_TRIM: ExitPortion = { kind: 'fraction', value: 0.5 };
-const SELL_ALL: ExitPortion = { kind: 'all' };
+export const DEFAULT_TRIM: ExitPortion = { kind: 'fraction', value: 0.5 };
+export const SELL_ALL: ExitPortion = { kind: 'all' };
 
 const MENTION = /<(?:@[&!]?|#)\d+>/g;
 const MARKDOWN_LINK = /\[([^\]]*)\]\(<?[^)\s]+>?\)/g;

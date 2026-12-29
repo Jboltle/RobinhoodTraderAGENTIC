@@ -165,6 +165,33 @@ npm run trader
 npm run listener
 ```
 
+### RelayDesk ingest worker (not deployed)
+
+`server/src/relaydesk/` copies RelayDesk activity into `ingest_events` and does nothing else. It writes to the greenfield schema, not this repo's database, so `npm run dev` does not start it.
+
+```bash
+npm run relaydesk:dry-run    # logs what it would store; needs no database
+npm run relaydesk            # SUPABASE_DB_URL must point at a database with the greenfield tables
+```
+
+Both need `RELAYDESK_FIREBASE_API_KEY` and `RELAYDESK_FIREBASE_REFRESH_TOKEN` (see `.env.example`).
+
+- **One row per event.** `external_id` is the activity item's id, and a repeat insert is ignored, so it does not matter what found an item or how often. Only `GET /api/activity` stores events.
+- **Three things ask for a fetch**, and all lead to the same one, one at a time:
+  - A signal frame on RelayDesk's socket: at once, then after 1 and 3 seconds until an entry for its symbol is stored. Frames for the same symbol within 5 seconds count as one callout.
+  - Every connection of the socket.
+  - A regular check every `RELAYDESK_CHECK_INTERVAL_SECONDS` in market hours (5 by default, the pace of RelayDesk's own Activity screen) and every 4 minutes outside them, which keeps the worker-contact alert quiet. RelayDesk's socket seems to announce only entries a bot follows, so exits depend on this check.
+- **It slows down when told to.** After a `429` it waits as long as RelayDesk asks, or a minute and then longer if it does not say or refuses again, then slows the regular check to every 30 seconds for an hour. After other failures it retries within 30 seconds. A signal or reconnect skips every wait except one RelayDesk asked for. `Retry-After` is honored up to 15 minutes. Rate-limit headers are logged hourly and on every failure.
+- **New events are stored at once, even after an outage.** It reads pages until it reaches a stored event. If that is too far back, it saves the missed period in `ingest_status`, stores the newest events, and fills the rest a page at a time between fetches. A restart resumes the fill. The very first run reads back 24 hours.
+- **A period it cannot fill is saved in `ingest_gaps`**, logged as `INGEST GAP` and sent as a one-off alert ([ingest health alerts](docs/ops/ingest-health-alerts.md)). That happens after 300 requests, or when RelayDesk's history ends too soon. Every start repeats the alert until `acknowledged_at` is set.
+- **An event the database refuses** is stored without its content and judged `failed`, so it cannot block the others. The error log gives its id and code, never the message text.
+- **A signal is not a Caller.** One Caller can have several `signalId`s, so `raw` keeps the signal and `caller_id` stays empty until the grouping is decided. Nobody can follow an event without a Caller, so nothing stored here can trade yet.
+- **First write wins.** If RelayDesk changes an entry later under the same id, the change is logged and the stored row stays. If it reuses the id for something else, such as an exit, that is logged and stored as a second event.
+- **Healthy means read and stored.** The worker-contact alert counts only a fetch that got a usable page and saved everything new.
+- **It wakes the trader** with `pg_notify` on `ingest_events_captured` once new rows are committed.
+- **A rejected login stops ingest, not the process.** The worker logs `INGEST STOPPED` at once and then hourly, and makes no more requests. Set a new `RELAYDESK_FIREBASE_REFRESH_TOKEN` and restart it. Outages are retried without a restart.
+- **Read-only.** It sends `GET /api/activity`, the socket's sign-in and pings, and Google's token refresh, and nothing else.
+
 ## Ollama in WSL (local LLM)
 
 Never install Linux GPU drivers inside WSL — the Windows NVIDIA driver is passed through. Verify with:
@@ -298,7 +325,7 @@ Production configuration lives only in Railway variables; no `.env` file ships i
 
 | Service | Variables |
 | --- | --- |
-| trader + Listener | `SUPABASE_DB_URL`, `RH_TOKENS_VAULT_KEY`, `DISCORD_USER_TOKEN`, `DISCORD_ALLOWED_CHANNEL_IDS`, `DISCORD_ALLOWED_AUTHOR_IDS`, `DISCORD_RECAP_CHANNEL_IDS`, `JEV_API_KEY`, `LLM_MODEL`, `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`), `TRADE_EXECUTION_MODE`, `NODE_ENV=production`; optional `LOG_LEVEL`, `JEV_MODEL`, `DECISION_ENGINE`, `KEEP_ALIVE_URL`, `FILL_LOOKBACK_DAYS` |
+| trader + Listener | `SUPABASE_DB_URL`, `RH_TOKENS_VAULT_KEY`, `DISCORD_USER_TOKEN`, `DISCORD_ALLOWED_CHANNEL_IDS`, `DISCORD_ALLOWED_AUTHOR_IDS`, `DISCORD_RECAP_CHANNEL_IDS`, `JEV_API_KEY`, `LLM_MODEL`, `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`), `TRADE_EXECUTION_MODE`, `NODE_ENV=production`; optional `LOG_LEVEL`, `JEV_MODEL`, `DECISION_ENGINE`, `KEEP_ALIVE_URL`, `FILL_LOOKBACK_DAYS`, and `HEALTHCHECKS_INGEST_URL`, `HEALTHCHECKS_WORKER_URL`, `HEALTHCHECKS_NOTICE_URL`, `INGEST_STALE_AFTER_MINUTES` for the [ingest health alerts](docs/ops/ingest-health-alerts.md) |
 | dashboard | `API_URL` only. It is read at runtime by `client/server.ts`; nothing is baked into the bundle, and no secret belongs on this service. |
 
 ### Accounts migration (production)
@@ -424,10 +451,14 @@ Per user, not per environment. Each user owns one row in `settings`, edited from
 | `minConfidence` | 0.7 | Drop callouts the LLM rates below this confidence |
 | `regularHoursOnly` | `true` | Reject orders outside US/Eastern 09:30–16:00 weekdays |
 | `allowLottoTrades` | `false` | Take entries the Caller labels a lotto. Off skips them as `lotto_blocked`; exits of a lotto already held always go through |
+| `buyUnpricedCallouts` | `false` | Buy callouts that state no price, at the live price. Off skips them as `no_stated_price`; exits always go through |
+| `slippagePct` | 5 | How far above the live price a buy with no stated price may go, from 0 to 10%. Priced buys never use it |
 | `followedCallerIds` | `[]` | Which Callers to copy. Empty means nobody, so a new account trades nothing until its owner picks some |
 | `executionMode` | `approval` | This user's own switch: `approval` sizes and parks each trade for a per-row Approve/Reject in the dashboard, `immediate` submits as soon as risk checks pass |
 
-**Sizing has one layer, not two.** Each percentage above is taken directly off buying power — a `medium size` stock callout deploys 2.5%, full stop, with nothing multiplied by anything else. A callout that names no size uses Medium for stock and Small for options. `full` is the per-trade ceiling and everything clamps to it: a callout asking for an explicit $5,000 or 300 shares is trimmed to it, and so is a Small or Medium that a user sets above it, so no callout can ever deploy more than Full.
+**Sizing has one layer, not two.** Each percentage above is taken directly off buying power — a `medium size` stock callout deploys 2.5%, full stop, with nothing multiplied by anything else. A callout that names no size uses Medium for stock and Small for options. A share count, contract count or dollar amount the Caller states on an entry is ignored: only your settings and the size word decide. An exit never sells more than the account holds: it sells the same fraction of your position as the Caller sells of theirs, so 5 of their 10 contracts is half of yours, rounded down. `full` is the per-trade ceiling, and a Small or Medium set above it is trimmed to it. The one exception is an option whose single contract costs more than its size: one contract is still bought if `maxSingleContractPct` allows it.
+
+**A buy with no stated price is skipped unless you turn it on, and is never a market order.** With `buyUnpricedCallouts` off, the default, it is recorded as `no_stated_price` and nothing is sent. With it on, the trader reads a live quote from the account's own broker and places a limit at most `slippagePct` above it, rounded down to a price the broker accepts for that contract ([`server/src/trader/pipeline/unpricedBuy.ts`](server/src/trader/pipeline/unpricedBuy.ts)). Size limits are checked at that limit price. A live quote is a current bid and ask, or the broker's mark when it reports neither: never a last trade, a previous close, a quote with no bid, or one more than 2 minutes old. Without one the buy is skipped as `no_quote`, and so is a buy where no accepted price fits between the live price and your slippage limit; the reason says which. A held one uses your settings as they are when you approve it: it is quoted again, its quantity can shrink to fit the trade's own budget and your size limits at the new price but never grows, the receipt says what changed from the trade you saw, and if you have since turned `buyUnpricedCallouts` off it is not bought. If the quote or your account cannot be read at that moment, nothing is sent and the trade stays pending, so you can approve it again. Exits are unaffected.
 
 `maxTradesPerDay` and `cooldownSeconds` are enforced against the `trades` table rather than an in-process counter, so they hold across restarts. They are checked when the callout arrives, which for an approval-mode trade is not when it is submitted — approving a backlog can therefore outrun the daily cap.
 
@@ -443,7 +474,9 @@ server/
 ├── src/
 │   ├── index.ts       supervises trader + Listener as one process tree
 │   ├── shared/        config + validation, types, logger, LLM providers
+│   ├── relaydesk/     RelayDesk ingest worker: activity -> ingest_events (own process, not deployed)
 │   ├── scripts/       one-shot operator CLIs (connect, auth:reset)
+│   ├── ops/           Healthchecks.io alerts: stale ingest, worker health, one-off events
 │   └── trader/
 │       ├── index.ts   process entrypoint (wires deps, starts the server + poller)
 │       ├── poller.ts  the consumer loop: unprocessed messages -> pipeline (catch-up included)

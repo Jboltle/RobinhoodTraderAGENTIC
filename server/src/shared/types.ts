@@ -141,6 +141,10 @@ export const CalloutSchema = z
     isLotto: z.boolean().optional(),
     /** For options this is the per-contract premium, NOT the strike. */
     limitPrice: z.number().positive().nullable(),
+    /**
+     * The number the Caller stated. An entry ignores it; an exit is that
+     * fraction of the Caller's own position (callerExit.ts).
+     */
     sizeHint: z
       .object({
         kind: z.enum(SIZE_HINT_KINDS),
@@ -154,7 +158,10 @@ export const CalloutSchema = z
     rationale: z.string(),
     /** Set by the Jev decider; absent on the parser path. */
     engine: z.enum(DECISION_ENGINES).optional(),
-    /** Jev path: how much of the held position an exit sells. */
+    /**
+     * How much of the held position an exit sells. Jev always sets it; on the
+     * parser path the pipeline does, except for an option Trim that states no size.
+     */
     exitPortion: ExitPortionSchema.optional(),
     /** Why this trade waits for the user's approval, whatever their execution mode. */
     reviewReason: z.string().optional(),
@@ -180,6 +187,12 @@ export type Callout = z.infer<typeof CalloutSchema>;
 // =============================================================================
 
 const pct = z.number().positive().max(100);
+/**
+ * When no fill was stored, Max Loss takes a buy's limit as its entry price only
+ * within 10% of the broker's figure (LIMIT_STANDS_FOR_FILL_WITHIN in
+ * maxLoss.ts), so slippage stops there too.
+ */
+export const MAX_SLIPPAGE_PCT = 10;
 const tickerList = z.array(z.string().transform((t) => t.toUpperCase()));
 
 export const TradeSettingsSchema = z.object({
@@ -210,6 +223,10 @@ export const TradeSettingsSchema = z.object({
   regularHoursOnly: z.boolean().default(true),
   /** Take entries the Caller labels a lotto. Off by default: a lotto is skipped until the user opts in. */
   allowLottoTrades: z.boolean().default(false),
+  /** Buy callouts that state no price, at the live price. Off by default: without a price they are skipped. */
+  buyUnpricedCallouts: z.boolean().default(false),
+  /** How far above the live price a buy with no stated price may go, in %. Priced buys never use it. */
+  slippagePct: z.number().min(0).max(MAX_SLIPPAGE_PCT).default(5),
   /**
    * Following: [] = follow no one (default — a new account trades nothing until
    * its owner picks Callers), non-empty = follow exactly those Discord author
@@ -306,6 +323,8 @@ export type RejectionCode =
   | 'ticker_not_allowed'    // ticker missing from a non-empty allowlist
   | 'lotto_blocked'         // entry labelled a lotto and the user has lotto trades off
   | 'ticker_invalid'        // broker has no equity quote for the parsed ticker
+  | 'no_stated_price'       // the callout states no price and the user does not buy those
+  | 'no_quote'              // the callout states no price and no limit could be set from a live quote
   | 'price_mismatch'        // strike or premium sits outside the live-market band, or the contract does not exist
   | 'own_targets'           // account uses its own trim ladder, so this caller trim is not copied
   | 'ambiguous_exit'        // the exit matches more than one of this caller's open lots
@@ -332,14 +351,9 @@ export type RiskCheck =
        * straight from the size keyword's setting. The pipeline fetches buying
        * power once and computes:
        *   notionalUsd = buyingPower × portfolioPct / 100
-       * Ignored when quantityHint is set.
+       * Entries only: an exit is sized from what the account holds.
        */
       readonly portfolioPct: number;
-      /**
-       * Explicit unit count (shares for equity, contracts for options) when the
-       * message provided one directly. When set, percentage sizing is bypassed.
-       */
-      readonly quantityHint: number | null;
       readonly limitPrice: number | null;
       readonly orderType: OrderType;
       /** Resolved caps carried through so execution honours per-request settings. */
@@ -375,6 +389,13 @@ export interface SubmittedOrder {
   readonly quantity: number;
   readonly orderType: OrderType;
   readonly limitPrice: number | null;
+  /** The callout stated no price: the limit came from a live quote and is set again on approval. */
+  readonly limitFromQuote?: boolean;
+  /**
+   * With limitFromQuote: the dollars this trade was sized to, which approval
+   * keeps to at the new price. Absent on trades held before it was stored.
+   */
+  readonly budgetUsd?: number;
   /** Populated for options orders; null for equity. */
   readonly option: OptionContract | null;
   /** Robinhood order id (null until the broker accepts the request). */
