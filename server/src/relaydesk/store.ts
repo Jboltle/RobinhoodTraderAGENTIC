@@ -1,0 +1,120 @@
+import { inArray, lte, sql } from 'drizzle-orm';
+import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import type postgres from 'postgres';
+
+import { callers, ingestEvents } from './schema.js';
+import type { IngestEvent } from './types.js';
+
+export interface IngestStore {
+  /**
+   * Store the events not seen before, with their Callers, and return their
+   * external ids. A known `externalId` is left exactly as first written.
+   */
+  insertNew(events: readonly IngestEvent[]): Promise<string[]>;
+}
+
+type Transaction = Parameters<Parameters<PostgresJsDatabase['transaction']>[0]>[0];
+
+type CallerRow = typeof callers.$inferInsert & { relaydeskCallerId: string };
+
+/** One row per Caller, from their latest event: a single upsert may not touch a row twice. */
+function latestCallerRows(events: readonly IngestEvent[]): CallerRow[] {
+  const rows = new Map<string, CallerRow>();
+  for (const { caller, occurredAt } of events) {
+    if (!caller) continue;
+    const lastSeenAt = occurredAt ?? new Date();
+    const known = rows.get(caller.relaydeskCallerId);
+    if (!known || known.lastSeenAt < lastSeenAt) rows.set(caller.relaydeskCallerId, { ...caller, lastSeenAt });
+  }
+  return [...rows.values()];
+}
+
+/** Returns our id for each RelayDesk caller id. */
+async function upsertCallers(tx: Transaction, events: readonly IngestEvent[]): Promise<Map<string, string>> {
+  const rows = latestCallerRows(events);
+  if (rows.length === 0) return new Map();
+  await tx
+    .insert(callers)
+    .values(rows)
+    .onConflictDoUpdate({
+      target: callers.relaydeskCallerId,
+      set: { displayName: sql`excluded.display_name`, lastSeenAt: sql`excluded.last_seen_at` },
+      // Backfill reads newest first; an older event must not bring back an old name.
+      setWhere: lte(callers.lastSeenAt, sql`excluded.last_seen_at`),
+    });
+  const stored = await tx
+    .select({ id: callers.id, relaydeskCallerId: callers.relaydeskCallerId })
+    .from(callers)
+    .where(inArray(callers.relaydeskCallerId, rows.map((row) => row.relaydeskCallerId)));
+  return new Map(stored.map((row) => [row.relaydeskCallerId!, row.id]));
+}
+
+export class PostgresIngestStore implements IngestStore {
+  private readonly db: PostgresJsDatabase;
+
+  constructor(client: postgres.Sql) {
+    this.db = drizzle(client);
+  }
+
+  /** Fails unless both tables exist with every column the worker touches. */
+  async assertReady(): Promise<void> {
+    try {
+      await this.db.select().from(ingestEvents).limit(0);
+      await this.db.select().from(callers).limit(0);
+    } catch (cause) {
+      throw new Error(
+        'The database lacks the greenfield ingest tables. Apply sql/greenfield/ to an empty database, ' +
+          'or run with --dry-run to store nothing.',
+        { cause }
+      );
+    }
+  }
+
+  async insertNew(events: readonly IngestEvent[]): Promise<string[]> {
+    const unseen = await this.withoutKnown(events);
+    if (unseen.length === 0) return [];
+    return this.db.transaction(async (tx) => {
+      const callerIds = await upsertCallers(tx, unseen);
+      const inserted = await tx
+        .insert(ingestEvents)
+        .values(
+          unseen.map(({ externalId, occurredAt, caller, callerLabel, raw }) => ({
+            externalId,
+            occurredAt,
+            callerId: caller ? callerIds.get(caller.relaydeskCallerId) : null,
+            callerLabel,
+            raw,
+          }))
+        )
+        .onConflictDoNothing({ target: ingestEvents.externalId })
+        .returning({ externalId: ingestEvents.externalId });
+      return inserted.map((row) => row.externalId);
+    });
+  }
+
+  /** Saves rewriting Callers on every poll. The conflict clause, not this, is the idempotency guard. */
+  private async withoutKnown(events: readonly IngestEvent[]): Promise<IngestEvent[]> {
+    if (events.length === 0) return [];
+    const known = await this.db
+      .select({ externalId: ingestEvents.externalId })
+      .from(ingestEvents)
+      .where(inArray(ingestEvents.externalId, events.map((event) => event.externalId)));
+    const knownIds = new Set(known.map((row) => row.externalId));
+    return events.filter((event) => !knownIds.has(event.externalId));
+  }
+}
+
+/** Stand-in for tests and --dry-run: same contract, gone when the process exits. */
+export class MemoryIngestStore implements IngestStore {
+  readonly events = new Map<string, IngestEvent>();
+
+  async insertNew(events: readonly IngestEvent[]): Promise<string[]> {
+    const inserted: string[] = [];
+    for (const event of events) {
+      if (this.events.has(event.externalId)) continue;
+      this.events.set(event.externalId, event);
+      inserted.push(event.externalId);
+    }
+    return inserted;
+  }
+}

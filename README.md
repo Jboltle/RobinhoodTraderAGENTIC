@@ -165,6 +165,22 @@ npm run trader
 npm run listener
 ```
 
+### RelayDesk ingest worker (not deployed)
+
+`server/src/relaydesk/` copies RelayDesk activity into `ingest_events` and does nothing else. It writes to the greenfield schema, not this repo's database, so `npm run dev` does not start it.
+
+```bash
+npm run relaydesk:dry-run    # logs what it would store; needs no database
+npm run relaydesk            # SUPABASE_DB_URL must point at a database with the greenfield tables
+```
+
+Both need `RELAYDESK_FIREBASE_API_KEY` and `RELAYDESK_FIREBASE_REFRESH_TOKEN` (see `.env.example`).
+
+- **One row per event.** `external_id` is the activity item's id, and a repeat insert is ignored. The WebSocket only tells the worker to read `GET /api/activity` now, instead of at the next 30-second poll. It stores nothing itself, because a frame carrying a different id would queue the same callout twice.
+- **First write wins.** If RelayDesk changes an item later under the same id, the stored row does not change.
+- **Restarts leave no gap** within the last 24 hours: each start reads that far back, up to 20 pages.
+- **Read-only.** It sends `GET /api/activity`, the socket's sign-in and pings, and Google's token refresh, and nothing else.
+
 ## Ollama in WSL (local LLM)
 
 Never install Linux GPU drivers inside WSL — the Windows NVIDIA driver is passed through. Verify with:
@@ -432,6 +448,7 @@ server/
 ├── src/
 │   ├── index.ts       supervises trader + Listener as one process tree
 │   ├── shared/        config + validation, types, logger, LLM providers
+│   ├── relaydesk/     RelayDesk ingest worker: activity -> ingest_events (own process, not deployed)
 │   ├── scripts/       one-shot operator CLIs (connect, auth:reset)
 │   └── trader/
 │       ├── index.ts   process entrypoint (wires deps, starts the server + poller)

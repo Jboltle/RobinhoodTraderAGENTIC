@@ -1,0 +1,75 @@
+/**
+ * RelayDesk ingest worker: a process of its own that copies RelayDesk activity
+ * into `ingest_events` and does nothing else. It never judges, maps or trades.
+ *
+ *   npm run relaydesk            # needs a database with the greenfield tables
+ *   npm run relaydesk:dry-run    # logs what it would store
+ *
+ * Not started by src/index.ts: this repo's database lacks the greenfield tables.
+ */
+import type postgres from 'postgres';
+
+import { config } from '../shared/config.js';
+import { createLogger, errorFields } from '../shared/logger.js';
+import { connectPostgres } from '../shared/postgres.js';
+import { ActivityClient } from './activityClient.js';
+import { ActivityPoller } from './activityPoller.js';
+import { createRelayDeskAuth } from './auth.js';
+import { SignalSocket } from './signalSocket.js';
+import { MemoryIngestStore, PostgresIngestStore, type IngestStore } from './store.js';
+import { IngestWorker } from './worker.js';
+
+const log = createLogger('relaydesk');
+
+const DRY_RUN_FLAG = '--dry-run';
+const DB_CLOSE_TIMEOUT_S = 5;
+
+/**
+ * Worker health seam: called on every proven contact with RelayDesk. Does
+ * nothing until server/src/ops/workerHealth.ts (PR #30) is merged, then becomes
+ * `startWorkerHealth(config.healthchecksWorkerUrl).markContact`.
+ */
+const markContact = (): void => {};
+
+async function openPostgresStore(client: postgres.Sql): Promise<IngestStore> {
+  const store = new PostgresIngestStore(client);
+  await store.assertReady();
+  return store;
+}
+
+async function main(): Promise<void> {
+  const isDryRun = process.argv.includes(DRY_RUN_FLAG);
+  if (!isDryRun && !config.supabaseDbUrl) {
+    throw new Error('SUPABASE_DB_URL is required. Set it in .env (see .env.example).');
+  }
+  const auth = createRelayDeskAuth();
+  const shutdown = new AbortController();
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => shutdown.abort());
+
+  const client = isDryRun ? null : connectPostgres({ max: 1 });
+  try {
+    const store = client ? await openPostgresStore(client) : new MemoryIngestStore();
+    const source = new ActivityClient({ auth, onContact: markContact });
+    const worker = new IngestWorker(new ActivityPoller({ source, store }));
+    const socket = new SignalSocket({
+      auth,
+      onConnected: () => worker.onConnected(),
+      onSignal: () => worker.onSignal(),
+      onContact: markContact,
+    });
+
+    auth.start();
+    log.info('ingest worker running', { isDryRun });
+    void socket.run(shutdown.signal);
+    await worker.run(shutdown.signal);
+  } finally {
+    shutdown.abort();
+    auth.stop();
+    await client?.end({ timeout: DB_CLOSE_TIMEOUT_S });
+  }
+}
+
+main().catch((err: unknown) => {
+  log.error('ingest worker stopped', errorFields(err));
+  process.exitCode = 1;
+});
