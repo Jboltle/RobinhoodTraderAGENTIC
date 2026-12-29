@@ -13,44 +13,57 @@ import { pingHealthchecks } from './healthchecks.js';
 
 const log = createLogger('ops:notice');
 
-const SEND_ATTEMPTS = 5;
+const MS_PER_MINUTE = 60_000;
 /** Long enough for Healthchecks' limit of 5 pings a minute to clear. */
-export const RETRY_DELAY_MS = 60_000;
+export const QUICK_RETRY_DELAY_MS = MS_PER_MINUTE;
+const QUICK_RETRIES = 10;
+export const SLOW_RETRY_DELAY_MS = 5 * MS_PER_MINUTE;
+const SLOW_RETRIES = (24 * 60 * MS_PER_MINUTE) / SLOW_RETRY_DELAY_MS;
 
 export interface OneOffAlerts {
   /**
-   * Send one notification. Retries in the background and never rejects, so it
-   * can be called without awaiting it. Never put a secret in `summary`.
+   * Send one notification. Retries in the background for a day and never
+   * rejects, so it can be called without awaiting it. Unsent alerts are held in
+   * memory, so a restart loses them. Never put a secret in `summary`.
    */
   send(summary: string): Promise<void>;
 }
 
-/** Use the same check for every one-off alert. Without a ping URL, `send` does nothing. */
+/** Give each process a check of its own: two sending at once can merge into one notification. Without a ping URL, `send` does nothing. */
 export function createOneOffAlerts(pingUrl: string | null): OneOffAlerts {
   // One at a time: interleaved pings could leave the check up.
   let queue: Promise<void> = Promise.resolve();
   return {
     send(summary) {
       if (pingUrl === null) return Promise.resolve();
-      queue = queue.then(() => deliver(pingUrl, summary));
+      const raisedAt = new Date();
+      queue = queue.then(() => deliver(pingUrl, summary, raisedAt));
       return queue;
     },
   };
 }
 
-async function deliver(pingUrl: string, summary: string): Promise<void> {
-  for (let attempt = 1; attempt <= SEND_ATTEMPTS; attempt += 1) {
+async function deliver(pingUrl: string, summary: string, raisedAt: Date): Promise<void> {
+  for (let retries = 0; ; retries += 1) {
     try {
       await pingHealthchecks(pingUrl, 'success', 'Re-arming this check for the alert that follows.');
-      await pingHealthchecks(pingUrl, 'fail', summary);
+      await pingHealthchecks(pingUrl, 'fail', withRaisedTimeIfLate(summary, raisedAt));
       return;
     } catch (err) {
-      const isLastAttempt = attempt === SEND_ATTEMPTS;
-      log[isLastAttempt ? 'error' : 'warn'](
-        isLastAttempt ? 'one-off alert was never delivered' : 'one-off alert not delivered, will retry',
-        { summary, attempt, ...errorFields(err) }
-      );
-      if (!isLastAttempt) await sleep(RETRY_DELAY_MS, undefined, { ref: false });
+      const details = { summary, retries, ...errorFields(err) };
+      if (retries === QUICK_RETRIES + SLOW_RETRIES) {
+        log.error('one-off alert was never delivered', details);
+        return;
+      }
+      log.warn('one-off alert not delivered, will retry', details);
+      const delayMs = retries < QUICK_RETRIES ? QUICK_RETRY_DELAY_MS : SLOW_RETRY_DELAY_MS;
+      await sleep(delayMs, undefined, { ref: false });
     }
   }
+}
+
+/** A late alert may describe something that has since recovered. */
+function withRaisedTimeIfLate(summary: string, raisedAt: Date): string {
+  const isLate = Date.now() - raisedAt.getTime() >= QUICK_RETRY_DELAY_MS;
+  return isLate ? `${summary} (Delivered late. Raised at ${raisedAt.toISOString()}.)` : summary;
 }

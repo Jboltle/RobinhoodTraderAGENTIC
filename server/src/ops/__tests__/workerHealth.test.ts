@@ -41,6 +41,16 @@ it.each([20, 240])('lets a worker that crashes every %d seconds go silent', asyn
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
+it.each([40, 90, 150])('lets a worker that stores once and crashes at %d seconds go silent', async (lifetimeSeconds) => {
+  for (let restart = 0; restart < 30; restart += 1) {
+    worker = startWorkerHealth(PING_URL);
+    worker.markContact();
+    await vi.advanceTimersByTimeAsync(lifetimeSeconds * 1000);
+    worker.stop();
+  }
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
 it('is healthy while contact is recent, and fails once it is not', async () => {
   worker = startWorkerHealth(PING_URL);
   worker.markContact();
@@ -64,6 +74,6 @@ it('recovers on the next contact', async () => {
 it('accepts contact but never pings without a URL', async () => {
   worker = startWorkerHealth(null);
   worker.markContact();
-  await vi.advanceTimersByTimeAsync(REPORT_INTERVAL_MS);
+  await vi.advanceTimersByTimeAsync(WORKER_CONTACT_TIMEOUT_MS);
   expect(fetchMock).not.toHaveBeenCalled();
 });
