@@ -314,7 +314,7 @@ What happens after a crash or an error depends on how far the row got:
 - **A timeout while sending counts as "answer unknown", not as a failure.** A crash between recording and sending can therefore lose one order, which the user is told about. That is the price of never sending two.
 - **An order with an unknown answer counts as working** until it is settled. Today's code reads a trade without a broker order id as never sent; that has to change.
 - **The adapters need work first.** Both must accept a stored order id, and neither does today. Alpaca orders carry no id of ours. Robinhood orders carry a random one that is created inside the call and lost with the process. Alpaca can look an order up by our id. Robinhood's adapter can't, so there the order is matched by contract, side, quantity and time. If more than one order fits, it goes to review. [Broker behavior](#broker-behavior) has the details.
-- **An adapter sends an order once per call, buys included.** Robinhood's `withRetry` resends after almost any error, up to three times, and reports only the last one. A first send that timed out but arrived can then be hidden behind a later refusal, and the order looks as if it never existed. If an adapter does resend, it must answer "unknown" when any attempt had an unknown answer. An answer it can't read is also "unknown".
+- **An adapter sends an order once per call and never resends by itself, buys included.** A timeout or an answer it can't read is reported as "unknown". Only the trader decides on a retry. Robinhood's `withRetry` resends after almost any error, up to three times, and reports only the last one. A first send that timed out but arrived can then be hidden behind a later refusal, and the order looks as if it never existed. A resend also skips the [30-second wait](#never-selling-twice), so reporting "unknown" afterwards doesn't make it safe.
 - **"This id was already used" means the order arrived.** Today Robinhood's adapter reports it as a failure. In October that recorded 12 filled orders as failed.
 - **An exit that follows a buy with an unknown answer goes to review with it**, because we cannot say what there is to sell.
 - **Every broker call has a timeout**, so a hung broker blocks its own account only, and only briefly.
@@ -434,7 +434,13 @@ How soon the retry goes out depends on the broker:
 
 **Every broker counts as "not proven" until its [test](#broker-tests-before-live-orders) passes.** Either way Max Loss still gets out if the first order never arrived.
 
-**The risk that remains:** at a broker not proven to refuse used ids, an order that first shows up after the wait can still sell twice. No rule here removes that. Marking the sale as closing should keep it within what the account holds, but it could sell contracts of another purchase.
+**The risk that remains:** at a broker that refuses used ids, these rules prevent a second sale. At one not proven to, three cases can still sell twice:
+
+- **An order shows up late**: it first appears after the wait and the retry.
+- **Two traders run while the database can't answer.** Neither sees the other's record, so both send.
+- **A trader freezes between saving and sending**, for longer than the other one waits. The other one finds no order and sends it. Then the first wakes up and sends too.
+
+No rule here removes these. Marking the sale as closing should keep it within what the account holds, but it could sell contracts of another purchase.
 
 **If the record could not be saved**, the same rules hold:
 
@@ -601,8 +607,8 @@ Without test 6 they can cost at most $50.01.
 - **Max Loss against the others**: with a target resting, a market sale working, and a stop's sale timed out, it always gets out. The timed-out sale is closed once, whether or not it had arrived.
 - **Max Loss seam**: with a lock held, with the links refused and with the database down, it still sells, logs the missing record and saves it later. With its own sale refusing to cancel, it sells the free contracts within 5 seconds and the rest once they are free.
 - **Max Loss retry**: the first order times out and is invisible, then arrives late, never arrives, or fills. Run each against a fake broker that refuses used ids and one that doesn't, with and without a restart, and with and without a saved record. The position is closed when the first order never arrived, and never sold beyond what the account holds.
-- **Two traders at once**: both see the same Max Loss breach. One order goes out, and the trader whose save is refused follows it. Repeat with the first one killed before sending, after sending, and while its save is still open, and with the database down for both.
-- **Hidden first send**: the first attempt times out but arrives, and a second is refused for another reason. The adapter reports "unknown", for a buy and for a sale, and Max Loss does not use a new id.
+- **Two traders at once**, against a fake broker that refuses used ids: both see the same Max Loss breach. One order goes out, and the trader whose save is refused follows it. Repeat with the first one killed before sending, after sending, and while its save is still open, with the first one frozen before sending until the other has sent, and with the database down for both.
+- **Hidden first send**: a send times out but arrives. The adapter made exactly one request and reports "unknown", for a buy and for a sale. When Max Loss retries and is refused for another reason, it does not use a new id.
 - **Isolation seam**: one account's broker never answers. The other accounts submit within the target, on this event and on the next one.
 - **Unknown answer**: the broker accepts an order but the response is lost. It is found by its id and recorded, not sent again.
 - **Late seam**: a late buy never reaches the broker. A late exit becomes a waiting sale for holders, including on an `immediate` account, one that unfollowed and one whose broker is disconnected. An exit that ages past two minutes while retrying does the same. Approving after a partial close sells only what remains.
