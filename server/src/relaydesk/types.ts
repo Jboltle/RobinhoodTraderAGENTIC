@@ -41,9 +41,8 @@ export const ActivityPageSchema = z.object({
 });
 export type ActivityPage = z.infer<typeof ActivityPageSchema>;
 
-/** Both envelopes on RelayDesk's socket: `{ type }` messages and `{ v, event }` engine events. */
+/** Both envelopes on RelayDesk's socket: `{ type }` messages and `{ event }` engine events. */
 export const SocketFrameSchema = z.object({
   type: z.string().optional(),
-  v: z.number().optional(),
   event: z.string().optional(),
 });

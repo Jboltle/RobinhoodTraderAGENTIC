@@ -96,6 +96,16 @@ describe('ActivityPoller', () => {
     expect(storedIds()).toEqual(['a', 'b', 'c', 'd']);
   });
 
+  // Seen live: an exit arrives as a source message, labelled only by its reason code.
+  it('stores a management message without a contract like any other event', async () => {
+    const exit = { ...activityItem('exit', 1), eventType: 'source_message', reasonCode: 'management', contract: null };
+    feed = [exit, activityItem('entry', 2)];
+    await poll();
+
+    expect(storedIds()).toEqual(['entry', 'exit']);
+    expect(store.events.get('exit')?.raw).toEqual(exit);
+  });
+
   it('reads back one day on the very first run and no further', async () => {
     feed = [
       activityItem('d', 1),

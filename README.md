@@ -176,7 +176,8 @@ npm run relaydesk            # SUPABASE_DB_URL must point at a database with the
 
 Both need `RELAYDESK_FIREBASE_API_KEY` and `RELAYDESK_FIREBASE_REFRESH_TOKEN` (see `.env.example`).
 
-- **One row per event.** `external_id` is the activity item's id, and a repeat insert is ignored. The WebSocket only tells the worker to read `GET /api/activity` now, instead of at the next 30-second poll. It stores nothing itself, because a frame carrying a different id would queue the same callout twice.
+- **One row per event.** `external_id` is the activity item's id, and a repeat insert is ignored. Only `GET /api/activity` stores events. A WebSocket signal at most makes the next read happen early; ingest and its health work the same without the socket.
+- **It reads every `RELAYDESK_POLL_INTERVAL_SECONDS`** (30 by default, 5 at least). After a `429` it waits as long as RelayDesk asks, or at least a minute, then reads no more often than every 30 seconds for an hour. Rate-limit headers are logged hourly and on every failed read.
 - **First write wins.** If RelayDesk changes an item later under the same id, the stored row does not change.
 - **It catches up after an outage** by reading back to the last stored event, one page every 2 seconds. The very first run reads back 24 hours. New events wait until the catch-up is done, because storing them first would hide the gap from a restart.
 - **A gap it cannot close is logged as `INGEST GAP`** with its start and end. That happens after 300 pages or 20,000 events, or when RelayDesk's history ends too soon.

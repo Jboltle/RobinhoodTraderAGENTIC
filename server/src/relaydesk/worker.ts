@@ -1,21 +1,30 @@
 /**
- * Decides when to read RelayDesk's activity: every 30 s, sooner when the
- * socket reports a signal, later while RelayDesk is failing or asks us to wait.
+ * Decides when to read RelayDesk's activity: on a fixed interval, sooner when
+ * the socket hints at news, later while RelayDesk is failing or asks us to wait.
  */
 import { createLogger, errorFields } from '../shared/logger.js';
-import { RelayDeskRequestError } from './activityClient.js';
+import { RATE_LIMITED_STATUS, RelayDeskRequestError } from './activityClient.js';
 import type { ActivityPoller } from './activityPoller.js';
 import { RelayDeskAuthError } from './auth.js';
 import { pause } from './pause.js';
 
 const log = createLogger('relaydesk-worker');
 
-export const POLL_INTERVAL_MS = 30_000;
-/** Never read more often than this, however many signals arrive. */
-export const MIN_POLL_GAP_MS = 5_000;
-export const FAILURE_BACKOFF_MAX_MS = 5 * 60_000;
-/** Extra reads after a signal whose activity item has not appeared yet. */
-export const SIGNAL_FOLLOW_UPS = 2;
+const SECOND_MS = 1_000;
+/** Never read more often than this, whatever the setting or the socket says. */
+export const MIN_POLL_GAP_MS = 5 * SECOND_MS;
+/** A copied entry is refused at two minutes old, so slower than this wastes most of that. */
+const POLL_INTERVAL_MAX_MS = 60 * SECOND_MS;
+export const FAILURE_BACKOFF_MAX_MS = 5 * 60 * SECOND_MS;
+
+/** First wait after a 429 that does not say how long to wait. */
+export const RATE_LIMIT_BACKOFF_MIN_MS = 60 * SECOND_MS;
+/**
+ * After a 429, the pace RelayDesk accepted throughout a live run, for an hour. Going
+ * straight back to a faster one would spend each new allowance and stop again.
+ */
+export const CAUTIOUS_INTERVAL_MS = 30 * SECOND_MS;
+export const CAUTIOUS_PERIOD_MS = 60 * 60 * SECOND_MS;
 
 interface PollDelay {
   /** Wait at least this long, whatever the socket says. */
@@ -27,27 +36,28 @@ interface PollDelay {
 export const isRejectedLogin = (err: unknown): err is RelayDeskAuthError =>
   err instanceof RelayDeskAuthError && err.kind === 'rejected';
 
+const isRateLimited = (err: unknown): boolean =>
+  err instanceof RelayDeskRequestError && err.status === RATE_LIMITED_STATUS;
+
+export function toPollIntervalMs(seconds: number): number {
+  const intervalMs = seconds * SECOND_MS;
+  if (intervalMs >= MIN_POLL_GAP_MS && intervalMs <= POLL_INTERVAL_MAX_MS) return intervalMs;
+  const range = `${MIN_POLL_GAP_MS / SECOND_MS} to ${POLL_INTERVAL_MAX_MS / SECOND_MS}`;
+  throw new Error(`RELAYDESK_POLL_INTERVAL_SECONDS must be ${range}, got ${seconds}.`);
+}
+
 export class IngestWorker {
   private wake = new AbortController();
-  private isExpectingEvent = false;
-  private followUpsLeft = 0;
   private consecutiveFailures = 0;
+  private cautiousUntil = 0;
 
-  constructor(private readonly poller: Pick<ActivityPoller, 'poll'>) {}
+  constructor(
+    private readonly poller: Pick<ActivityPoller, 'poll'>,
+    private readonly pollIntervalMs: number
+  ) {}
 
-  /** The last read failed, so nothing is being stored, whatever the socket says. */
-  get isFailing(): boolean {
-    return this.consecutiveFailures > 0;
-  }
-
-  /** Read soon: signals may have been missed while the socket was down. */
-  onConnected(): void {
-    this.wake.abort();
-  }
-
-  /** Read soon, and again if the signal's activity item is not there yet. */
-  onSignal(): void {
-    this.isExpectingEvent = true;
+  /** Skip the rest of the interval. Only ever a hint: polling goes on without it. */
+  pollSoon(): void {
     this.wake.abort();
   }
 
@@ -62,12 +72,10 @@ export class IngestWorker {
   }
 
   private async pollOnce(signal: AbortSignal): Promise<PollDelay> {
-    const isExpectingEvent = this.isExpectingEvent;
-    this.isExpectingEvent = false;
     try {
-      const storedCount = await this.poller.poll(signal);
+      await this.poller.poll(signal);
       this.consecutiveFailures = 0;
-      return this.delayAfterSuccess(storedCount, isExpectingEvent);
+      return this.delayAfterSuccess();
     } catch (err) {
       if (signal.aborted) return { minMs: 0, maxMs: 0 };
       if (isRejectedLogin(err)) throw err;
@@ -75,18 +83,19 @@ export class IngestWorker {
     }
   }
 
-  private delayAfterSuccess(storedCount: number, isExpectingEvent: boolean): PollDelay {
-    if (storedCount > 0) this.followUpsLeft = 0;
-    else if (isExpectingEvent) this.followUpsLeft = SIGNAL_FOLLOW_UPS;
-    else this.followUpsLeft = Math.max(0, this.followUpsLeft - 1);
-    return { minMs: MIN_POLL_GAP_MS, maxMs: this.followUpsLeft > 0 ? MIN_POLL_GAP_MS : POLL_INTERVAL_MS };
+  private delayAfterSuccess(): PollDelay {
+    if (performance.now() >= this.cautiousUntil) return { minMs: MIN_POLL_GAP_MS, maxMs: this.pollIntervalMs };
+    const intervalMs = Math.max(this.pollIntervalMs, CAUTIOUS_INTERVAL_MS);
+    return { minMs: intervalMs, maxMs: intervalMs };
   }
 
   private delayAfterFailure(err: unknown): PollDelay {
     this.consecutiveFailures += 1;
-    const backoffMs = Math.min(MIN_POLL_GAP_MS * 2 ** (this.consecutiveFailures - 1), FAILURE_BACKOFF_MAX_MS);
+    const firstBackoffMs = isRateLimited(err) ? RATE_LIMIT_BACKOFF_MIN_MS : MIN_POLL_GAP_MS;
+    const backoffMs = Math.min(firstBackoffMs * 2 ** (this.consecutiveFailures - 1), FAILURE_BACKOFF_MAX_MS);
     const requestedMs = err instanceof RelayDeskRequestError ? (err.retryAfterMs ?? 0) : 0;
     const delayMs = Math.max(backoffMs, requestedMs);
+    if (isRateLimited(err)) this.cautiousUntil = performance.now() + delayMs + CAUTIOUS_PERIOD_MS;
     log.error('activity poll failed', {
       ...errorFields(err),
       consecutiveFailures: this.consecutiveFailures,

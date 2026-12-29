@@ -36,7 +36,7 @@ function startSocket(isAccepted: (token: string) => boolean): string[] {
     return Object.assign(socket, { send, close: () => undefined }) as unknown as WebSocket;
   };
   const ignore = (): void => undefined;
-  void new SignalSocket({ auth, onConnected: ignore, onSignal: ignore, onContact: ignore, createSocket }).run(shutdown.signal);
+  void new SignalSocket({ auth, onConnected: ignore, onSignal: ignore, createSocket }).run(shutdown.signal);
   return offeredTokens;
 }
 

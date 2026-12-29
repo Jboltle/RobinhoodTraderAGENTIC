@@ -5,7 +5,6 @@ import {
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
   SILENCE_TIMEOUT_MS,
-  SOCKET_URL,
   SignalSocket,
   classifyFrame,
 } from '../signalSocket.js';
@@ -32,7 +31,6 @@ let shutdown: AbortController;
 const auth = { getIdToken: vi.fn(async () => 'token'), refresh: vi.fn(async (_refusedToken: string) => 'fresh') };
 const onConnected = vi.fn();
 const onSignal = vi.fn();
-const onContact = vi.fn();
 const createSocket = vi.fn((_url: string) => {
   const socket = new FakeSocket();
   sockets.push(socket);
@@ -53,7 +51,7 @@ beforeEach(async () => {
   vi.spyOn(process.stderr, 'write').mockReturnValue(true);
   sockets = [];
   shutdown = new AbortController();
-  void new SignalSocket({ auth, onConnected, onSignal, onContact, createSocket }).run(shutdown.signal);
+  void new SignalSocket({ auth, onConnected, onSignal, createSocket }).run(shutdown.signal);
   await advance(0);
 });
 
@@ -70,16 +68,24 @@ describe('classifyFrame', () => {
     ['auth_failed', { type: 'auth_required' }],
     ['signal', { v: 1, event: 'signal_received', trade_id: null, ts: 1, data: {} }],
     ['signal', { v: 1, event: 'signal_rejected' }],
-    ['signal', { v: 2, event: 'renamed' }],
     ['other', { v: 1, event: 'tp_filled' }],
+    ['other', { v: 2, event: 'renamed' }],
+    ['other', { type: 'market_indices' }],
     ['other', { type: 'position_updates_batch' }],
+    ['other', { type: 'position_updates_batch', note: 'signal_received' }],
     ['other', ['not', 'an', 'object']],
   ])('reads %s from %j', (kind, frame) => {
     expect(classifyFrame(JSON.stringify(frame))).toBe(kind);
   });
 
+  it('drops market data without parsing it', () => {
+    const parse = vi.spyOn(JSON, 'parse');
+    expect(classifyFrame('{"type":"position_updates_batch","positions":[]}')).toBe('other');
+    expect(parse).not.toHaveBeenCalled();
+  });
+
   it('ignores frames that are not JSON text', () => {
-    expect(classifyFrame('{')).toBe('other');
+    expect(classifyFrame('{"signal_received')).toBe('other');
     expect(classifyFrame(new ArrayBuffer(1))).toBe('other');
   });
 });
@@ -87,7 +93,7 @@ describe('classifyFrame', () => {
 describe('SignalSocket', () => {
   it('signs in, asks for signal events, then reports the connection and each signal', () => {
     latest().open();
-    expect(createSocket).toHaveBeenCalledWith(SOCKET_URL);
+    expect(createSocket).toHaveBeenCalledWith('wss://app.relaydesk.io/ws');
     expect(latest().sent).toEqual([{ type: 'auth', token: 'token', signalEvents: true }]);
     expect(onConnected).not.toHaveBeenCalled();
 
@@ -106,22 +112,6 @@ describe('SignalSocket', () => {
 
     expect(latest().sent).toContainEqual({ type: 'ping' });
     expect(sockets).toHaveLength(1);
-  });
-
-  it('counts every frame of a signed-in session as contact', () => {
-    authenticate();
-    latest().receive({ type: 'pong' });
-    latest().receive({ v: 1, event: 'tp_filled' });
-
-    expect(onContact).toHaveBeenCalledTimes(3);
-  });
-
-  it.each(['auth_error', 'auth_required'])('counts no contact when the login ends in %s', (type) => {
-    latest().open();
-    latest().receive({ type: 'welcome' });
-    latest().receive({ type });
-
-    expect(onContact).not.toHaveBeenCalled();
   });
 
   it('replaces a connection that went silent', async () => {

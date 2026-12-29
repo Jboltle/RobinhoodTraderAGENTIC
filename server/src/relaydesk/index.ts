@@ -18,7 +18,7 @@ import { createRelayDeskAuth } from './auth.js';
 import { runIngest } from './ingest.js';
 import { SignalSocket } from './signalSocket.js';
 import { MemoryIngestStore, PostgresIngestStore, type IngestStore } from './store.js';
-import { IngestWorker } from './worker.js';
+import { IngestWorker, toPollIntervalMs } from './worker.js';
 
 const log = createLogger('relaydesk');
 
@@ -26,7 +26,8 @@ const DRY_RUN_FLAG = '--dry-run';
 const DB_CLOSE_TIMEOUT_S = 5;
 
 /**
- * Worker health seam: called on every proven contact with RelayDesk. Does
+ * Worker health seam: called after every good read of the activity feed, and
+ * for nothing else. The socket can look alive while no event is stored. Does
  * nothing until server/src/ops/workerHealth.ts (PR #30) is merged, then becomes
  * `startWorkerHealth(config.healthchecksWorkerUrl).markContact`.
  */
@@ -56,6 +57,7 @@ async function main(): Promise<void> {
   if (!isDryRun && !config.supabaseDbUrl) {
     throw new Error('SUPABASE_DB_URL is required. Set it in .env (see .env.example).');
   }
+  const pollIntervalMs = toPollIntervalMs(config.relaydeskPollIntervalSeconds);
   const auth = createRelayDeskAuth();
   const shutdown = new AbortController();
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => shutdown.abort());
@@ -64,19 +66,13 @@ async function main(): Promise<void> {
   try {
     const store = client ? await openPostgresStore(client) : new MemoryIngestStore();
     const source = new ActivityClient({ auth, onContact: markContact });
-    const worker = new IngestWorker(new ActivityPoller({ source, store, onGap: reportGap }));
-    const socket = new SignalSocket({
-      auth,
-      onConnected: () => worker.onConnected(),
-      onSignal: () => worker.onSignal(),
-      // A signed-in socket keeps answering pings after reads start to fail, and only reads store events.
-      onContact: () => {
-        if (!worker.isFailing) markContact();
-      },
-    });
+    const poller = new ActivityPoller({ source, store, onGap: reportGap });
+    const worker = new IngestWorker(poller, pollIntervalMs);
+    const pollSoon = (): void => worker.pollSoon();
+    const socket = new SignalSocket({ auth, onConnected: pollSoon, onSignal: pollSoon });
 
     auth.start();
-    log.info('ingest worker running', { isDryRun });
+    log.info('ingest worker running', { isDryRun, pollIntervalMs });
     await runIngest({ worker, socket }, shutdown.signal);
   } finally {
     shutdown.abort();

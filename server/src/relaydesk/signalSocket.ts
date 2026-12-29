@@ -1,8 +1,8 @@
 /**
- * RelayDesk's live feed, used only to learn that something happened. Frames
- * are never stored: nothing yet shows that a frame carries the same id as its
- * activity item, and storing both under different ids would queue one callout
- * twice. A signal frame instead makes the worker read /api/activity at once.
+ * RelayDesk's live feed, used only as a hint to read /api/activity early.
+ * Nothing depends on it. In a live run its signal frames named no contract,
+ * price or Caller and matched no activity item: they look like this account's
+ * own bot actions. So frames are never stored and never count as health.
  *
  * Protocol, as RelayDesk's own client speaks it: send `auth` on open, expect
  * `authenticated`, ping every 25 s, reconnect with backoff.
@@ -14,6 +14,7 @@ import { SocketFrameSchema } from './types.js';
 
 const log = createLogger('relaydesk-socket');
 
+/** Fixed, not a setting: the login token is sent to whatever host this names. */
 export const SOCKET_URL = 'wss://app.relaydesk.io/ws';
 
 export const PING_INTERVAL_MS = 25_000;
@@ -30,9 +31,10 @@ export const TOKEN_REFRESH_GAP_MS = 5 * 60_000;
 /** A session this long was healthy, so the next drop reconnects quickly again. */
 const STABLE_SESSION_MS = 60_000;
 
-const ENGINE_EVENT_VERSION = 1;
 const SIGNAL_EVENTS: ReadonlySet<string> = new Set(['signal_received', 'signal_rejected']);
 const AUTH_FAILURES: ReadonlySet<string> = new Set(['auth_error', 'auth_required']);
+/** Most frames are market data, several a second and some large: drop them without parsing. */
+const RELEVANT_FRAME = /signal_received|signal_rejected|authenticated|auth_error|auth_required/;
 
 type FrameKind = 'authenticated' | 'auth_failed' | 'signal' | 'other';
 type EndReason = 'closed' | 'silent' | 'auth_failed' | 'stopped';
@@ -43,7 +45,7 @@ interface SessionEnd {
 }
 
 export function classifyFrame(data: unknown): FrameKind {
-  if (typeof data !== 'string') return 'other';
+  if (typeof data !== 'string' || !RELEVANT_FRAME.test(data)) return 'other';
   let json: unknown;
   try {
     json = JSON.parse(data);
@@ -53,12 +55,10 @@ export function classifyFrame(data: unknown): FrameKind {
   const frame = SocketFrameSchema.safeParse(json);
   if (!frame.success) return 'other';
 
-  const { type, v, event } = frame.data;
+  const { type, event } = frame.data;
   if (type === 'authenticated') return 'authenticated';
   if (type !== undefined && AUTH_FAILURES.has(type)) return 'auth_failed';
   if (event !== undefined && SIGNAL_EVENTS.has(event)) return 'signal';
-  // An engine version we don't know may have renamed its events: read the feed.
-  if (v !== undefined && v !== ENGINE_EVENT_VERSION) return 'signal';
   return 'other';
 }
 
@@ -67,11 +67,8 @@ interface SignalSocketDeps {
   /** Subscribed, possibly after a gap in which signals went unseen. */
   readonly onConnected: () => void;
   readonly onSignal: () => void;
-  /** Any frame of a signed-in session. A refused login sends frames too, and must not look healthy. */
-  readonly onContact: () => void;
   /** Injected in tests; defaults to the runtime's WebSocket. */
   readonly createSocket?: (url: string) => WebSocket;
-  readonly url?: string;
 }
 
 export class SignalSocket {
@@ -107,11 +104,10 @@ export class SignalSocket {
   }
 
   private runSession(token: string, signal: AbortSignal): Promise<SessionEnd> {
-    const { onConnected, onSignal, onContact } = this.deps;
-    const { createSocket = (url) => new WebSocket(url), url = SOCKET_URL } = this.deps;
+    const { onConnected, onSignal, createSocket = (url) => new WebSocket(url) } = this.deps;
 
     return new Promise((resolve) => {
-      const socket = createSocket(url);
+      const socket = createSocket(SOCKET_URL);
       let authenticatedAt: number | null = null;
       let lastFrameAt = Date.now();
 
@@ -150,7 +146,6 @@ export class SignalSocket {
             log.info('socket subscribed');
             onConnected();
           }
-          if (authenticatedAt !== null) onContact();
           if (kind === 'signal') onSignal();
         },
         options
