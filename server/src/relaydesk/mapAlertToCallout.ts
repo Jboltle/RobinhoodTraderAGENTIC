@@ -3,21 +3,31 @@ import { z } from 'zod';
 import { CalloutSchema, optionLabel, type Callout } from '../shared/types.js';
 import type { MessageDisposition } from '../trader/db.js';
 import {
+  RELAYDESK_COMMENTARY_EVENT,
   RELAYDESK_ENTRY_EVENT,
+  RELAYDESK_ENTRY_KIND,
   RELAYDESK_MANAGEMENT_REASON,
   RelayDeskActivityItemSchema,
   RelayDeskAlertSchema,
+  type RelayDeskActivityItem,
   type RelayDeskAlert,
 } from './alert.js';
 
 /** Structured fields are validated, not inferred, so no minConfidence setting may reject them. */
 const STRUCTURED_CONFIDENCE = 1;
 
+/** Reasons quote the payload, which has no length limit of its own. */
+const MAX_REASON_LENGTH = 500;
+
 /** Why an item failed. Stable: counts and filters key on these, not on the reason text. */
 export type RelayDeskFailureCode =
   /** A missing, malformed or contradictory field: a real mapping failure. */
   | 'invalid_alert'
-  /** Names a contract under an event type we do not map. */
+  /** A readable entry that states no price. Traded, it would be a market order with no cap. */
+  | 'missing_price'
+  /** Labelled an entry, but not the way observed entries are. */
+  | 'unrecognized_entry'
+  /** Neither an entry nor plain commentary: a possible exit or trim. */
   | 'unsupported_event'
   /** About a position the Caller already holds: a possible exit, often just an update. */
   | 'management_message';
@@ -51,60 +61,72 @@ export function mapRelayDeskAlertToCallout(raw: unknown): RelayDeskVerdict {
   const item = RelayDeskActivityItemSchema.safeParse(raw);
   if (!item.success) return invalidAlert(item.error);
 
-  const { eventType, reasonCode, contract } = item.data;
   // Before the entry check, so a management item can never trade whatever its event type.
-  if (reasonCode === RELAYDESK_MANAGEMENT_REASON) {
+  if (item.data.reasonCode === RELAYDESK_MANAGEMENT_REASON) {
     return failed('management_message', 'message about a position the Caller already holds; possible exit, not traded');
   }
-  if (eventType !== RELAYDESK_ENTRY_EVENT) return judgeNonEntry(eventType, contract);
+  if (item.data.eventType !== RELAYDESK_ENTRY_EVENT) return judgeNonEntry(item.data);
+  if (!isLabelledLikeObservedEntries(item.data)) {
+    const { kind, reasonCode } = item.data;
+    return failed('unrecognized_entry', `entry has kind ${kind ?? 'none'} and reason code ${reasonCode ?? 'none'}`);
+  }
 
   const alert = RelayDeskAlertSchema.safeParse(raw);
   if (!alert.success) return invalidAlert(alert.error);
 
-  const callout = CalloutSchema.safeParse(toEntryCallout(alert.data));
+  const { alertPrice } = alert.data;
+  if (alertPrice === null || alertPrice === undefined) {
+    return failed('missing_price', `entry for ${contractLabel(alert.data)} states no price`);
+  }
+
+  const callout = CalloutSchema.safeParse(toEntryCallout(alert.data, alertPrice));
   if (!callout.success) return invalidAlert(callout.error);
 
   return { disposition: 'callout', callout: callout.data, alert: alert.data };
 }
 
+const isAbsent = (field: unknown): boolean => field === null || field === undefined;
+
+const isLabelledLikeObservedEntries = ({ kind, reasonCode }: RelayDeskActivityItem): boolean =>
+  kind === RELAYDESK_ENTRY_KIND && isAbsent(reasonCode);
+
 /**
- * An item that names a contract without being an entry is probably an exit or
- * trim, whose shape no capture has confirmed. It fails visibly: filed as
- * chatter, a follower would be left holding with no trace of why.
+ * Only commentary that names nothing tradable is chatter. No capture has shown
+ * what an exit or trim looks like, so anything else fails visibly: filed as
+ * chatter, it would leave a follower holding with no trace of why.
  */
-function judgeNonEntry(eventType: string | null | undefined, contract: unknown): RelayDeskVerdict {
-  const label = eventType ?? 'missing';
-  if (contract === null || contract === undefined) {
-    return { disposition: 'not_callout', reason: `event type ${label} names no contract` };
+function judgeNonEntry({ eventType, symbol, contract }: RelayDeskActivityItem): RelayDeskVerdict {
+  if (eventType === RELAYDESK_COMMENTARY_EVENT && isAbsent(symbol) && isAbsent(contract)) {
+    return { disposition: 'not_callout', reason: 'commentary that names no symbol or contract' };
   }
-  return failed('unsupported_event', `unsupported event type ${label} names a contract`);
+  return failed('unsupported_event', `unsupported event type ${eventType ?? 'missing'}`);
 }
 
-function toEntryCallout(alert: RelayDeskAlert): z.input<typeof CalloutSchema> {
+const contractLabel = ({ contract }: RelayDeskAlert): string => `${contract.ticker} ${optionLabel(contract.option)}`;
+
+function toEntryCallout(alert: RelayDeskAlert, limitPrice: number): z.input<typeof CalloutSchema> {
   const { ticker, option } = alert.contract;
-  const limitPrice = alert.alertPrice ?? null;
   const caller = alert.signalName ?? alert.signalId;
-  const price = limitPrice === null ? 'at market' : `at $${limitPrice}`;
   return {
     isCallout: true,
     assetType: 'option',
     action: 'buy',
     isAddition: false,
     ticker,
-    orderType: limitPrice === null ? 'market' : 'limit',
+    orderType: 'limit',
     limitPrice,
     sizeHint: null,
     positionSize: null,
     option,
     confidence: STRUCTURED_CONFIDENCE,
-    rationale: `RelayDesk entry from ${caller}: ${ticker} ${optionLabel(option)} ${price}`,
+    rationale: `RelayDesk entry from ${caller}: ${contractLabel(alert)} at $${limitPrice}`,
   };
 }
 
 const failed = (code: RelayDeskFailureCode, reason: string): RelayDeskVerdict => ({
   disposition: 'failed',
   code,
-  reason,
+  reason: reason.slice(0, MAX_REASON_LENGTH),
 });
 
 const invalidAlert = (error: z.ZodError): RelayDeskVerdict => failed('invalid_alert', z.prettifyError(error));

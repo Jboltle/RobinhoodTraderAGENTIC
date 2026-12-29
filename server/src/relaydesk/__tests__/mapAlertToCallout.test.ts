@@ -39,11 +39,12 @@ describe('mapRelayDeskAlertToCallout — entries', () => {
     });
   });
 
-  it('returns the idempotency key and the Caller beside the callout', () => {
+  it('returns the idempotency key, the Caller and the event time beside the callout', () => {
     expect(mapToCallout(entry).alert).toMatchObject({
       id: 'signal:placeholder-entry',
       signalId: 'placeholder-signal-1',
       signalName: 'Placeholder Caller',
+      occurredAt: '2026-01-05T15:30:00.000Z',
     });
   });
 
@@ -61,17 +62,18 @@ describe('mapRelayDeskAlertToCallout — entries', () => {
   it.each([
     ['1.25', 1.25],
     ['3', 3],
-    ['0.05', 0.05],
+    ['0.01', 0.01],
     ['12.50', 12.5],
   ])('reads the price string %j as %d', (alertPrice, limitPrice) => {
     expect(mapToCallout({ ...entry, alertPrice }).callout).toMatchObject({ orderType: 'limit', limitPrice });
   });
 
-  it('goes to market when the alert states no price', () => {
-    expect(mapToCallout({ ...entry, alertPrice: null }).callout).toMatchObject({
-      orderType: 'market',
-      limitPrice: null,
-    });
+  it.each([
+    ['the day the alert fired', '2026-01-05T15:30:00.000Z'],
+    ['still that day in New York, though already the next in UTC', '2026-01-06T04:59:59.000Z'],
+  ])('keeps a contract expiring %s', (_case, occurredAt) => {
+    const contract = 'XYZ 2026-01-05 100 CALL';
+    expect(mapToCallout({ ...entry, contract, occurredAt }).callout.option?.expiration).toBe('2026-01-05');
   });
 
   it('takes the option type from the contract when direction is absent', () => {
@@ -101,6 +103,14 @@ describe('mapRelayDeskAlertToCallout — incomplete or contradictory entries', (
     ['a direction that is neither call nor put', { direction: 'long' }, 'direction'],
     ['no signal to attribute it to', { signalId: null }, 'signalId'],
     ['a numeric signal id', { signalId: 7 }, 'signalId'],
+    ['a contract that expired years ago', { contract: 'XYZ 2020-03-20 100 CALL' }, 'expired before the alert'],
+    [
+      'a contract that expired the day before in New York',
+      { contract: 'XYZ 2026-01-05 100 CALL', occurredAt: '2026-01-06T05:00:00.000Z' },
+      'expired before the alert',
+    ],
+    ['an unreadable event time', { occurredAt: 'yesterday' }, 'occurredAt'],
+    ['no event time', { occurredAt: null }, 'occurredAt'],
   ])('fails an entry with %s', (_case, override, reason) => {
     expect(mapRelayDeskAlertToCallout({ ...entry, ...override })).toEqual({
       disposition: 'failed',
@@ -110,9 +120,49 @@ describe('mapRelayDeskAlertToCallout — incomplete or contradictory entries', (
   });
 });
 
+describe('mapRelayDeskAlertToCallout — entries with no price', () => {
+  it.each([
+    ['null', { alertPrice: null }],
+    ['absent', { alertPrice: undefined }],
+    ['null beside a high price', { alertPrice: null, alertPriceHigh: '1.90' }],
+  ])('fails when the price is %s instead of buying at market', (_case, override) => {
+    expect(mapRelayDeskAlertToCallout({ ...entry, ...override })).toEqual({
+      disposition: 'failed',
+      code: 'missing_price',
+      reason: 'entry for XYZ 100C 2027-03-19 states no price',
+    });
+  });
+
+  it('reports a malformed entry as malformed even when its price is missing too', () => {
+    expect(mapRelayDeskAlertToCallout({ ...entry, alertPrice: null, contract: 'nope' })).toMatchObject({
+      code: 'invalid_alert',
+    });
+  });
+});
+
+describe('mapRelayDeskAlertToCallout — entries labelled unlike any observed entry', () => {
+  it.each([
+    ['another kind', { kind: 'source_observation' }],
+    ['no kind', { kind: undefined }],
+    ['a reason code', { reasonCode: 'no_entry_recognized' }],
+    ['a differently cased management code', { reasonCode: 'Management' }],
+    ['another kind and no contract', { kind: 'source_observation', contract: null, symbol: null }],
+  ])('fails an entry with %s', (_case, override) => {
+    expect(mapRelayDeskAlertToCallout({ ...entry, ...override })).toMatchObject({
+      disposition: 'failed',
+      code: 'unrecognized_entry',
+    });
+  });
+
+  it('names the labels it did not recognize', () => {
+    const verdict = mapRelayDeskAlertToCallout({ ...entry, kind: 'source_observation', reasonCode: 'other' });
+    expect(verdict).toMatchObject({ reason: 'entry has kind source_observation and reason code other' });
+  });
+});
+
 describe('mapRelayDeskAlertToCallout — prices that are not a plain positive decimal string', () => {
   it.each([
-    '', ' ', '0', '0.00', '-1.25', '+1.25', '$1.25', '1,250.00', '1.25-1.40', '1.2.5', '.5', '1.',
+    '', ' ', '0', '0.00', '0.001', '0.0000001', '-1.25', '+1.25', '$1.25', '1,250.00', '1.25-1.40', '1.2.5', '.5', '1.',
     ' 1.25', '1.25\n', '1e2', '0x10', 'NaN', 'Infinity', '9'.repeat(400), 1.25, 0, true, ['1.25'],
   ])('fails %j instead of trading at market', (alertPrice) => {
     expect(mapRelayDeskAlertToCallout({ ...entry, alertPrice })).toEqual({
@@ -147,15 +197,38 @@ describe('mapRelayDeskAlertToCallout — everything else', () => {
   it('files commentary as not a callout', () => {
     expect(mapRelayDeskAlertToCallout(commentary)).toEqual({
       disposition: 'not_callout',
-      reason: 'event type source_message names no contract',
+      reason: 'commentary that names no symbol or contract',
     });
+  });
+
+  it('files commentary that omits symbol and contract the same way', () => {
+    const { symbol: _symbol, contract: _contract, ...bare } = commentary;
+    expect(mapRelayDeskAlertToCallout(bare).disposition).toBe('not_callout');
+  });
+
+  it.each([
+    ['an exit naming only the ticker', { ...exit, contract: null }],
+    ['a trim naming only the ticker', { ...exit, eventType: 'trim', contract: null }],
+    ['an exit naming nothing', { ...exit, symbol: null, contract: null }],
+    ['an unknown event with only an alert id', { ...exit, eventType: 'unknown', symbol: null, contract: null }],
+    ['a miscased entry with no contract', { ...entry, eventType: 'ENTRY', contract: null }],
+    ['commentary naming a ticker', { ...commentary, symbol: 'XYZ' }],
+    ['an item with only an id', { id: 'placeholder' }],
+  ])('fails %s instead of dropping it', (_case, raw) => {
+    expect(mapRelayDeskAlertToCallout(raw)).toMatchObject({ disposition: 'failed', code: 'unsupported_event' });
+  });
+
+  it('bounds the reason however long the payload is', () => {
+    const verdict = mapRelayDeskAlertToCallout({ ...entry, contract: 'z'.repeat(1_000_000) });
+    if (verdict.disposition === 'callout') throw new Error('expected a failure');
+    expect(verdict.reason.length).toBeLessThanOrEqual(500);
   });
 
   it('fails an exit visibly instead of dropping it or buying it', () => {
     expect(mapRelayDeskAlertToCallout(exit)).toEqual({
       disposition: 'failed',
       code: 'unsupported_event',
-      reason: 'unsupported event type exit names a contract',
+      reason: 'unsupported event type exit',
     });
   });
 

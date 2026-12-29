@@ -9,23 +9,31 @@
 import { z } from 'zod';
 
 import { OPTION_TYPES, OptionContractSchema } from '../shared/types.js';
+import { newYorkDate } from '../trader/lots.js';
 
 const ExternalIdSchema = z.string().trim().min(1);
+
+/** The smallest premium an option trades at. Sizing divides by the price, so less buys a huge count. */
+const MIN_PREMIUM = 0.01;
 
 /** "1.25": RelayDesk sends prices as decimal strings. No sign, symbol, separator or exponent. */
 const PriceTextSchema = z
   .string()
   .regex(/^\d+(?:\.\d+)?$/, { error: 'price must be a plain decimal string' })
   .transform(Number)
-  .pipe(z.number().positive());
+  .pipe(z.number().min(MIN_PREMIUM));
 
 /** What every activity item must carry before it can be judged at all. */
 export const RelayDeskActivityItemSchema = z.object({
   id: ExternalIdSchema,
+  kind: z.string().nullish(),
   eventType: z.string().nullish(),
   reasonCode: z.string().nullish(),
-  contract: z.unknown(),
+  symbol: z.unknown().optional(),
+  contract: z.unknown().optional(),
 });
+
+export type RelayDeskActivityItem = z.output<typeof RelayDeskActivityItemSchema>;
 
 /** RelayDesk's label for a message about a position the Caller already holds. */
 export const RELAYDESK_MANAGEMENT_REASON = 'management';
@@ -60,6 +68,9 @@ const ContractTextSchema = z
   );
 
 export const RELAYDESK_ENTRY_EVENT = 'entry';
+export const RELAYDESK_ENTRY_KIND = 'signal';
+/** Commentary: the Caller's post, in which RelayDesk found no alert. */
+export const RELAYDESK_COMMENTARY_EVENT = 'source_message';
 
 /** An activity item announcing a new options position. */
 export const RelayDeskAlertSchema = z
@@ -69,10 +80,12 @@ export const RelayDeskAlertSchema = z
     /** The Caller. Required: Following cannot gate an entry nobody called. */
     signalId: ExternalIdSchema,
     signalName: z.string().nullish(),
+    // Aborts, so the expiration check below never sees an unreadable date.
+    occurredAt: z.iso.datetime({ abort: true }),
     symbol: z.string().trim().toUpperCase(),
     contract: ContractTextSchema,
     direction: z.string().trim().toLowerCase().pipe(z.enum(OPTION_TYPES)).nullish(),
-    /** Per-contract premium when the alert fired. */
+    /** Per-contract premium when the alert fired. Without one the mapper refuses the entry. */
     alertPrice: PriceTextSchema.nullish(),
   })
   .superRefine((alert, ctx) => {
@@ -89,6 +102,14 @@ export const RelayDeskAlertSchema = z
         code: 'custom',
         path: ['direction'],
         message: `direction ${alert.direction} contradicts contract type ${option.optionType}`,
+      });
+    }
+    const alertDate = newYorkDate(new Date(alert.occurredAt));
+    if (option.expiration < alertDate) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['contract'],
+        message: `contract expired before the alert: ${option.expiration} is earlier than ${alertDate}`,
       });
     }
   });
