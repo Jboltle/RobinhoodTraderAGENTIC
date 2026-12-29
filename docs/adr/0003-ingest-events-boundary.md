@@ -37,7 +37,7 @@ payload's fields in
 | `callers` | Worker | One row per Caller, under our own id |
 | `caller_signals` | Worker | One row per RelayDesk feed (`signalId`): its Caller, risk label, and whether it is a test feed |
 | `ingest_gaps` | Worker | Start, end and reason of a stretch it could not read |
-| `ingest_verdicts` | A trigger opens it with the event; then the trader | The claim, `disposition`, `code`, `reason`, `parse` (a Callout), `processed_at` |
+| `ingest_verdicts` | A trigger opens it with the event; then the trader | The claim, `disposition`, `code`, `reason`, `parse` (a Callout), `processed_at`, `acknowledged_at` |
 | `account_work` | Trader | One row per account per event: state, claim, attempts, last error |
 | `trades`, `exit_lots` | Trader | One decision per account per event, and the purchases each sell closes |
 | `caller_trims` | Trader | What each trim message sold on each account, so that no message trims twice |
@@ -104,7 +104,8 @@ payload's fields in
   ticker alone is not enough while a trade may be missing from our records. That
   means during a catch-up, with an unacknowledged gap, with an earlier event of
   that Caller still unjudged, or with an entry in that ticker that we couldn't
-  read or that doesn't name its feed.
+  read, that doesn't name its feed, or whose feed was renamed to a test name.
+  Such an entry counts until the operator acknowledges it.
 - **"Sold X of Y" is a running total, not the size of the latest sale.**
   Compared with the highest total so far in that trade, it only shows whether
   the Caller sold something new:
@@ -142,9 +143,13 @@ payload's fields in
   ended counts as held, even if nothing is recorded as filled.
 - **Both go by Caller, not by feed.** One Caller can have several `signalId`s,
   and their messages arrive under only one of them. Following covers all their
-  feeds except test feeds, which have no Caller and never trade. An entry that
-  doesn't name its feed has no Caller either: it is `failed` with
-  `missing_caller`, bought for nobody, and the operator is alerted.
+  feeds. What has no Caller never trades, and the operator is alerted unless it
+  is a test feed:
+  - A feed with a test name from the start has no Caller. One that is renamed to
+    a test name later keeps its Caller: its exits go on, its buys are blocked.
+  - An entry that doesn't name its feed is `failed` with `missing_caller`.
+  - An exit from a feed we don't know yet is `failed` with `exit_unmatched`.
+    Once the feed gets its Caller, holders get the notice to check it.
 - **Whether an exit is copied is decided per purchase**, when the account's work
   runs. A purchase follows the Caller's exits, its own, or both, where whichever
   comes first sells. The choice is looked up in `trades.exit_rules`, then
@@ -319,7 +324,8 @@ record.
   Discord snowflake, its columns describe a Discord post, and its rows exist
   to be parsed as text.
 - **Verdict on the event row, as `messages` has now.** One table fewer. Split,
-  the captured event is never updated and can be judged again from `raw`.
+  the captured payload is never changed and can be judged again. Only the
+  event's Caller is filled in or corrected later, with its feed's.
 - **Mark late exits `missed`, like late buys.** This is what the poller does
   now. The user keeps a position its Caller has left, and we keep no contract
   to offer for sale.
@@ -365,8 +371,9 @@ record.
 - Both broker adapters have to accept an order id we saved. Today Robinhood's
   makes a random one inside the call and resends by itself after most errors,
   and Alpaca's sends no id.
-- #23 has the tables and checks this needs, as of `743561e`, including those
-  for the late-buy proposal.
+- #23 has the tables and checks this needs, as of `743561e`, except
+  `acknowledged_at` on verdicts, the ticker of an entry the operator has to
+  check, and a feed that has a test name and a Caller.
 - #21 reads trims and exits from messages, as of `721758f`. On the captured
   messages, `b4d05ad` flagged 240 full-exit cards by mistake. The fix has not
   been checked on real cards yet, and nothing calls the mapper.
