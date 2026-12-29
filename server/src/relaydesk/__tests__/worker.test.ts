@@ -2,26 +2,35 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RelayDeskRequestError } from '../activityClient.js';
 import { RelayDeskAuthError } from '../auth.js';
+import { FetchRequests } from '../fetchRequests.js';
+import type { IngestEvent } from '../types.js';
 import {
   CAUTIOUS_INTERVAL_MS,
   CAUTIOUS_PERIOD_MS,
   FAILURE_BACKOFF_MAX_MS,
+  FAILURE_BACKOFF_MIN_MS,
+  FILL_GAP_MS,
   IngestWorker,
-  MIN_POLL_GAP_MS,
   RATE_LIMIT_BACKOFF_MIN_MS,
-  toPollIntervalMs,
 } from '../worker.js';
 
-const POLL_INTERVAL_MS = 20_000;
+const HOUR_MS = 60 * 60_000;
+const TRADER_STALENESS_WINDOW_MS = 2 * 60_000;
 
-const poll = vi.fn<(signal: AbortSignal) => Promise<number>>();
+const reader = {
+  fetchNew: vi.fn<(signal: AbortSignal) => Promise<IngestEvent[]>>(),
+  fillNext: vi.fn<(signal: AbortSignal) => Promise<void>>(),
+  hasMissedPeriod: false,
+};
+const { fetchNew, fillNext } = reader;
+const onFetched = vi.fn();
+let requests: FetchRequests;
 let shutdown: AbortController;
-let worker: IngestWorker;
 let running: Promise<void>;
 
 const advance = (ms: number): Promise<unknown> => vi.advanceTimersByTimeAsync(ms);
 const start = async (): Promise<void> => {
-  running = worker.run(shutdown.signal);
+  running = new IngestWorker({ reader, requests, onFetched }).run(shutdown.signal);
   running.catch(() => undefined);
   await advance(0);
 };
@@ -29,142 +38,239 @@ const start = async (): Promise<void> => {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(process.stderr, 'write').mockReturnValue(true);
-  poll.mockReset().mockResolvedValue(0);
+  fetchNew.mockReset().mockResolvedValue([]);
+  fillNext.mockReset().mockResolvedValue(undefined);
+  reader.hasMissedPeriod = false;
+  onFetched.mockReset();
+  requests = new FetchRequests();
   shutdown = new AbortController();
-  worker = new IngestWorker({ poll }, POLL_INTERVAL_MS);
 });
 
 afterEach(async () => {
   shutdown.abort();
-  await running.catch(() => undefined);
+  await running?.catch(() => undefined);
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
-describe('IngestWorker', () => {
-  it('polls at once and then every interval', async () => {
+describe('fetching on request', () => {
+  it('fetches at once, then only when something asks', async () => {
     await start();
-    expect(poll).toHaveBeenCalledTimes(1);
-    await advance(POLL_INTERVAL_MS - 1);
-    expect(poll).toHaveBeenCalledTimes(1);
-    await advance(1);
-    expect(poll).toHaveBeenCalledTimes(2);
-  });
+    await advance(HOUR_MS);
+    expect(fetchNew).toHaveBeenCalledTimes(1);
 
-  it('polls immediately on a signal once the minimum gap has passed', async () => {
-    await start();
-    await advance(MIN_POLL_GAP_MS);
-    worker.pollSoon();
+    requests.request('signal');
     await advance(0);
-    expect(poll).toHaveBeenCalledTimes(2);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
   });
 
-  it('collapses a burst of signals into one poll after the gap', async () => {
+  it.each(['regular_check', 'socket_connected', 'signal'] as const)('fetches at once for a %s', async (reason) => {
     await start();
-    poll.mockResolvedValueOnce(1);
-    for (let index = 0; index < 20; index += 1) worker.pollSoon();
-    await advance(MIN_POLL_GAP_MS - 1);
-    expect(poll).toHaveBeenCalledTimes(1);
-    await advance(1);
-    expect(poll).toHaveBeenCalledTimes(2);
-    await advance(MIN_POLL_GAP_MS);
-    expect(poll).toHaveBeenCalledTimes(2);
+    requests.request(reason);
+    await advance(0);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
   });
 
-  it('does not lose a signal that arrives while a poll is running', async () => {
-    let finishPoll = (_count: number): void => undefined;
-    poll.mockImplementationOnce(() => new Promise((resolve) => (finishPoll = resolve)));
+  it('turns requests made together into one fetch', async () => {
     await start();
-    worker.pollSoon();
-    finishPoll(0);
-    await advance(MIN_POLL_GAP_MS);
-    expect(poll).toHaveBeenCalledTimes(2);
+    for (let index = 0; index < 20; index += 1) requests.request('signal');
+    await advance(HOUR_MS);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
   });
 
-  it('backs off while polls fail and recovers', async () => {
-    poll.mockRejectedValueOnce(new Error('502')).mockRejectedValueOnce(new Error('502'));
+  it('does not lose a request made while a fetch is running', async () => {
+    let finishFetch = (_stored: IngestEvent[]): void => undefined;
+    fetchNew.mockImplementationOnce(() => new Promise((resolve) => (finishFetch = resolve)));
     await start();
-    await advance(MIN_POLL_GAP_MS);
-    expect(poll).toHaveBeenCalledTimes(2);
-    await advance(2 * MIN_POLL_GAP_MS - 1);
-    expect(poll).toHaveBeenCalledTimes(2);
-    await advance(1);
-    expect(poll).toHaveBeenCalledTimes(3);
-    await advance(POLL_INTERVAL_MS);
-    expect(poll).toHaveBeenCalledTimes(4);
+    requests.request('signal');
+    finishFetch([]);
+    await advance(0);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps going through a temporary auth problem', async () => {
-    poll.mockRejectedValueOnce(new RelayDeskAuthError('HTTP 503', 'unavailable'));
+  it('runs one fetch at a time, however slow it is', async () => {
+    fetchNew.mockImplementation(() => new Promise(() => undefined));
     await start();
-    await advance(MIN_POLL_GAP_MS);
-    expect(poll).toHaveBeenCalledTimes(2);
-  });
-
-  it('never waits longer than the backoff cap', async () => {
-    poll.mockRejectedValue(new Error('502'));
-    await start();
-    await advance(60 * 60_000);
-    const callsAfterAnHour = poll.mock.calls.length;
-    await advance(FAILURE_BACKOFF_MAX_MS);
-    expect(poll).toHaveBeenCalledTimes(callsAfterAnHour + 1);
-  });
-
-  it('waits at least a minute after a 429 that does not say how long', async () => {
-    poll.mockRejectedValueOnce(new RelayDeskRequestError('slow down', 429));
-    await start();
-    worker.pollSoon();
-    await advance(RATE_LIMIT_BACKOFF_MIN_MS - 1);
-    expect(poll).toHaveBeenCalledTimes(1);
-    await advance(1);
-    expect(poll).toHaveBeenCalledTimes(2);
-  });
-
-  it('keeps to the cautious pace for an hour after a 429, whatever the socket says', async () => {
-    poll.mockRejectedValueOnce(new RelayDeskRequestError('slow down', 429));
-    await start();
-    await advance(RATE_LIMIT_BACKOFF_MIN_MS);
-    worker.pollSoon();
-    await advance(CAUTIOUS_INTERVAL_MS - 1);
-    expect(poll).toHaveBeenCalledTimes(2);
-    await advance(1);
-    expect(poll).toHaveBeenCalledTimes(3);
-
-    await advance(CAUTIOUS_PERIOD_MS);
-    poll.mockClear();
-    await advance(3 * POLL_INTERVAL_MS);
-    expect(poll).toHaveBeenCalledTimes(3);
-  });
-
-  it('honours Retry-After even when signals arrive', async () => {
-    const retryAfterMs = 90_000;
-    poll.mockRejectedValueOnce(new RelayDeskRequestError('slow down', 429, retryAfterMs));
-    await start();
-    worker.pollSoon();
-    await advance(retryAfterMs - 1);
-    expect(poll).toHaveBeenCalledTimes(1);
-    await advance(1);
-    expect(poll).toHaveBeenCalledTimes(2);
-  });
-
-  it('rejects when the login is refused for good', async () => {
-    poll.mockRejectedValueOnce(new RelayDeskAuthError('TOKEN_EXPIRED', 'rejected'));
-    await start();
-    await expect(running).rejects.toThrow('TOKEN_EXPIRED');
-  });
-
-  it.each([5, 30, 60])('accepts an interval of %d seconds', (seconds) => {
-    expect(toPollIntervalMs(seconds)).toBe(seconds * 1_000);
-  });
-
-  it.each([0, 4.9, 61, -30])('refuses an interval of %d seconds', (seconds) => {
-    expect(() => toPollIntervalMs(seconds)).toThrow('RELAYDESK_POLL_INTERVAL_SECONDS must be 5 to 60');
+    requests.request('regular_check');
+    requests.request('signal');
+    await advance(HOUR_MS);
+    expect(fetchNew).toHaveBeenCalledTimes(1);
+    running = Promise.resolve();
   });
 
   it('stops promptly on shutdown', async () => {
     await start();
     shutdown.abort();
     await expect(running).resolves.toBeUndefined();
-    expect(poll).toHaveBeenCalledTimes(1);
+    expect(fetchNew).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a failed fetch', () => {
+  it('is repeated without being asked, and does not count as healthy', async () => {
+    fetchNew.mockRejectedValueOnce(new Error('502')).mockRejectedValueOnce(new Error('502'));
+    await start();
+    await advance(FAILURE_BACKOFF_MIN_MS);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+    await advance(2 * FAILURE_BACKOFF_MIN_MS - 1);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+    expect(onFetched).not.toHaveBeenCalled();
+    await advance(1);
+    expect(fetchNew).toHaveBeenCalledTimes(3);
+    expect(onFetched).toHaveBeenCalledTimes(1);
+  });
+
+  it('is repeated well inside the two minutes the trader allows, however long it has failed', async () => {
+    fetchNew.mockRejectedValue(new Error('502'));
+    await start();
+    await advance(HOUR_MS);
+    fetchNew.mockClear();
+    await advance(FAILURE_BACKOFF_MAX_MS);
+    expect(fetchNew).toHaveBeenCalledTimes(1);
+    expect(FAILURE_BACKOFF_MAX_MS).toBeLessThanOrEqual(TRADER_STALENESS_WINDOW_MS / 4);
+  });
+
+  it('is repeated at once after a reconnect or signal, but not for a regular check', async () => {
+    fetchNew.mockRejectedValue(new Error('502'));
+    await start();
+    await advance((1 + 2 + 4) * FAILURE_BACKOFF_MIN_MS);
+    fetchNew.mockClear();
+    requests.request('regular_check');
+    await advance(FAILURE_BACKOFF_MIN_MS);
+    expect(fetchNew).not.toHaveBeenCalled();
+    requests.request('socket_connected');
+    await advance(0);
+    expect(fetchNew).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not repeated before the time a server error asks for', async () => {
+    const retryAfterMs = 50_000;
+    fetchNew.mockRejectedValueOnce(new RelayDeskRequestError('unavailable', 503, retryAfterMs));
+    await start();
+    requests.request('signal');
+    await advance(retryAfterMs - 1);
+    expect(fetchNew).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps going through a temporary auth problem', async () => {
+    fetchNew.mockRejectedValueOnce(new RelayDeskAuthError('HTTP 503', 'unavailable'));
+    await start();
+    await advance(FAILURE_BACKOFF_MIN_MS);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+  });
+
+  it('ends the worker when the login is refused for good', async () => {
+    fetchNew.mockRejectedValueOnce(new RelayDeskAuthError('TOKEN_EXPIRED', 'rejected'));
+    await start();
+    await expect(running).rejects.toThrow('TOKEN_EXPIRED');
+  });
+});
+
+describe('a rate limit', () => {
+  it.each([
+    ['a minute when RelayDesk does not say how long', null, RATE_LIMIT_BACKOFF_MIN_MS],
+    ['as long as RelayDesk asks', 90_000, 90_000],
+    ['no longer than RelayDesk asks', 12_000, 12_000],
+  ])('waits %s, whatever asks for a fetch', async (_label, retryAfterMs, waitMs) => {
+    fetchNew.mockRejectedValueOnce(new RelayDeskRequestError('slow down', 429, retryAfterMs));
+    await start();
+    requests.request('signal');
+    await advance(waitMs - 1);
+    expect(fetchNew).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits longer when the wait RelayDesk asked for was not enough', async () => {
+    fetchNew.mockRejectedValue(new RelayDeskRequestError('slow down', 429, 1_000));
+    await start();
+    await advance(1_000);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+    await advance(RATE_LIMIT_BACKOFF_MIN_MS);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+    await advance(RATE_LIMIT_BACKOFF_MIN_MS);
+    expect(fetchNew).toHaveBeenCalledTimes(3);
+  });
+
+  it('slows the regular check and fills for an hour, but not a signal', async () => {
+    fetchNew.mockRejectedValueOnce(new RelayDeskRequestError('slow down', 429));
+    reader.hasMissedPeriod = true;
+    await start();
+    await advance(RATE_LIMIT_BACKOFF_MIN_MS);
+    requests.request('regular_check');
+    await advance(CAUTIOUS_INTERVAL_MS - 1);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+    expect(fillNext).not.toHaveBeenCalled();
+    await advance(1);
+    expect(fetchNew).toHaveBeenCalledTimes(3);
+    requests.request('signal');
+    await advance(0);
+    expect(fetchNew).toHaveBeenCalledTimes(4);
+
+    await advance(CAUTIOUS_PERIOD_MS);
+    requests.request('regular_check');
+    await advance(0);
+    fetchNew.mockClear();
+    requests.request('regular_check');
+    await advance(0);
+    expect(fetchNew).toHaveBeenCalledTimes(1);
+  });
+
+  it('during a fill holds up fetches too', async () => {
+    reader.hasMissedPeriod = true;
+    fillNext.mockRejectedValueOnce(new RelayDeskRequestError('slow down', 429));
+    await start();
+    await advance(FILL_GAP_MS);
+    requests.request('signal');
+    await advance(RATE_LIMIT_BACKOFF_MIN_MS - 1);
+    expect(fetchNew).toHaveBeenCalledTimes(1);
+    expect(fillNext).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('a missed period', () => {
+  beforeEach(() => {
+    reader.hasMissedPeriod = true;
+  });
+
+  it('is filled a page at a time while a request still gets its fetch', async () => {
+    await start();
+    await advance(2 * FILL_GAP_MS);
+    expect(fillNext).toHaveBeenCalledTimes(2);
+    requests.request('signal');
+    await advance(0);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not hold up fetches when a page of it fails', async () => {
+    fillNext.mockRejectedValue(new Error('502'));
+    await start();
+    await advance(FILL_GAP_MS);
+    expect(fillNext).toHaveBeenCalledTimes(1);
+    requests.request('signal');
+    await advance(0);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives way to a signal at once', async () => {
+    fillNext.mockImplementationOnce(
+      (signal) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+    );
+    await start();
+    await advance(FILL_GAP_MS);
+    requests.request('signal');
+    await advance(0);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits while fetches fail', async () => {
+    fetchNew.mockRejectedValue(new Error('502'));
+    await start();
+    await advance(HOUR_MS);
+    expect(fillNext).not.toHaveBeenCalled();
   });
 });

@@ -1,33 +1,29 @@
 import { describe, expect, it } from 'vitest';
 
-import { toIngestEvent } from '../ingestEvent.js';
+import { EXTERNAL_ID_MAX_LENGTH, toIngestEvent } from '../ingestEvent.js';
 import { CALLER_NAME, NOW, activityItem } from './activityItems.js';
 
 describe('toIngestEvent', () => {
-  it('keeps the item whole and lifts out its id, time and Caller', () => {
+  it('keeps the item whole and lifts out its id, time and signal', () => {
     const item = { ...activityItem('a1', 0), unknownField: { nested: true } };
 
     expect(toIngestEvent(item)).toEqual({
       externalId: 'a1',
       occurredAt: NOW,
-      caller: { relaydeskCallerId: 'signal-1', displayName: CALLER_NAME },
+      signalId: 'signal-1',
       callerLabel: CALLER_NAME,
       raw: item,
     });
   });
 
-  it('names a Caller by id when the display name is missing', () => {
-    expect(toIngestEvent({ ...activityItem('a1', 0), signalName: null })?.caller?.displayName).toBe('signal-1');
+  it.each([
+    ['signalName', { signalId: 'signal-1', callerLabel: null }],
+    ['signalId', { signalId: null, callerLabel: CALLER_NAME }],
+  ])('keeps what is there when %s is missing', (field, expected) => {
+    expect(toIngestEvent({ ...activityItem('a1', 0), [field]: null })).toMatchObject(expected);
   });
 
-  it('keeps a display name that comes without an id, but identifies no Caller from it', () => {
-    expect(toIngestEvent({ ...activityItem('a1', 0), signalId: null })).toMatchObject({
-      caller: null,
-      callerLabel: CALLER_NAME,
-    });
-  });
-
-  it.each([undefined, null, 'soon', 12])('keeps an item whose time is %s, without inventing one', (occurredAt) => {
+  it.each([undefined, null, 'soon', 12, '0000-01-01T00:00:00.000Z'])('keeps an item whose time is %s, without inventing one', (occurredAt) => {
     expect(toIngestEvent({ ...activityItem('a1', 0), occurredAt })).toMatchObject({
       externalId: 'a1',
       occurredAt: null,
@@ -40,4 +36,13 @@ describe('toIngestEvent', () => {
       expect(toIngestEvent(item)).toBeNull();
     }
   );
+
+  it('shortens an id too long for Postgres to index, the same way every time', () => {
+    const shorten = (id: string): string | undefined => toIngestEvent(activityItem(id, 0))?.externalId;
+    const longId = 'a'.repeat(EXTERNAL_ID_MAX_LENGTH + 1);
+
+    expect(shorten(longId)).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(shorten(longId)).toBe(shorten(longId));
+    expect(shorten(longId)).not.toBe(shorten(`${longId}b`));
+  });
 });

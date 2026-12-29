@@ -1,12 +1,21 @@
-import { ActivityItemSchema, type ActivityItem, type IngestEvent } from './types.js';
+import { createHash } from 'node:crypto';
 
-/**
- * The idempotency key, unique per event. RelayDesk's item `id` is separate from
- * its `alertId`, so an entry and its exit should arrive as two items. If a
- * capture shows one `id` reused for a later event, add here what tells the two
- * apart: until then the later event would be dropped as a duplicate.
- */
-const externalIdOf = (item: ActivityItem): string => item.id;
+import { ActivityItemSchema, type IngestEvent } from './types.js';
+
+/** Postgres cannot index much more than 2,700 bytes. RelayDesk's ids are far shorter. */
+export const EXTERNAL_ID_MAX_LENGTH = 500;
+/** RelayDesk did not exist before this, so an earlier time is a broken one. */
+const EARLIEST_REAL_TIME = new Date('2000-01-01T00:00:00Z');
+
+/** RelayDesk's ids have not repeated across 7,790 real items. See reusedIds.ts for when one does. */
+const externalIdOf = (id: string): string =>
+  id.length <= EXTERNAL_ID_MAX_LENGTH ? id : `sha256:${createHash('sha256').update(id).digest('hex')}`;
+
+function toRealTime(time: string | null | undefined): Date | null {
+  if (!time) return null;
+  const date = new Date(time);
+  return date >= EARLIEST_REAL_TIME ? date : null;
+}
 
 /**
  * Read one activity item, or null when it has no usable id. An unreadable time
@@ -16,11 +25,11 @@ const externalIdOf = (item: ActivityItem): string => item.id;
 export function toIngestEvent(item: unknown): IngestEvent | null {
   const parsed = ActivityItemSchema.safeParse(item);
   if (!parsed.success) return null;
-  const { occurredAt, signalId, signalName } = parsed.data;
+  const { id, occurredAt, signalId, signalName } = parsed.data;
   return {
-    externalId: externalIdOf(parsed.data),
-    occurredAt: occurredAt ? new Date(occurredAt) : null,
-    caller: signalId ? { relaydeskCallerId: signalId, displayName: signalName ?? signalId } : null,
+    externalId: externalIdOf(id),
+    occurredAt: toRealTime(occurredAt),
+    signalId: signalId ?? null,
     callerLabel: signalName ?? null,
     raw: item as Record<string, unknown>,
   };

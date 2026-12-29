@@ -6,7 +6,7 @@ import {
   RECONNECT_MIN_MS,
   SILENCE_TIMEOUT_MS,
   SignalSocket,
-  classifyFrame,
+  readFrame,
 } from '../signalSocket.js';
 
 class FakeSocket extends EventTarget {
@@ -29,8 +29,8 @@ class FakeSocket extends EventTarget {
 let sockets: FakeSocket[];
 let shutdown: AbortController;
 const auth = { getIdToken: vi.fn(async () => 'token'), refresh: vi.fn(async (_refusedToken: string) => 'fresh') };
-const onConnected = vi.fn();
-const onSignal = vi.fn();
+const request = vi.fn();
+const announce = vi.fn(async () => undefined);
 const createSocket = vi.fn((_url: string) => {
   const socket = new FakeSocket();
   sockets.push(socket);
@@ -51,7 +51,7 @@ beforeEach(async () => {
   vi.spyOn(process.stderr, 'write').mockReturnValue(true);
   sockets = [];
   shutdown = new AbortController();
-  void new SignalSocket({ auth, onConnected, onSignal, createSocket }).run(shutdown.signal);
+  void new SignalSocket({ auth, requests: { request }, signals: { announce }, createSocket }).run(shutdown.signal);
   await advance(0);
 });
 
@@ -61,7 +61,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('classifyFrame', () => {
+describe('readFrame', () => {
   it.each([
     ['authenticated', { type: 'authenticated' }],
     ['auth_failed', { type: 'auth_error' }],
@@ -75,18 +75,26 @@ describe('classifyFrame', () => {
     ['other', { type: 'position_updates_batch', note: 'signal_received' }],
     ['other', ['not', 'an', 'object']],
   ])('reads %s from %j', (kind, frame) => {
-    expect(classifyFrame(JSON.stringify(frame))).toBe(kind);
+    expect(readFrame(JSON.stringify(frame))).toMatchObject({ kind });
+  });
+
+  it.each([
+    ['XYZ', { action: 'buy', direction: 'call', symbol: 'XYZ' }],
+    [null, { reason: 'risk', rule: 'max' }],
+    [null, 'odd'],
+  ])('takes the symbol %s from %j', (symbol, data) => {
+    expect(readFrame(JSON.stringify({ v: 1, event: 'signal_received', data }))).toEqual({ kind: 'signal', symbol });
   });
 
   it('drops market data without parsing it', () => {
     const parse = vi.spyOn(JSON, 'parse');
-    expect(classifyFrame('{"type":"position_updates_batch","positions":[]}')).toBe('other');
+    expect(readFrame('{"type":"position_updates_batch","positions":[]}')).toEqual({ kind: 'other' });
     expect(parse).not.toHaveBeenCalled();
   });
 
   it('ignores frames that are not JSON text', () => {
-    expect(classifyFrame('{"signal_received')).toBe('other');
-    expect(classifyFrame(new ArrayBuffer(1))).toBe('other');
+    expect(readFrame('{"signal_received')).toEqual({ kind: 'other' });
+    expect(readFrame(new ArrayBuffer(1))).toEqual({ kind: 'other' });
   });
 });
 
@@ -95,12 +103,12 @@ describe('SignalSocket', () => {
     latest().open();
     expect(createSocket).toHaveBeenCalledWith('wss://app.relaydesk.io/ws');
     expect(latest().sent).toEqual([{ type: 'auth', token: 'token', signalEvents: true }]);
-    expect(onConnected).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
 
     latest().receive({ type: 'authenticated' });
-    latest().receive({ v: 1, event: 'signal_received' });
-    expect(onConnected).toHaveBeenCalledTimes(1);
-    expect(onSignal).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls).toEqual([['socket_connected']]);
+    latest().receive({ v: 1, event: 'signal_received', data: { symbol: 'XYZ' } });
+    expect(announce).toHaveBeenCalledExactlyOnceWith('XYZ', shutdown.signal);
   });
 
   it('pings while connected and stays up as long as frames arrive', async () => {
@@ -165,7 +173,7 @@ describe('SignalSocket', () => {
     await advance(RECONNECT_MAX_MS);
 
     expect(latest().close).toHaveBeenCalledTimes(1);
-    expect(onSignal).not.toHaveBeenCalled();
+    expect(announce).not.toHaveBeenCalled();
     expect(sockets).toHaveLength(1);
   });
 });

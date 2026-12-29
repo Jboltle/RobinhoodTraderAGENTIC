@@ -1,15 +1,14 @@
 /**
- * Runs the poller and the socket together, and decides what a dead login means.
+ * Runs the worker and its triggers together, and decides what a dead login means.
  *
  * Once Google refuses the credentials, only an operator can help, so the
  * process stops contacting RelayDesk but stays up. Exiting would make the
- * platform restart it into the same refusal, and since worker health counts a
- * boot as contact, a restart loop could look healthy.
+ * platform restart it into the same refusal, over and over.
  */
 import { createLogger } from '../shared/logger.js';
 import type { RelayDeskAuthError } from './auth.js';
+import type { FetchTrigger } from './fetchRequests.js';
 import { pause } from './pause.js';
-import type { SignalSocket } from './signalSocket.js';
 import { isRejectedLogin, type IngestWorker } from './worker.js';
 
 const log = createLogger('relaydesk');
@@ -18,13 +17,14 @@ export const LOGIN_REMINDER_INTERVAL_MS = 60 * 60_000;
 
 interface IngestDeps {
   readonly worker: Pick<IngestWorker, 'run'>;
-  readonly socket: Pick<SignalSocket, 'run'>;
+  readonly triggers: readonly FetchTrigger[];
 }
 
 /** Resolves once `signal` aborts. Rejects only on a bug, never on a login or network problem. */
-export async function runIngest({ worker, socket }: IngestDeps, signal: AbortSignal): Promise<void> {
+export async function runIngest({ worker, triggers }: IngestDeps, signal: AbortSignal): Promise<void> {
   const ingest = new AbortController();
-  void socket.run(AbortSignal.any([signal, ingest.signal]));
+  const ingestSignal = AbortSignal.any([signal, ingest.signal]);
+  for (const trigger of triggers) void trigger.run(ingestSignal);
   try {
     await worker.run(signal);
   } catch (err) {

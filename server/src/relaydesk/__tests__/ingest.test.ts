@@ -33,7 +33,7 @@ afterEach(() => {
 describe('runIngest', () => {
   it('closes the socket and stays up, saying why, when the login is refused for good', async () => {
     const onSettled = vi.fn();
-    const running = runIngest({ worker: { run: () => Promise.reject(REJECTED) }, socket }, shutdown.signal);
+    const running = runIngest({ worker: { run: () => Promise.reject(REJECTED) }, triggers: [socket] }, shutdown.signal);
     void running.finally(onSettled);
     await vi.advanceTimersByTimeAsync(LOGIN_REMINDER_INTERVAL_MS - 1);
 
@@ -52,14 +52,14 @@ describe('runIngest', () => {
 
   it('does not hide any other failure', async () => {
     const worker = { run: () => Promise.reject(new Error('bug')) };
-    await expect(runIngest({ worker, socket }, shutdown.signal)).rejects.toThrow('bug');
+    await expect(runIngest({ worker, triggers: [socket] }, shutdown.signal)).rejects.toThrow('bug');
   });
 
   it('leaves the socket alone while the worker runs, and ends both on shutdown', async () => {
     const worker = {
       run: (signal: AbortSignal) => new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve())),
     };
-    const running = runIngest({ worker, socket }, shutdown.signal);
+    const running = runIngest({ worker, triggers: [socket] }, shutdown.signal);
     expect(socketSignal?.aborted).toBe(false);
 
     shutdown.abort();

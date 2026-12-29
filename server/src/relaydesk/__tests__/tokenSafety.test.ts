@@ -44,7 +44,7 @@ describe.each(REDIRECT_TARGETS)('a redirect to %s', (target) => {
   it('is refused by the activity client', async () => {
     const fetchImpl = (url: unknown, init?: RequestInit): Promise<Response> =>
       fetch(String(url).replace('https://app.relaydesk.io', `http://${localHost}`), init);
-    const client = new ActivityClient({ auth, onContact: () => undefined, fetchImpl });
+    const client = new ActivityClient({ auth, fetchImpl });
 
     await expect(client.fetchPage(null, new AbortController().signal)).rejects.toThrow();
     expect(receivedPaths).toEqual(['/api/activity']);
@@ -58,7 +58,7 @@ describe.each(REDIRECT_TARGETS)('a redirect to %s', (target) => {
       return socket;
     };
     const ignore = (): void => undefined;
-    await new SignalSocket({ auth, onConnected: ignore, onSignal: ignore, createSocket }).run(shutdown.signal);
+    await new SignalSocket({ auth, requests: { request: ignore }, signals: { announce: async () => undefined }, createSocket }).run(shutdown.signal);
 
     expect(receivedPaths).toEqual(['/ws']);
   });

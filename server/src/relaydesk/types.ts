@@ -4,23 +4,29 @@
  */
 import { z } from 'zod';
 
-/** RelayDesk's signal, the nearest thing it has to a Caller. */
-export interface IngestCaller {
-  readonly relaydeskCallerId: string;
-  readonly displayName: string;
-}
-
 export interface IngestEvent {
-  /** RelayDesk's activity item id: the idempotency key. */
+  /** The idempotency key: RelayDesk's activity item id, or a stand-in for one we cannot use as it is. */
   readonly externalId: string;
   /** RelayDesk's time for the event, never ours; null when it has no readable one. */
   readonly occurredAt: Date | null;
-  /** Null when the item names no signal; such an event can never be followed. */
-  readonly caller: IngestCaller | null;
-  /** The Caller's name as sent, for display. It identifies no one. */
+  /**
+   * RelayDesk's signal, which is not a Caller: one Caller can have several, and
+   * their exits can arrive under only one of them. Stored in `raw`.
+   */
+  readonly signalId: string | null;
+  /** The signal's name as sent, for display. It identifies no one. */
   readonly callerLabel: string | null;
-  /** The activity item as received. */
+  /** The activity item as received, apart from characters jsonb cannot hold. */
   readonly raw: Record<string, unknown>;
+}
+
+export type GapReason = 'limit_reached' | 'history_ended';
+
+/** Events RelayDesk may have published between these times were never read. */
+export interface IngestGap {
+  readonly from: Date;
+  readonly to: Date;
+  readonly reason: GapReason;
 }
 
 export const ActivityItemSchema = z.looseObject({
@@ -29,9 +35,9 @@ export const ActivityItemSchema = z.looseObject({
   signalId: z.string().min(1).nullish().catch(null),
   signalName: z.string().min(1).nullish().catch(null),
 });
-export type ActivityItem = z.infer<typeof ActivityItemSchema>;
 
 export const ActivityPageSchema = z.object({
+  activityEnabled: z.boolean().optional().catch(undefined),
   items: z.array(z.unknown()),
   /** Its type and end-of-list value have not been captured. */
   nextCursor: z
@@ -45,4 +51,5 @@ export type ActivityPage = z.infer<typeof ActivityPageSchema>;
 export const SocketFrameSchema = z.object({
   type: z.string().optional(),
   event: z.string().optional(),
+  data: z.object({ symbol: z.string().optional().catch(undefined) }).optional().catch(undefined),
 });

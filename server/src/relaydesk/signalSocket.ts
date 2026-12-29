@@ -1,15 +1,17 @@
 /**
- * RelayDesk's live feed, used only as a hint to read /api/activity early.
- * Nothing depends on it. In a live run its signal frames named no contract,
- * price or Caller and matched no activity item: they look like this account's
- * own bot actions. So frames are never stored and never count as health.
+ * RelayDesk's live feed, used only as a reason to fetch /api/activity. Its
+ * signal frames name a symbol but no contract, price, Caller or item, and seem
+ * to come only for callouts one of this account's bots follows. So frames are
+ * never stored, never count as health, and nothing depends on them.
  *
  * Protocol, as RelayDesk's own client speaks it: send `auth` on open, expect
  * `authenticated`, ping every 25 s, reconnect with backoff.
  */
 import { createLogger } from '../shared/logger.js';
 import type { TokenSource } from './activityClient.js';
+import type { FetchRequests, FetchTrigger } from './fetchRequests.js';
 import { pause } from './pause.js';
+import type { SignalFetches } from './signalFetches.js';
 import { SocketFrameSchema } from './types.js';
 
 const log = createLogger('relaydesk-socket');
@@ -23,7 +25,7 @@ export const SILENCE_TIMEOUT_MS = 60_000;
 export const RECONNECT_MIN_MS = 1_000;
 export const RECONNECT_MAX_MS = 60_000;
 /**
- * Between new tokens fetched because this socket refused one. Polling may accept
+ * Between new tokens fetched because this socket refused one. Fetches may accept
  * the tokens the socket refuses, so nothing else would replace them for most of
  * an hour; asking on every reconnect would hammer Google.
  */
@@ -36,7 +38,11 @@ const AUTH_FAILURES: ReadonlySet<string> = new Set(['auth_error', 'auth_required
 /** Most frames are market data, several a second and some large: drop them without parsing. */
 const RELEVANT_FRAME = /signal_received|signal_rejected|authenticated|auth_error|auth_required/;
 
-type FrameKind = 'authenticated' | 'auth_failed' | 'signal' | 'other';
+type Frame =
+  | { readonly kind: 'authenticated' | 'auth_failed' | 'other' }
+  | { readonly kind: 'signal'; readonly symbol: string | null };
+
+const OTHER_FRAME: Frame = { kind: 'other' };
 type EndReason = 'closed' | 'silent' | 'auth_failed' | 'stopped';
 
 interface SessionEnd {
@@ -44,37 +50,38 @@ interface SessionEnd {
   readonly wasStable: boolean;
 }
 
-export function classifyFrame(data: unknown): FrameKind {
-  if (typeof data !== 'string' || !RELEVANT_FRAME.test(data)) return 'other';
+export function readFrame(data: unknown): Frame {
+  if (typeof data !== 'string' || !RELEVANT_FRAME.test(data)) return OTHER_FRAME;
   let json: unknown;
   try {
     json = JSON.parse(data);
   } catch {
-    return 'other';
+    return OTHER_FRAME;
   }
   const frame = SocketFrameSchema.safeParse(json);
-  if (!frame.success) return 'other';
+  if (!frame.success) return OTHER_FRAME;
 
-  const { type, event } = frame.data;
-  if (type === 'authenticated') return 'authenticated';
-  if (type !== undefined && AUTH_FAILURES.has(type)) return 'auth_failed';
-  if (event !== undefined && SIGNAL_EVENTS.has(event)) return 'signal';
-  return 'other';
+  const { type, event, data: details } = frame.data;
+  if (type === 'authenticated') return { kind: 'authenticated' };
+  if (type !== undefined && AUTH_FAILURES.has(type)) return { kind: 'auth_failed' };
+  if (event !== undefined && SIGNAL_EVENTS.has(event)) {
+    return { kind: 'signal', symbol: details?.symbol ?? null };
+  }
+  return OTHER_FRAME;
 }
 
 interface SignalSocketDeps {
   readonly auth: TokenSource;
-  /** Subscribed, possibly after a gap in which signals went unseen. */
-  readonly onConnected: () => void;
-  readonly onSignal: () => void;
+  readonly requests: Pick<FetchRequests, 'request'>;
+  readonly signals: Pick<SignalFetches, 'announce'>;
   /** Injected in tests; defaults to the runtime's WebSocket. */
   readonly createSocket?: (url: string) => WebSocket;
 }
 
-export class SignalSocket {
+export class SignalSocket implements FetchTrigger {
   constructor(private readonly deps: SignalSocketDeps) {}
 
-  /** Stay connected until `signal` aborts. Never rejects: polling covers for a dead socket. */
+  /** Stay connected until `signal` aborts. Never rejects: the regular check covers for a dead socket. */
   async run(signal: AbortSignal): Promise<void> {
     let reconnectMs = RECONNECT_MIN_MS;
     let nextTokenRefreshAt = 0;
@@ -104,7 +111,7 @@ export class SignalSocket {
   }
 
   private runSession(token: string, signal: AbortSignal): Promise<SessionEnd> {
-    const { onConnected, onSignal, createSocket = (url) => new WebSocket(url) } = this.deps;
+    const { requests, signals, createSocket = (url) => new WebSocket(url) } = this.deps;
 
     return new Promise((resolve) => {
       const socket = createSocket(SOCKET_URL);
@@ -136,17 +143,18 @@ export class SignalSocket {
         'message',
         ({ data }) => {
           lastFrameAt = Date.now();
-          const kind = classifyFrame(data);
-          if (kind === 'auth_failed') {
+          const frame = readFrame(data);
+          if (frame.kind === 'auth_failed') {
             end('auth_failed');
             return;
           }
-          if (kind === 'authenticated' && authenticatedAt === null) {
+          if (frame.kind === 'authenticated' && authenticatedAt === null) {
             authenticatedAt = Date.now();
             log.info('socket subscribed');
-            onConnected();
+            // Signals may have gone unseen while it was down.
+            requests.request('socket_connected');
           }
-          if (kind === 'signal') onSignal();
+          if (frame.kind === 'signal') void signals.announce(frame.symbol, signal);
         },
         options
       );

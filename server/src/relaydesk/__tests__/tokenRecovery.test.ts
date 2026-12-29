@@ -35,8 +35,7 @@ function startSocket(isAccepted: (token: string) => boolean): string[] {
     queueMicrotask(() => socket.dispatchEvent(new Event('open')));
     return Object.assign(socket, { send, close: () => undefined }) as unknown as WebSocket;
   };
-  const ignore = (): void => undefined;
-  void new SignalSocket({ auth, onConnected: ignore, onSignal: ignore, createSocket }).run(shutdown.signal);
+  void new SignalSocket({ auth, requests: { request: () => undefined }, signals: { announce: async () => undefined }, createSocket }).run(shutdown.signal);
   return offeredTokens;
 }
 
@@ -60,7 +59,7 @@ it('reads the feed with a new token after the current one is refused', async () 
     new Headers(init?.headers).get('authorization') === 'Bearer token-1'
       ? new Response(null, { status: 401 })
       : Response.json({ items: [], nextCursor: null });
-  const client = new ActivityClient({ auth, onContact: () => undefined, fetchImpl });
+  const client = new ActivityClient({ auth, fetchImpl });
 
   await expect(client.fetchPage(null, shutdown.signal)).resolves.toEqual({ items: [], nextCursor: null });
   expect(issuedCount).toBe(2);

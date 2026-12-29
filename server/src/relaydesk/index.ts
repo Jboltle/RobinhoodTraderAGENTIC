@@ -7,49 +7,57 @@
  *
  * Not started by src/index.ts: this repo's database lacks the greenfield tables.
  */
-import type postgres from 'postgres';
-
+import { noticePingUrl, workerPingUrl } from '../ops/alertSettings.js';
+import { createOneOffAlerts, type OneOffAlerts } from '../ops/oneOffAlert.js';
+import { startWorkerHealth } from '../ops/workerHealth.js';
 import { config } from '../shared/config.js';
 import { createLogger, errorFields } from '../shared/logger.js';
 import { connectPostgres } from '../shared/postgres.js';
 import { ActivityClient } from './activityClient.js';
-import { ActivityPoller, type IngestGap } from './activityPoller.js';
+import { ActivityReader } from './activityReader.js';
 import { createRelayDeskAuth } from './auth.js';
+import { FetchRequests } from './fetchRequests.js';
 import { runIngest } from './ingest.js';
+import { regularCheck, toCheckIntervalMs } from './regularCheck.js';
+import { SignalFetches } from './signalFetches.js';
 import { SignalSocket } from './signalSocket.js';
-import { MemoryIngestStore, PostgresIngestStore, type IngestStore } from './store.js';
-import { IngestWorker, toPollIntervalMs } from './worker.js';
+import { CONNECTION_OPTIONS, MemoryIngestStore, PostgresIngestStore } from './store.js';
+import type { IngestGap } from './types.js';
+import { IngestWorker } from './worker.js';
 
 const log = createLogger('relaydesk');
 
 const DRY_RUN_FLAG = '--dry-run';
-const DB_CLOSE_TIMEOUT_S = 5;
+const DB_CLOSE_TIMEOUT_S = 2;
+/** After SIGTERM. A stuck write or token refresh must not outlive the platform's patience. */
+const SHUTDOWN_TIMEOUT_MS = 5_000;
 
-/**
- * Worker health seam: called after every good read of the activity feed, and
- * for nothing else. The socket can look alive while no event is stored. Does
- * nothing until server/src/ops/workerHealth.ts (PR #30) is merged, then becomes
- * `startWorkerHealth(config.healthchecksWorkerUrl).markContact`.
- */
-const markContact = (): void => {};
-
-/**
- * Tell the operator that callouts, exits included, may be missing for good.
- * Only a log line so far: the schema (PR #23) has no table for gaps, and worker
- * health (PR #30) has no alert for a one-off event.
- */
-function reportGap({ from, to, reason }: IngestGap): void {
+/** Tell the operator that callouts, exits included, may be missing for good. */
+function reportGaps(gaps: readonly IngestGap[], alerts: OneOffAlerts): void {
+  const periods = gaps.map(({ from, to, reason }) => ({ from: from.toISOString(), to: to.toISOString(), reason }));
   log.error('INGEST GAP: some RelayDesk events were never read. Check RelayDesk for calls and exits in this period.', {
-    from: from.toISOString(),
-    to: to.toISOString(),
-    reason,
+    periods,
   });
+  const listed = periods.map(({ from, to, reason }) => `from ${from} to ${to} (${reason})`).join('; ');
+  // Retries in the background and never rejects.
+  void alerts.send(`INGEST GAP: RelayDesk events were never read ${listed}. Check RelayDesk for calls and exits.`);
 }
 
-async function openPostgresStore(client: postgres.Sql): Promise<IngestStore> {
-  const store = new PostgresIngestStore(client);
+async function openPostgresStore(): Promise<PostgresIngestStore> {
+  const store = new PostgresIngestStore(() => connectPostgres({ max: 1, connection: { options: CONNECTION_OPTIONS } }));
   await store.assertReady();
   return store;
+}
+
+function stopOnSignal(shutdown: AbortController): void {
+  const stop = (): void => {
+    shutdown.abort();
+    setTimeout(() => {
+      log.error('shutdown took too long; exiting now');
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS).unref();
+  };
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, stop);
 }
 
 async function main(): Promise<void> {
@@ -57,31 +65,45 @@ async function main(): Promise<void> {
   if (!isDryRun && !config.supabaseDbUrl) {
     throw new Error('SUPABASE_DB_URL is required. Set it in .env (see .env.example).');
   }
-  const pollIntervalMs = toPollIntervalMs(config.relaydeskPollIntervalSeconds);
+  const checkIntervalMs = toCheckIntervalMs(config.relaydeskCheckIntervalSeconds);
   const auth = createRelayDeskAuth();
   const shutdown = new AbortController();
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => shutdown.abort());
+  stopOnSignal(shutdown);
 
-  const client = isDryRun ? null : connectPostgres({ max: 1 });
+  const postgresStore = isDryRun ? null : await openPostgresStore();
+  const health = startWorkerHealth(isDryRun ? null : workerPingUrl());
   try {
-    const store = client ? await openPostgresStore(client) : new MemoryIngestStore();
-    const source = new ActivityClient({ auth, onContact: markContact });
-    const poller = new ActivityPoller({ source, store, onGap: reportGap });
-    const worker = new IngestWorker(poller, pollIntervalMs);
-    const pollSoon = (): void => worker.pollSoon();
-    const socket = new SignalSocket({ auth, onConnected: pollSoon, onSignal: pollSoon });
+    const alerts = createOneOffAlerts(isDryRun ? null : noticePingUrl());
+    const reader = new ActivityReader({
+      source: new ActivityClient({ auth }),
+      store: postgresStore ?? new MemoryIngestStore(),
+      onGaps: (gaps) => reportGaps(gaps, alerts),
+    });
+    const requests = new FetchRequests();
+    const signals = new SignalFetches(requests);
+    const worker = new IngestWorker({
+      reader,
+      requests,
+      onFetched: (stored) => {
+        health.markContact();
+        signals.noteStored(stored);
+      },
+    });
+    const triggers = [new SignalSocket({ auth, requests, signals }), regularCheck(requests, checkIntervalMs)];
 
     auth.start();
-    log.info('ingest worker running', { isDryRun, pollIntervalMs });
-    await runIngest({ worker, socket }, shutdown.signal);
+    log.info('ingest worker running', { isDryRun, checkIntervalMs });
+    await runIngest({ worker, triggers }, shutdown.signal);
   } finally {
     shutdown.abort();
     auth.stop();
-    await client?.end({ timeout: DB_CLOSE_TIMEOUT_S });
+    health.stop();
+    await postgresStore?.close(DB_CLOSE_TIMEOUT_S);
   }
 }
 
 main().catch((err: unknown) => {
   log.error('ingest worker stopped', errorFields(err));
-  process.exitCode = 1;
+  // Not only an exit code: a database that will not answer keeps the process alive.
+  process.exit(1);
 });

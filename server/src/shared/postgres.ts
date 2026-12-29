@@ -3,7 +3,7 @@ import postgres from 'postgres';
 import { config } from './config.js';
 
 /** Open a connection pool to SUPABASE_DB_URL. */
-export function connectPostgres(options: { max?: number } = {}): postgres.Sql {
+export function connectPostgres(options: { max?: number; connection?: { options: string } } = {}): postgres.Sql {
   const { hostname } = new URL(config.supabaseDbUrl);
   const plaintext =
     /^(localhost|127\.0\.0\.1|host\.docker\.internal)$/i.test(hostname) ||

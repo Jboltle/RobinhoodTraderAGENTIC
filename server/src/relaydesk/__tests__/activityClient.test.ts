@@ -10,7 +10,6 @@ import {
 const signal = new AbortController().signal;
 const fetchMock = vi.fn<typeof fetch>();
 const auth = { getIdToken: vi.fn(async () => 'stale-token'), refresh: vi.fn(async () => 'fresh-token') };
-const onContact = vi.fn();
 let client: ActivityClient;
 let infoLog: string[];
 
@@ -26,7 +25,7 @@ beforeEach(() => {
     infoLog.push(String(line));
     return true;
   });
-  client = new ActivityClient({ auth, onContact, fetchImpl: fetchMock });
+  client = new ActivityClient({ auth, fetchImpl: fetchMock });
 });
 
 afterEach(() => {
@@ -57,7 +56,6 @@ describe('ActivityClient', () => {
     await client.fetchPage(null, signal);
     expect(auth.refresh).toHaveBeenCalledWith('stale-token');
     expect(sentToken(1)).toBe('Bearer fresh-token');
-    expect(onContact).toHaveBeenCalledTimes(1);
   });
 
   it('gives up when the fresh token is refused too', async () => {
@@ -65,7 +63,6 @@ describe('ActivityClient', () => {
 
     await expect(client.fetchPage(null, signal)).rejects.toMatchObject({ status: 401 });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(onContact).not.toHaveBeenCalled();
   });
 
   it('reports how long a 429 asks us to wait', async () => {
@@ -112,13 +109,12 @@ describe('ActivityClient', () => {
     fetchMock.mockResolvedValueOnce(new Response(body));
 
     await expect(client.fetchPage(null, signal)).rejects.toThrow('RelayDesk activity response');
-    expect(onContact).not.toHaveBeenCalled();
   });
 
-  it('replaces characters jsonb cannot hold and leaves emoji alone', async () => {
-    fetchMock.mockResolvedValueOnce(new Response(String.raw`{"items":[{"text":"a\u0000b\ud800c🚀"}]}`));
+  it('replaces characters jsonb cannot hold, in keys too, and leaves emoji alone', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(String.raw`{"items":[{"text":"a\u0000b\ud800c🚀","k\u0000":1}]}`));
 
     const { items } = await client.fetchPage(null, signal);
-    expect(items).toEqual([{ text: 'a\uFFFDb\uFFFDc🚀' }]);
+    expect(items).toEqual([{ text: 'a\uFFFDb\uFFFDc🚀', 'k\uFFFD': 1 }]);
   });
 });

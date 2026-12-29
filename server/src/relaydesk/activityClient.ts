@@ -18,10 +18,10 @@ export const RATE_LIMITED_STATUS = 429;
 
 const RATE_LIMIT_HEADER = /^(?:x-)?ratelimit|^retry-after$/;
 export const RATE_LIMIT_LOG_INTERVAL_MS = HOUR_MS;
-/** So that a bad header cannot stop ingest for good. */
-export const REQUESTED_WAIT_MAX_MS = HOUR_MS;
+/** RelayDesk's rate-limit window. No wait it asks for should be longer, and a bad header cannot stop ingest for good. */
+export const REQUESTED_WAIT_MAX_MS = 15 * 60 * SECOND_MS;
 
-/** jsonb rejects NUL and unpaired surrogates, and one bad string would fail the whole insert. */
+/** jsonb rejects NUL and unpaired surrogates, in keys as well as values. */
 const UNSTORABLE_CHARACTERS = /\0|\p{Surrogate}/gu;
 const REPLACEMENT_CHARACTER = '\uFFFD';
 
@@ -66,10 +66,15 @@ function requestedWaitMs({ status, headers }: Response): number | null {
 const rateLimitHeaders = (headers: Headers): Record<string, string> =>
   Object.fromEntries([...headers].filter(([name]) => RATE_LIMIT_HEADER.test(name)));
 
-const parseStorableJson = (text: string): unknown =>
-  JSON.parse(text, (_key, value: unknown) =>
-    typeof value === 'string' ? value.replace(UNSTORABLE_CHARACTERS, REPLACEMENT_CHARACTER) : value
-  );
+const toStorableText = (text: string): string => text.replace(UNSTORABLE_CHARACTERS, REPLACEMENT_CHARACTER);
+
+function toStorable(value: unknown): unknown {
+  if (typeof value === 'string') return toStorableText(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, field]) => [toStorableText(key), field]));
+}
+
+const parseStorableJson = (text: string): unknown => JSON.parse(text, (_key, value: unknown) => toStorable(value));
 
 function parsePage(text: string, status: number): ActivityPage {
   let body: unknown;
@@ -87,8 +92,6 @@ function parsePage(text: string, status: number): ActivityPage {
 
 interface ActivityClientDeps {
   readonly auth: TokenSource;
-  /** RelayDesk accepted our login and answered with activity. Never called for a 401 or an error. */
-  readonly onContact: () => void;
   /** Injected in tests. */
   readonly fetchImpl?: typeof fetch;
 }
@@ -99,7 +102,7 @@ export class ActivityClient implements ActivitySource {
   constructor(private readonly deps: ActivityClientDeps) {}
 
   async fetchPage(cursor: string | null, signal: AbortSignal): Promise<ActivityPage> {
-    const { auth, onContact } = this.deps;
+    const { auth } = this.deps;
     const url = cursor === null ? ACTIVITY_URL : `${ACTIVITY_URL}?cursor=${encodeURIComponent(cursor)}`;
     const idToken = await auth.getIdToken();
     let response = await this.get(url, idToken, signal);
@@ -114,9 +117,7 @@ export class ActivityClient implements ActivitySource {
         requestedWaitMs(response)
       );
     }
-    const page = parsePage(await response.text(), response.status);
-    onContact();
-    return page;
+    return parsePage(await response.text(), response.status);
   }
 
   /** Every failure, and one good answer an hour: enough to see how much of the limit we use. */
