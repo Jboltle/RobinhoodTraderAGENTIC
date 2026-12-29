@@ -271,6 +271,20 @@ export const TradeSettingsSchema = z.object({
     ]),
 });
 
+/**
+ * A settings save. An absent field takes its default, except Following: `[]`
+ * there means "copy nobody", so a save that does not mention it must leave the
+ * saved list as it is.
+ */
+export const SettingsSaveSchema = TradeSettingsSchema.extend({
+  followedCallerIds: TradeSettingsSchema.shape.followedCallerIds.unwrap().optional(),
+});
+
+/** A save of Following alone. Required, so an empty body cannot pass for "nobody". */
+export const FollowingSaveSchema = z.strictObject({
+  followedCallerIds: TradeSettingsSchema.shape.followedCallerIds.unwrap(),
+});
+
 /** What a client may send: every field optional, defaults fill the rest. */
 export type TradeSettings = z.input<typeof TradeSettingsSchema>;
 

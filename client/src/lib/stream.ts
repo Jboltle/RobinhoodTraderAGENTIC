@@ -23,6 +23,16 @@ import {
 } from './api'
 
 const RECONNECT_DELAY_MS = 3000
+/** Longer than one reconnect, so a server restart does not flash a warning. */
+const OUTAGE_NOTICE_MS = 5000
+
+const STREAM_FED_KEYS = [
+  'decisions',
+  'trade-stage',
+  'performance',
+  'performance-error',
+  'live-updates-down',
+]
 
 interface PerformanceEvent {
   positions: PerformanceRow[] | null
@@ -38,6 +48,9 @@ export function useTraderStream(enabled: boolean, viewedAccountId: string | unde
 
   useEffect(() => {
     if (!enabled) return
+    // Nothing refetches these, so a long stay on a page that does not read
+    // them must not drop them from the cache.
+    for (const key of STREAM_FED_KEYS) queryClient.setQueryDefaults([key], { gcTime: Infinity })
     const abort = new AbortController()
     void streamUntilAborted(queryClient, abort.signal)
     return () => abort.abort()
@@ -48,6 +61,8 @@ async function streamUntilAborted(
   queryClient: QueryClient,
   signal: AbortSignal,
 ): Promise<void> {
+  const outage = trackOutage(queryClient, signal)
+  outage.awaitSnapshot()
   while (!signal.aborted) {
     try {
       const response = await fetch(`${TRADER_URL}/api/stream`, {
@@ -60,13 +75,41 @@ async function streamUntilAborted(
       await readFrames(response.body, (event, data) => {
         // A frame already read when the stream was closed belongs to the
         // account that was being viewed then; it must not reach the cache.
-        if (!signal.aborted) applyEvent(queryClient, event, data)
+        if (signal.aborted) return
+        applyEvent(queryClient, event, data)
+        if (event === 'decisions') outage.end()
       })
     } catch {
       // Server restart, sleep, token refresh mid-flight: retry until unmounted.
     }
     if (signal.aborted) return
+    outage.awaitSnapshot()
     await new Promise((resolve) => setTimeout(resolve, RECONNECT_DELAY_MS))
+  }
+}
+
+interface OutageTracker {
+  /** The stream is not delivering: say so unless a snapshot comes soon. */
+  awaitSnapshot: () => void
+  end: () => void
+}
+
+/** One wait spans every retry of an outage, and a connection that opens but stays silent. */
+function trackOutage(queryClient: QueryClient, signal: AbortSignal): OutageTracker {
+  let notice: ReturnType<typeof setTimeout> | undefined
+  const setDown = (isDown: boolean): void => {
+    queryClient.setQueryData<boolean>(['live-updates-down'], isDown)
+  }
+  signal.addEventListener('abort', () => clearTimeout(notice), { once: true })
+  return {
+    awaitSnapshot: () => {
+      notice ??= setTimeout(() => setDown(true), OUTAGE_NOTICE_MS)
+    },
+    end: () => {
+      clearTimeout(notice)
+      notice = undefined
+      setDown(false)
+    },
   }
 }
 

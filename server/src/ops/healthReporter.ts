@@ -12,6 +12,11 @@ const log = createLogger('ops:health');
 
 /** Healthchecks rate-limits a check pinged more than 5 times a minute. */
 export const REPORT_INTERVAL_MS = 60_000;
+/**
+ * A process that keeps crashing sooner than this goes silent and alerts. It must
+ * stay well under the check's 6 minutes of allowed silence, or a deploy alerts.
+ */
+export const FIRST_REPORT_DELAY_MS = 3 * REPORT_INTERVAL_MS;
 
 export interface HealthVerdict {
   readonly healthy: boolean;
@@ -27,10 +32,7 @@ export interface HealthReporterOptions {
   readonly check: () => HealthVerdict | null | Promise<HealthVerdict | null>;
 }
 
-/**
- * Returns a stopper. The first report comes after one interval, not at boot, so
- * a process that keeps crashing at startup goes silent and alerts.
- */
+/** Returns a stopper. */
 export function startHealthReporter(options: HealthReporterOptions): () => void {
   let stopped = false;
   let wasHealthy = true;
@@ -46,9 +48,9 @@ export function startHealthReporter(options: HealthReporterOptions): () => void 
     await pingHealthchecks(options.pingUrl, verdict.healthy ? 'success' : 'fail', verdict.summary);
   };
 
-  const schedule = (): void => {
+  const schedule = (delayMs: number): void => {
     if (stopped) return;
-    timer = setTimeout(tick, REPORT_INTERVAL_MS);
+    timer = setTimeout(tick, delayMs);
     timer.unref();
   };
 
@@ -59,10 +61,10 @@ export function startHealthReporter(options: HealthReporterOptions): () => void 
       .catch((err: unknown) =>
         log.warn('health ping not delivered', { check: options.name, ...errorFields(err) })
       )
-      .finally(schedule);
+      .finally(() => schedule(REPORT_INTERVAL_MS));
   };
 
-  schedule();
+  schedule(FIRST_REPORT_DELAY_MS);
   return () => {
     stopped = true;
     clearTimeout(timer);

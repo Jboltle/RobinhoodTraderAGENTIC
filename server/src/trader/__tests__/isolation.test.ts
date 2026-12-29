@@ -133,6 +133,12 @@ const B_REQUESTS = [
     url: '/api/settings',
     payload: { maxTradesPerDay: 9 },
   },
+  {
+    name: 'PUT /api/settings/following',
+    method: 'PUT' as const,
+    url: '/api/settings/following',
+    payload: { followedCallerIds: ['someone'] },
+  },
   { name: 'GET /api/decisions', method: 'GET' as const, url: '/api/decisions' },
   { name: 'GET /api/callouts', method: 'GET' as const, url: '/api/callouts' },
   { name: 'GET /api/portfolio', method: 'GET' as const, url: '/api/portfolio' },

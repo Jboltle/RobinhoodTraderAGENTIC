@@ -68,7 +68,7 @@ describe('the stale-ingest check', () => {
 
   it('is red when nothing was ever ingested', async () => {
     bootAt('2027-01-04T17:00:00Z', null);
-    await runUntil('2027-01-04T17:01:00Z');
+    await runUntil('2027-01-04T17:05:00Z');
     expect(isGreen()).toBe(false);
   });
 
@@ -113,9 +113,24 @@ describe('reminders while the check stays red', () => {
     expect(sendAlert).toHaveBeenCalledTimes(2);
   });
 
-  it('does not repeat one after a restart', async () => {
-    bootAt('2027-01-04T20:10:00Z', '2027-01-04T16:00:00Z');
+  it.each([
+    ['just before', '2027-01-04T19:59:30Z'],
+    ['just after', '2027-01-04T20:00:30Z'],
+  ])('is not lost to a restart %s it is due', async (_when, restartAt) => {
+    // The fourth hour of silence ends at 20:00.
+    bootAt(restartAt, '2027-01-04T16:00:00Z');
     await runUntil('2027-01-04T20:50:00Z');
+    expect(sendAlert).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['later in the session', '2027-01-04T20:15:00Z', '2027-01-04T20:50:00Z'],
+    ['overnight', '2027-01-05T02:00:00Z', '2027-01-05T14:00:00Z'],
+  ])('does not repeat one after a restart %s', async (_when, restartAt, until) => {
+    // Overnight, the newest hour of silence ended as the market closed.
+    const lastRow = until.startsWith('2027-01-05') ? '2027-01-04T18:58:00Z' : '2027-01-04T16:00:00Z';
+    bootAt(restartAt, lastRow);
+    await runUntil(until);
     expect(sendAlert).not.toHaveBeenCalled();
   });
 

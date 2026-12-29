@@ -41,7 +41,7 @@ import { createLogger } from '../shared/logger.js';
 import { connectPostgres } from '../shared/postgres.js';
 import {
   TERMINAL_ORDER_STATES,
-  TradeSettingsSchema,
+  SettingsSaveSchema,
   defaultSettings,
   type Callout,
   type Decision,
@@ -256,9 +256,18 @@ export interface TraderDb {
   // ---- Per-account: accountId always first -----------------------------------
 
   getSettings(accountId: string): Promise<ResolvedTradeSettings>;
+  /** Without `followedCallerIds` the saved list is kept; any other absent field takes its default. */
   saveSettings(accountId: string, settings: TradeSettings): Promise<ResolvedTradeSettings>;
+  /** Write whom the account follows and nothing else. */
+  saveFollowing(accountId: string, followedCallerIds: string[] | null): Promise<ResolvedTradeSettings>;
 
   listDecisions(accountId: string, limit: number): Promise<Decision[]>;
+  /**
+   * What the user is shown, newest first: every trade waiting for approval,
+   * however old, and the `limit` latest others. An answered trade counts from
+   * its answer, so an old one stays listed long enough to show how it ended.
+   */
+  listDecisionsToShow(accountId: string, limit: number): Promise<Decision[]>;
   /** Filled option buys this account still holds, minus the sells that name them. */
   listOpenOptionLots(accountId: string): Promise<OpenOptionLot[]>;
   /** Realized option P&L on sells filled since `since`, from the lot ledger. Negative is a loss. */
@@ -492,9 +501,24 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async saveSettings(accountId: string, settings: TradeSettings): Promise<ResolvedTradeSettings> {
-    const payload = TradeSettingsSchema.parse(settings);
-    await this.db.update(accounts).set(payload).where(eq(accounts.id, accountId));
-    return payload;
+    // Drizzle leaves a column out of the UPDATE when its value is undefined.
+    return this.updateSettings(accountId, SettingsSaveSchema.parse(settings));
+  }
+
+  async saveFollowing(accountId: string, followedCallerIds: string[] | null): Promise<ResolvedTradeSettings> {
+    return this.updateSettings(accountId, { followedCallerIds });
+  }
+
+  private async updateSettings(
+    accountId: string,
+    values: Partial<ResolvedTradeSettings>
+  ): Promise<ResolvedTradeSettings> {
+    const [row] = await this.db
+      .update(accounts)
+      .set(values)
+      .where(eq(accounts.id, accountId))
+      .returning(accountColumns);
+    return row ? toSettings(row) : defaultSettings();
   }
 
   async listOpenOptionLots(accountId: string): Promise<ReturnType<typeof openOptionLots>> {
@@ -535,6 +559,26 @@ class DrizzleTraderDb implements TraderDb {
       .where(eq(trades.accountId, accountId))
       .orderBy(desc(trades.timestamp))
       .limit(limit);
+    return rows.map(toDecision);
+  }
+
+  async listDecisionsToShow(accountId: string, limit: number): Promise<Decision[]> {
+    const latest = this.db
+      .select({ id: trades.id })
+      .from(trades)
+      .where(and(eq(trades.accountId, accountId), ne(trades.kind, 'pending_approval')))
+      .orderBy(desc(sql`coalesce(${trades.approvedAt}, ${trades.timestamp})`))
+      .limit(limit);
+    const rows = await this.db
+      .select()
+      .from(trades)
+      .where(
+        and(
+          eq(trades.accountId, accountId),
+          or(eq(trades.kind, 'pending_approval'), inArray(trades.id, latest))
+        )
+      )
+      .orderBy(desc(trades.timestamp));
     return rows.map(toDecision);
   }
 
