@@ -268,6 +268,20 @@ describe('a missed period', () => {
     expect(cursorsUsed()[0]).toBeNull();
     expect(store.events.size).toBe(9);
   });
+
+  it('does not give the period up when the cursor keeps failing and the newest page has not changed', async () => {
+    feed = [...Array.from({ length: 6 }, (_, index) => activityItem(`missed-${index}`, 10 + index)), ...history];
+    await reader.fetchNew(signal);
+    fetchPage.mockImplementation((cursor) => (cursor ? Promise.reject(new Error('502')) : readFeed(null, signal)));
+    for (let attempt = 0; attempt < 3 * (FILL_CURSOR_ATTEMPTS + 1); attempt += 1) {
+      await reader.fillNext(signal).catch(() => undefined);
+    }
+    fetchPage.mockImplementation(readFeed);
+    await fillAll();
+
+    expect(gaps).toEqual([]);
+    expect(store.events.size).toBe(9);
+  });
 });
 
 describe('an event published late, during a fill', () => {

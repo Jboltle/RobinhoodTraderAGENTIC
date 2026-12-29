@@ -364,6 +364,7 @@ export class ActivityReader {
       if (fill.cursorFailures >= FILL_CURSOR_ATTEMPTS) {
         fill.cursor = null;
         fill.cursorFailures = 0;
+        fill.previousPageIds = '';
       }
       throw err;
     }
