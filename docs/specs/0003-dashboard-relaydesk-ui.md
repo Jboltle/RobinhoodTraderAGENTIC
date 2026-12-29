@@ -849,6 +849,7 @@ Every alert is listed once it has been judged, and falls in exactly one group.
 | `missed`: a late Buy | Did not trade | missed | "Arrived too late to buy" |
 | `failed`: an entry we cannot use (`unrecognized_entry`) | Did not trade | not traded | "Couldn't read this entry" |
 | `failed`: an entry that doesn't name its feed (`missing_caller`) | Did not trade | not traded | "We don't know who called this." It has no Caller, so it shows only under Everyone |
+| An entry from a feed that was [renamed to a test name](#one-caller-several-feeds) (`renamed_to_test`, proposed in PR #18) | Did not trade | not traded | "RelayDesk renamed this Caller's feed to a test name, so new buys from it are blocked. Exits for open trades still go through." |
 | `not_callout`: a message about a position the Caller holds that is not an exit, such as an Average | Other | update | "An update on Avery's own position." |
 | `failed`: anything else | Did not trade | not read | "Couldn't read this message" |
 | `not_callout` | Other | not a callout | "No trade in this message." |
@@ -944,6 +945,7 @@ When the value came from a Caller's own settings, the link opens that Caller's d
 - **Risk labels stay per callout.** A High Risk callout of a followed Caller is skipped unless the user [allows risky callouts](#risky-callouts), for everyone or for that Caller. So following the whole person does not turn on their risky calls.
 - **Exits reach every feed.** All of a Caller's messages come through one of their feeds, whichever feed the entry was in. An exit therefore closes what was bought from that Caller in any of them.
 - **Test feeds are left out.** A feed with "test" or "testing" as a word in its name is one. Nothing from it is shown, bought or sold. It has no Caller, so it is never on the Callers page. The one in the capture repeats the real feed's calls seconds earlier.
+- **A Caller's feed that RelayDesk renames to a test name is the exception.** New buys from it are blocked, and exits for trades already open from it still go through. Its blocked entries stay in Activity with the code `renamed_to_test`, so a follower sees why nothing was bought. This rule is still a proposal in PR #18, so the row and its text change if the rule does.
 - **We assign feeds to Callers, not the user**, as PR #18 proposes. Feeds with the same name apart from the risk label are one Caller. Any other feed starts as a Caller of its own. The operator is told about each new feed, and can move it to another Caller or mark it as a test feed.
 - **A new feed of a followed Caller is followed at once.** The [risky settings](#risky-callouts) still decide whether its risky calls are bought.
 
@@ -2112,7 +2114,7 @@ A table check sees one row, so the five checks above cover the account's own set
 72. A Caller's own trim and a "Close or trim" update both sell the user's % of what is left. "Sold 2 of 10" and "trimming here" sell the same. At 25%, 10 contracts become 8, 6, 4, 3, 3, 2, 1 and stay at 1; at 100% they become 1. Two buys of one contract from Avery, at 50%, become one, and stay at one. The same contract from Jordan is not counted. No trim sells the last contract. "Fully out" and "sold 10 of 10" do, and so do a target, a stop, Max Loss and Close. The same message read twice trims once. "Sold 3 of 15", "6 of 15", "6 of 15" and "15 of 15" give two trims, nothing for the repeat, and a close.
 73. Trading can't be turned on while exits are copied and the trim % is not set, for the broker or for one followed Caller. With own exits it isn't asked for. The setting names both kinds of trims, "what's left", the up to 53 messages, and the contract that stays.
 74. On a broker that asks first, ten trims on one position, updates and the Caller's own mixed, leave one waiting sale. At 25% of 10, the second asks for 4. A "fully out" ends it, and approving a replaced row sells nothing.
-75. Following a Caller with three feeds shows one card and buys from all three, except risky callouts the account skips. Nothing from a test feed is shown or traded.
+75. Following a Caller with three feeds shows one card and buys from all three, except risky callouts the account skips. Nothing from a test feed is shown or traded, except as in 98.
 76. Both brokers open in a popup. With popups blocked, "Open in a tab instead" connects them too.
 77. Robinhood connects with the address copied back, read from the clipboard or pasted. Alpaca connects with nothing copied, and no screen or route takes an Alpaca key.
 78. An abandoned first login shows no broker as connected. A failed, abandoned or cancelled reconnect leaves the old login working. After a server restart in the middle, the login can be finished or started again.
@@ -2135,6 +2137,7 @@ A table check sees one row, so the five checks above cover the account's own set
 95. A sale at 23:59 in the user's time zone is in today's figure until midnight, and only in the week's after it. On Monday the week starts again. Two users in different time zones see their own days.
 96. A trim that can sell at once leaves a waiting sale in place, and approving that one then sells no more than is left. A late trim uses neither the contracts nor the % of a buy called after it.
 97. Close on a position with no recorded purchase sells none of another Caller's contracts, also while a sale of theirs has no answer.
+98. If PR #18 keeps its proposed rule: after a followed Caller's feed is renamed to a test name, its next entry is not bought and shows the `renamed_to_test` text. Its next exit still sells what is open from it.
 
 ## Testing Decisions
 
@@ -2196,7 +2199,7 @@ The owner did not decide these. Each can be changed without redoing other work.
 | Can the trim % be 0, to ignore trims? | No. It is above 0 |
 | How are trims shown on a broker that asks first? | As one waiting sale per position |
 | Can the trim % be 100? | Yes. It then sells all but one |
-| Is anything from a test feed shown? | No |
+| Is anything from a test feed shown? | No, except from a Caller's feed that was renamed to a test name |
 | In "both", if a target and a Caller's trim react to the same rise? | Both sell, each its own share |
 | With own exits, does the Caller's sell cancel a buy that has not filled? | Yes. It sells nothing that has filled |
 | Do edits to exit settings affect open positions? | Yes, as today, except those that keep earlier rules, which are named and offered the change |
