@@ -452,6 +452,11 @@ export function createFakeDb(): FakeDb {
           })
         );
     },
+    async latestIngestAt() {
+      // The fake stores no captured_at; sentAt stands in for it.
+      const newest = [...messages.values()].map((row) => row.sentAt).sort().at(-1);
+      return newest === undefined ? null : new Date(newest);
+    },
     async setMessageDisposition(messageId, disposition, parse) {
       // Mirrors the real UPDATE, except a missing row is created so pipeline
       // tests can process bare envelopes and still assert the verdict.

@@ -318,7 +318,7 @@ Production configuration lives only in Railway variables; no `.env` file ships i
 
 | Service | Variables |
 | --- | --- |
-| trader + Listener | `SUPABASE_DB_URL`, `RH_TOKENS_VAULT_KEY`, `DISCORD_USER_TOKEN`, `DISCORD_ALLOWED_CHANNEL_IDS`, `DISCORD_ALLOWED_AUTHOR_IDS`, `DISCORD_RECAP_CHANNEL_IDS`, `JEV_API_KEY`, `LLM_MODEL`, `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`), `TRADE_EXECUTION_MODE`, `NODE_ENV=production`; optional `LOG_LEVEL`, `JEV_MODEL`, `DECISION_ENGINE`, `KEEP_ALIVE_URL`, `FILL_LOOKBACK_DAYS` |
+| trader + Listener | `SUPABASE_DB_URL`, `RH_TOKENS_VAULT_KEY`, `DISCORD_USER_TOKEN`, `DISCORD_ALLOWED_CHANNEL_IDS`, `DISCORD_ALLOWED_AUTHOR_IDS`, `DISCORD_RECAP_CHANNEL_IDS`, `JEV_API_KEY`, `LLM_MODEL`, `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`), `TRADE_EXECUTION_MODE`, `NODE_ENV=production`; optional `LOG_LEVEL`, `JEV_MODEL`, `DECISION_ENGINE`, `KEEP_ALIVE_URL`, `FILL_LOOKBACK_DAYS`, and `HEALTHCHECKS_INGEST_URL`, `HEALTHCHECKS_WORKER_URL`, `HEALTHCHECKS_NOTICE_URL`, `INGEST_STALE_AFTER_MINUTES` for the [ingest health alerts](docs/ops/ingest-health-alerts.md) |
 | dashboard | `API_URL` only. It is read at runtime by `client/server.ts`; nothing is baked into the bundle, and no secret belongs on this service. |
 
 ### Accounts migration (production)
@@ -454,6 +454,7 @@ server/
 │   ├── shared/        config + validation, types, logger, LLM providers
 │   ├── relaydesk/     RelayDesk ingest worker: activity -> ingest_events (own process, not deployed)
 │   ├── scripts/       one-shot operator CLIs (connect, auth:reset)
+│   ├── ops/           Healthchecks.io alerts: stale ingest, worker health, one-off events
 │   └── trader/
 │       ├── index.ts   process entrypoint (wires deps, starts the server + poller)
 │       ├── poller.ts  the consumer loop: unprocessed messages -> pipeline (catch-up included)

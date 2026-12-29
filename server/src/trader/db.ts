@@ -302,6 +302,8 @@ export interface TraderDb {
 
   /** The poller's work queue: unjudged rows, oldest first. */
   listUnprocessedMessages(limit: number): Promise<PendingMessage[]>;
+  /** When the newest ingested row was stored; null when there is none. Feeds the stale-ingest alert. */
+  latestIngestAt(): Promise<Date | null>;
   /** Record the pipeline's verdict on a message. `parse` only for 'callout'. */
   setMessageDisposition(
     messageId: string,
@@ -712,6 +714,16 @@ class DrizzleTraderDb implements TraderDb {
       .orderBy(asc(messages.sentAt))
       .limit(limit);
     return rows.map(toPendingMessage);
+  }
+
+  async latestIngestAt(): Promise<Date | null> {
+    // Ordered by sent_at because it is indexed and captured_at is not.
+    const [row] = await this.db
+      .select({ capturedAt: messages.capturedAt })
+      .from(messages)
+      .orderBy(desc(messages.sentAt))
+      .limit(1);
+    return row?.capturedAt ?? null;
   }
 
   async setMessageDisposition(
