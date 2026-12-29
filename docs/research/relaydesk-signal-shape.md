@@ -5,10 +5,11 @@ Prepared 2026-12-29. Field reference for the RelayDesk ingest worker and its map
 ## 1. Bottom line
 
 1. **Most entries can be mapped, but not all.** Of 1,740 entries, 1,102 (63%) carry `symbol`, `contract`, `direction` and `alertPrice`. Of the other 638, 633 come from seven signals that never send a contract. Among signals that do name contracts, 1,102 of 1,107 entries can be mapped.
-2. **There are no structured exits.** No exit or trim `eventType` exists in the data. Messages about an existing position arrive as `source_message` items with `symbol`, `contract` and `alertId` all `null`, so the only trade detail is in the message text. A mapper built on the structured fields can open positions but not close them.
-3. **Nothing marks an Average.** One could arrive looking like an ordinary entry (section 5).
-4. **The WebSocket can't replace `/api/activity`.** Its signal frames have no contract, price, Caller or alert id.
-5. **`signalEvents` is a flag the client sends** when it authenticates the WebSocket. The frames it turns on are named `signal_received` and `signal_rejected`.
+2. **There are no structured exits.** No exit or trim `eventType` exists in the data. Messages about an existing position arrive as `source_message` items with `symbol`, `contract` and `alertId` all `null`, so the only trade detail is in the message text. A mapper built on the structured fields can open positions but not close them. The text is usable: 86% of trim and exit messages name a contract the Caller had entered (section 5).
+3. **Nothing marks an Average.** They seem to arrive as messages rather than entries, but that is not proven (section 5).
+4. **One Caller can have several `signalId`s.** RelayDesk splits a Caller by risk label, and their messages arrive under only one of the ids. Match exits by Caller, not by `signalId`.
+5. **The WebSocket can't replace `/api/activity`.** Its signal frames have no contract, price, Caller or alert id.
+6. **`signalEvents` is a flag the client sends** when it authenticates the WebSocket. The frames it turns on are named `signal_received` and `signal_rejected`.
 
 ## 2. Evidence
 
@@ -59,7 +60,7 @@ Items come newest first, 25 to a page. A typical full weekday has about 236 item
 | `kind` | string | live | `signal` or `source_observation`. Discriminates the two shapes |
 | `eventType` | string | live | `entry`, `source_message`, `unknown` (see 3.3) |
 | `occurredAt` | string | live | ISO 8601, UTC, milliseconds. Whether it is the Discord post time or RelayDesk's receive time is TBD |
-| `signalId` | string | live | UUID of the RelayDesk signal, our nearest thing to a Caller id. No Discord author id was seen |
+| `signalId` | string | live | UUID of the RelayDesk signal. One Caller can have up to three, one per risk label, so it is not a Caller id. No Discord author id was seen |
 | `signalName` | string | live | Display name. Some end in `— High Risk` (441 entries) or `— Speculative` (85). It is the only risk label on an entry |
 | `sourceId` | string or null | live | UUID on `source_observation`, `null` on `signal` |
 | `symbol` | string or null | live | Underlying ticker. `null` on 633 entries and every `source_observation` |
@@ -71,7 +72,7 @@ Items come newest first, 25 to a page. A typical full weekday has about 236 item
 | `reasonCode` | string or null | live | `null` on every entry, `wrong_shape` on `unknown`. Values on `source_message` are in 3.4 |
 | `reasonCategory` | string or null | live | `null` on entries, `input` on `unknown`, `parser` on `source_message` |
 | `counts` | object | live | See 3.6 |
-| `bots` | array | live | Not always empty. Element shape TBD |
+| `bots` | array | live | One element per bot attached to the alert. See 3.6 |
 | `signalHasHistoryPage` | boolean | live | `true` |
 
 ### 3.3 Only on `kind: "signal"`
@@ -97,7 +98,7 @@ These keys are absent, not `null`, on `source_observation` items.
 | --- | --- | --- | --- |
 | `suggestedAction` | TBD | live (`null` only) | |
 | `messagePreview` | string | live | **The Caller's message text.** Never log it or commit it |
-| `messagePreviewTruncated` | boolean | live | Both values seen. `true` on 152 of 6,006 in the first capture. The length limit is TBD |
+| `messagePreviewTruncated` | boolean | live | Both values seen. `true` on 152 of 6,006 in the first capture. Cut messages were about 500 characters long |
 
 These keys are absent on `signal` items, so an entry does not carry the original message.
 
@@ -119,7 +120,7 @@ Exit wording is not limited to `management`. A loose word search also found it i
 
 The form seen is `<SYMBOL> <YYYY-MM-DD> <strike> <CALL or PUT>`, for example `XYZ 2027-01-15 100 CALL`. All 1,107 contracts on entries have this form, including index symbols and strikes with one or two decimals. No multi-leg contract was seen. Parse it strictly and mark the event `failed` on a mismatch rather than guessing.
 
-### 3.6 `state` and `counts`
+### 3.6 `state`, `counts` and `bots`
 
 | `state` | Seen on |
 | --- | --- |
@@ -130,6 +131,8 @@ The form seen is `<SYMBOL> <YYYY-MM-DD> <strike> <CALL or PUT>`, for example `XY
 On entries, `state` and `counts` appear to describe what the account's **RelayDesk bots** did with the alert, not whether the alert is valid (inferred), so the mapper should not gate on them. `no_bots_connected` means no bot was connected when the alert arrived.
 
 `counts` holds integers `expected`, `orderPlaced`, `queued`, `didNotTrade`, `couldNotPlace` and `outcomeUnavailable`, plus `byState` with these integer keys: `checking`, `did_not_trade`, `take_profit_skipped`, `could_not_place`, `confirming`, `order_placed`, `waiting_for_fill`, `partially_filled`, `filled`, `not_filled`, `order_rejected`, `trade_closed`, `outcome_unavailable`.
+
+Each element of `bots` says what one of the account's bots did: strings `botId`, `botType`, `botName`, `state` and `reason`; string or null `reasonCode`, `reasonCategory`, `mode`, `symbol` and `tradeId`; and `contract`, `evidence` and `action`, only ever `null`. A bot that traded also has a `linkedTrade` object with its fill and exit. This is the account's private trading data, and a mapper needs none of it.
 
 ### 3.7 Examples (invented values, observed shape)
 
@@ -228,7 +231,7 @@ Signal frames, from 2 `signal_received` and 1 `signal_rejected`:
 | `data` on `signal_received` | object | `action`, `direction`, `symbol` |
 | `data` on `signal_rejected` | object | `reason`, `rule` |
 
-**A signal frame can't be traded or matched.** It has no contract, price, Caller or alert id, and no value in it equals an id from `/api/activity`. The `bot_id` suggests it reports what the account's own bot did with an alert (inferred from 3 frames). Most new activity items in the live run had no signal frame at all.
+**A signal frame can't be traded or matched.** It has no contract, price, Caller or alert id, and no value in it equals an id from `/api/activity`. It appears to report an alert reaching one of the account's own bots, with one frame per bot (inferred). In the live run, the entry with bots attached had a frame for two of them, within 0.1 seconds of its `occurredAt`. The other bots on it, which had been ruled out by their settings or were inactive, had none. The entry with no bot attached had no frame, and neither did any text message.
 
 So ingest from `/api/activity`. At most, use a signal frame as a prompt to poll early.
 
@@ -244,11 +247,28 @@ Target: `CalloutSchema` in [`server/src/shared/types.ts`](../../server/src/share
 | `ticker` | `symbol`, which must equal the symbol in `contract` | Ready |
 | `option` | `contract`; the type must agree with `direction` | Ready |
 | `limitPrice` | `alertPrice` as a number | Ready. An entry without a usable price is stored and not traded: a `null` limit would become a market order |
-| Caller | `signalId` | Partial. That one signal is one Caller is not proven. Existing Following settings hold Discord author ids, so they need a mapping |
+| Caller | `signalId`, through a table that groups the ids of one Caller | **Gap.** One Caller can have up to three ids, so following one id does not follow the whole Caller. The grouping is inferred from the names. Existing Following settings hold Discord author ids, so they need a mapping too |
 | Staleness check | `occurredAt` | Ready, subject to its meaning (3.2) |
-| `isAddition` | No such field | **Risk.** An Average must never be copied, and nothing separates one from a new entry. In the first capture, 48 of 1,052 signal and contract pairs had more than one entry, typically about 15 hours apart |
-| `isLotto`, `positionSize`, `sizeHint` | No such field, and entries carry no Caller text to read them from | **Gap.** The only hint is the risk suffix on `signalName` (3.2). What it means, and whether it matches a lotto, is TBD, so `allowLottoTrades` cannot be enforced yet |
-| `action: "sell"`, `exitPortion` | No structured source | **Gap.** Only `messagePreview` could supply them. Most messages about an existing position do name the full contract, but many are automatic price updates, not exits. How many are safe to copy is TBD |
+| `isAddition` | No such field | **Risk.** An Average must never be copied, and nothing separates one from a new entry. A Caller entered the same contract again 103 times. About half were copies seconds apart, and none came within 5 minutes of a message announcing an Average. The safe rule is to skip a second entry while the Caller's trade in that contract is open |
+| `isLotto`, `positionSize`, `sizeHint` | No such field, and entries carry no Caller text to read them from | **Gap.** The only hint is the risk suffix on `signalName` (3.2). Both suffixes line up with lottos: a "lotto" note appeared on about half of the messages matched to trades with a suffix, and on none for trades without one. Treating both as lottos is the cautious reading |
+| `action: "sell"`, `exitPortion` | No structured source | **Gap.** Only `messagePreview` can supply them. See below |
+
+**Exits from message text.** Of the 3,870 `management` items, 1,925 announce a trim or an exit. Matched to the same Caller's earlier entries:
+
+| Result | Share |
+| --- | --- |
+| Names the full contract, and the Caller has an entry in it | 86.4% |
+| Same, but the Caller had already closed it | 0.4% |
+| Contract not fully named, one open trade fits | 4.4% |
+| Several open trades fit | 2.4% |
+| No captured entry fits | 6.4% |
+
+- **Bot cards match far better than free text.** Two Callers' bots post most of these messages, and 96% of theirs match. Of the rest, 37% do.
+- **Match by Caller.** For 47% of the messages that match on the full contract, the entry exists only under another of the Caller's `signalId`s.
+- **Don't fall back to the newest entry.** It was the right one only 45% of the time.
+- **"Close or trim" alerts are not exits.** Another 1,707 items are automatic price updates that say "Close or trim & set SL to breakeven", up to 53 for one contract. Most name a contract that matches, so they need their own rule.
+- **Closes can be posted twice,** as two cards seconds apart. The second must do nothing.
+- **Don't filter on `management` alone.** Another 190 trims and exits have other reason codes.
 
 **The same call can arrive twice.** Some signals are near copies of another. Within 60 seconds, 50 pairs of entries from different signals had the same contract, usually at the same price and 7 to 20 seconds apart. Each copy has its own `id` and `alertId`, so de-duplicating by id does not catch them. Following both signals would trade the call twice.
 
@@ -304,7 +324,7 @@ const activityItemBase = {
   reasonCode: z.string().nullable(),
   reasonCategory: z.string().nullable(),
   counts: ActivityCountsSchema,
-  bots: z.array(z.unknown()), // TBD: element shape
+  bots: z.array(z.unknown()), // described in 3.6; not needed for mapping
   signalHasHistoryPage: z.boolean(),
 };
 
@@ -373,12 +393,12 @@ Do not use the tooling on PR #16 for this:
 
 ### Open questions
 
-1. How often does a message about an existing position name the trade and say how much to sell? This decides whether exits can be copied from text.
-2. Does an Average ever arrive as an entry?
+1. In a message such as "Sold 3 of 15", is the first number a running total or only the latest sale? It decides how much a second trim should sell.
+2. Does an Average ever arrive as an entry? Nothing seen so far shows one, but some repeat entries are unexplained.
 3. What do the seven signals without contracts represent, and does any RelayDesk response say which contract to use?
-4. What do the `High Risk` and `Speculative` suffixes mean, and do they match what the Caller calls a lotto?
+4. Which `signalId`s belong to one Caller? The names suggest the grouping, but no field confirms it.
 5. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
-6. Do socket signal frames cover only alerts with a bot connected?
+6. Does every entry that reaches a running bot get a socket frame? The live run had one example.
 7. What does `/api/signals/{id}/history` return? The path itself is inferred, and no body has been recorded.
 
 Commit only fixtures with invented ids, names, prices and message text. For what RelayDesk permits, see the Terms of Service section of the feasibility note in [PR #25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25).
