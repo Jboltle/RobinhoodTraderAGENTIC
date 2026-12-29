@@ -31,6 +31,10 @@ create index ingest_events_occurred_at_idx
   on public.ingest_events (occurred_at desc nulls last);
 create index ingest_events_caller_occurred_at_idx
   on public.ingest_events (caller_id, occurred_at desc nulls last);
+-- The stale-ingest alert reads the newest capture once a minute. It cannot use
+-- occurred_at: an event with no readable time still proves ingest is alive.
+create index ingest_events_captured_at_idx
+  on public.ingest_events (captured_at desc);
 
 create table public.ingest_verdicts (
   ingest_event_id uuid primary key references public.ingest_events (id) on delete cascade,
