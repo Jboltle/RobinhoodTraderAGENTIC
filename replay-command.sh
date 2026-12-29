@@ -509,10 +509,40 @@ function openContracts(exit: Exit, at: number, caller: string | null, entries: r
   return `${target.kind}; ${target.kind === 'contract' ? 'this contract' : "the Caller's unexpired contracts in the ticker"} entered before: ${n > 2 ? '3 or more' : n}`;
 }
 
+const NEARBY_MS = 7 * DAY_MS;
+/** "Closed my last XYZ" hints that an earlier "Closed XYZ" was only part of it. So: what else did the Caller say about the trade, up to a week before and after, and in which order? */
+function aroundFullExit(item: Item, exit: Exit, verdicts: readonly (readonly [Item, Verdict])[], callerOfFeed: ReadonlyMap<unknown, string | null>): string {
+  const { target } = exit;
+  const at = Date.parse(String(item.occurredAt));
+  const caller = callerOfFeed.get(item.signalId) ?? null;
+  const strike = target.kind === 'contract' ? target.option.strike : target.kind === 'partial_contract' ? target.stated.strike : undefined;
+  const names = new RegExp(String.raw`(?<![A-Za-z])${target.ticker}${strike === undefined ? String.raw`(?![A-Za-z])` : String.raw`\s+\$?${String(strike).replace('.', '\\.')}\s?[cp]\b`}`, 'i');
+  const events = verdicts.flatMap(([other, verdict]) => {
+    const when = Date.parse(String(other.occurredAt));
+    if (other === item || !(Math.abs(when - at) <= NEARBY_MS) || (callerOfFeed.get(other.signalId) ?? null) !== caller) return [];
+    const isEntry = verdict.disposition === 'callout' && verdict.kind === 'entry';
+    const isSame = isEntry ? verdict.callout.ticker === target.ticker && (strike === undefined || verdict.callout.option?.strike === strike) : names.test(withoutMarkup(textOf(other)));
+    if (!isSame) return [];
+    const by = isEntry ? '' : BOT_CARD.test(textOf(other)) ? ' (bot)' : isExit(verdict) && verdict.kind === 'close_or_trim' ? '' : ' (by hand)';
+    return [{ when, label: isEntry ? 'entry' : isExit(verdict) ? `${verdict.kind}${by}` : `not sold${by}` }];
+  });
+  const inOrder = (side: typeof events): string => {
+    const runs: [string, number][] = [];
+    for (const { label } of side.sort((a, b) => a.when - b.when)) {
+      const last = runs.at(-1);
+      if (last?.[0] === label) last[1]++;
+      else runs.push([label, 1]);
+    }
+    return runs.map(([label, n]) => (n > 1 ? `${label} x${n}` : label)).join(', ') || 'nothing';
+  };
+  return `before: ${inOrder(events.filter(({ when }) => when <= at))} | after: ${inOrder(events.filter(({ when }) => when > at))}`;
+}
+
 function reportShapes(items: readonly Item[], verdicts: readonly (readonly [Item, Verdict])[]): void {
   const symbols = new Set(items.flatMap(({ symbol }) => (typeof symbol === 'string' && /^[A-Z]{1,6}$/.test(symbol) ? [symbol] : [])));
   const entries = readEntries(items);
   const callerOfFeed = new Map(items.filter((item) => item.eventType === 'entry').map((item) => [item.signalId, callerOf(item.signalName)]));
+  const around = new Map<string, number>();
   const [sold, flagged, pairLines, disclaimers] = [new Map<string, number>(), new Map<string, number>(), new Map<string, number>(), new Map<string, number>()];
   for (const [item, verdict] of verdicts) {
     if (item.kind !== 'source_observation') continue;
@@ -521,6 +551,7 @@ function reportShapes(items: readonly Item[], verdicts: readonly (readonly [Item
     if (isExit(verdict) && verdict.kind !== 'close_or_trim' && !BOT_CARD.test(text)) {
       const facts = openContracts(verdict, Date.parse(String(item.occurredAt)), callerOfFeed.get(item.signalId) ?? null, entries);
       tally(sold, `${outcomeOf(mapBefore(item) as Verdict)} -> ${result} [${facts}]\n           ${shapeOf(text, symbols, verdict.target.ticker)}`);
+      if (verdict.kind === 'full_exit') tally(around, `${shapeOf(text, symbols, verdict.target.ticker)}\n           ${aroundFullExit(item, verdict, verdicts, callerOfFeed)}`);
       for (const [, line = ''] of text.matchAll(DISCLAIMER_LINE)) tally(disclaimers, known(line.replace(/\.$/, ''), DISCLAIMERS));
     }
     const isUpdate = /\bclose or trim\b/i.test(text);
@@ -535,6 +566,7 @@ function reportShapes(items: readonly Item[], verdicts: readonly (readonly [Item
   }
   console.log('\nSHAPES. T, S and D stand for a ticker, a strike and a date, N for any other number. <word>, <Name> and <CAPS> are words not on the list.');
   printShapes('EVERY HAND-WRITTEN MESSAGE THAT SELLS, before -> after', sold);
+  printShapes('EVERY HAND-WRITTEN FULL EXIT: what the same Caller posted about the trade within 7 days, in order', around);
   printShapes('THE SMALL PRINT ON THEM ("other" is none of the known disclaimers)', disclaimers);
   printShapes('UPDATE CARDS STILL FLAGGED', flagged);
   printShapes('THE 🔗 LINE ON UPDATE CARDS, sold or not', pairLines);
