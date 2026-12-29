@@ -178,7 +178,9 @@ Both need `RELAYDESK_FIREBASE_API_KEY` and `RELAYDESK_FIREBASE_REFRESH_TOKEN` (s
 
 - **One row per event.** `external_id` is the activity item's id, and a repeat insert is ignored. The WebSocket only tells the worker to read `GET /api/activity` now, instead of at the next 30-second poll. It stores nothing itself, because a frame carrying a different id would queue the same callout twice.
 - **First write wins.** If RelayDesk changes an item later under the same id, the stored row does not change.
-- **Restarts leave no gap** within the last 24 hours: each start reads that far back, up to 20 pages.
+- **It catches up after an outage** by reading back to the last stored event, one page every 2 seconds. The very first run reads back 24 hours. New events wait until the catch-up is done, because storing them first would hide the gap from a restart.
+- **A gap it cannot close is logged as `INGEST GAP`** with its start and end. That happens after 300 pages or 20,000 events, or when RelayDesk's history ends too soon.
+- **It wakes the trader** with `pg_notify` on `ingest_events_captured` once new rows are committed.
 - **A rejected login stops ingest, not the process.** The worker logs `INGEST STOPPED` at once and then hourly, and makes no more requests. Set a new `RELAYDESK_FIREBASE_REFRESH_TOKEN` and restart it. Outages are retried without a restart.
 - **Read-only.** It sends `GET /api/activity`, the socket's sign-in and pings, and Google's token refresh, and nothing else.
 

@@ -13,7 +13,7 @@ import { config } from '../shared/config.js';
 import { createLogger, errorFields } from '../shared/logger.js';
 import { connectPostgres } from '../shared/postgres.js';
 import { ActivityClient } from './activityClient.js';
-import { ActivityPoller } from './activityPoller.js';
+import { ActivityPoller, type IngestGap } from './activityPoller.js';
 import { createRelayDeskAuth } from './auth.js';
 import { runIngest } from './ingest.js';
 import { SignalSocket } from './signalSocket.js';
@@ -31,6 +31,19 @@ const DB_CLOSE_TIMEOUT_S = 5;
  * `startWorkerHealth(config.healthchecksWorkerUrl).markContact`.
  */
 const markContact = (): void => {};
+
+/**
+ * Tell the operator that callouts, exits included, may be missing for good.
+ * Only a log line so far: the schema (PR #23) has no table for gaps, and worker
+ * health (PR #30) has no alert for a one-off event.
+ */
+function reportGap({ from, to, reason }: IngestGap): void {
+  log.error('INGEST GAP: some RelayDesk events were never read. Check RelayDesk for calls and exits in this period.', {
+    from: from.toISOString(),
+    to: to.toISOString(),
+    reason,
+  });
+}
 
 async function openPostgresStore(client: postgres.Sql): Promise<IngestStore> {
   const store = new PostgresIngestStore(client);
@@ -51,7 +64,7 @@ async function main(): Promise<void> {
   try {
     const store = client ? await openPostgresStore(client) : new MemoryIngestStore();
     const source = new ActivityClient({ auth, onContact: markContact });
-    const worker = new IngestWorker(new ActivityPoller({ source, store }));
+    const worker = new IngestWorker(new ActivityPoller({ source, store, onGap: reportGap }));
     const socket = new SignalSocket({
       auth,
       onConnected: () => worker.onConnected(),

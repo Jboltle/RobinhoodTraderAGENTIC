@@ -17,6 +17,7 @@ export const callers = pgTable('callers', {
 export const ingestEvents = pgTable('ingest_events', {
   externalId: text('external_id').notNull().unique(),
   occurredAt: isoTimestamp('occurred_at'),
+  capturedAt: isoTimestamp('captured_at').notNull().defaultNow(),
   callerId: uuid('caller_id').references(() => callers.id),
   callerLabel: text('caller_label'),
   raw: jsonb('raw').$type<Record<string, unknown>>().notNull(),

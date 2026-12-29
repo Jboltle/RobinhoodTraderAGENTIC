@@ -74,9 +74,10 @@ export class ActivityClient implements ActivitySource {
   async fetchPage(cursor: string | null, signal: AbortSignal): Promise<ActivityPage> {
     const { auth, onContact } = this.deps;
     const url = cursor === null ? ACTIVITY_URL : `${ACTIVITY_URL}?cursor=${encodeURIComponent(cursor)}`;
-    let response = await this.get(url, await auth.getIdToken(), signal);
+    const idToken = await auth.getIdToken();
+    let response = await this.get(url, idToken, signal);
     if (response.status === UNAUTHORIZED_STATUS) {
-      response = await this.get(url, await auth.refresh(), signal);
+      response = await this.get(url, await auth.refresh(idToken), signal);
     }
     if (!response.ok) {
       throw new RelayDeskRequestError(

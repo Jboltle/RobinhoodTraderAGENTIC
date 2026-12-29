@@ -39,6 +39,7 @@ describe('ActivityClient', () => {
     fetchMock.mockResolvedValueOnce(new Response('', { status: 401 })).mockResolvedValueOnce(page({ items: [] }));
 
     await client.fetchPage(null, signal);
+    expect(auth.refresh).toHaveBeenCalledWith('stale-token');
     expect(sentToken(1)).toBe('Bearer fresh-token');
     expect(onContact).toHaveBeenCalledTimes(1);
   });

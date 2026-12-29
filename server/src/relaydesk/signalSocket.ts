@@ -78,14 +78,16 @@ export class SignalSocket {
 
     while (!signal.aborted) {
       try {
-        const { reason, wasStable } = await this.runSession(signal);
+        const token = await this.deps.auth.getIdToken();
+        if (signal.aborted) return;
+        const { reason, wasStable } = await this.runSession(token, signal);
         if (signal.aborted) return;
         if (wasStable) reconnectMs = RECONNECT_MIN_MS;
         log.warn('socket session ended', { reason, retryInMs: reconnectMs });
         // Once per run of refusals: a second one is not about the token's age.
         const wasTokenSuspect = isTokenSuspect;
         isTokenSuspect = reason === 'auth_failed';
-        if (isTokenSuspect && !wasTokenSuspect) await this.deps.auth.refresh();
+        if (isTokenSuspect && !wasTokenSuspect) await this.deps.auth.refresh(token);
       } catch (err) {
         log.warn('socket could not connect', {
           error: err instanceof Error ? err.message : String(err),
@@ -97,11 +99,9 @@ export class SignalSocket {
     }
   }
 
-  private async runSession(signal: AbortSignal): Promise<SessionEnd> {
-    const { auth, onConnected, onSignal, onContact } = this.deps;
+  private runSession(token: string, signal: AbortSignal): Promise<SessionEnd> {
+    const { onConnected, onSignal, onContact } = this.deps;
     const { createSocket = (url) => new WebSocket(url), url = SOCKET_URL } = this.deps;
-    const token = await auth.getIdToken();
-    if (signal.aborted) return { reason: 'stopped', wasStable: false };
 
     return new Promise((resolve) => {
       const socket = createSocket(url);

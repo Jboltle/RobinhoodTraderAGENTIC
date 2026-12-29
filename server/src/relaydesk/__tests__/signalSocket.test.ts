@@ -29,7 +29,7 @@ class FakeSocket extends EventTarget {
 
 let sockets: FakeSocket[];
 let shutdown: AbortController;
-const auth = { getIdToken: vi.fn(async () => 'token'), refresh: vi.fn(async () => 'fresh') };
+const auth = { getIdToken: vi.fn(async () => 'token'), refresh: vi.fn(async (_refusedToken: string) => 'fresh') };
 const onConnected = vi.fn();
 const onSignal = vi.fn();
 const onContact = vi.fn();
@@ -157,7 +157,7 @@ describe('SignalSocket', () => {
     await advance(2 * RECONNECT_MIN_MS);
 
     expect(sockets).toHaveLength(3);
-    expect(auth.refresh).toHaveBeenCalledTimes(1);
+    expect(auth.refresh.mock.calls).toEqual([['token']]);
   });
 
   it('keeps trying when no token is available', async () => {

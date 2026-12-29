@@ -1,4 +1,4 @@
-import { inArray, lte, sql } from 'drizzle-orm';
+import { inArray, lte, max, sql } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 
@@ -11,7 +11,16 @@ export interface IngestStore {
    * external ids. A known `externalId` is left exactly as first written.
    */
   insertNew(events: readonly IngestEvent[]): Promise<string[]>;
+  /**
+   * RelayDesk's time for the newest stored event, or null when there is none.
+   * Leaves out events dated after their own capture: resuming from one would
+   * skip everything missed since.
+   */
+  latestOccurredAt(): Promise<Date | null>;
 }
+
+/** Wakes a trader that LISTENs, as `messages_captured` does today. The rows are the queue; this carries no data. */
+export const INGEST_CHANNEL = 'ingest_events_captured';
 
 type Transaction = Parameters<Parameters<PostgresJsDatabase['transaction']>[0]>[0];
 
@@ -88,8 +97,18 @@ export class PostgresIngestStore implements IngestStore {
         )
         .onConflictDoNothing({ target: ingestEvents.externalId })
         .returning({ externalId: ingestEvents.externalId });
+      // In the transaction, so it is delivered only once the rows are visible.
+      if (inserted.length > 0) await tx.execute(sql`select pg_notify(${INGEST_CHANNEL}, '')`);
       return inserted.map((row) => row.externalId);
     });
+  }
+
+  async latestOccurredAt(): Promise<Date | null> {
+    const [row] = await this.db
+      .select({ latest: max(ingestEvents.occurredAt) })
+      .from(ingestEvents)
+      .where(lte(ingestEvents.occurredAt, ingestEvents.capturedAt));
+    return row?.latest ?? null;
   }
 
   /** Saves rewriting Callers on every poll. The conflict clause, not this, is the idempotency guard. */
@@ -116,5 +135,11 @@ export class MemoryIngestStore implements IngestStore {
       inserted.push(event.externalId);
     }
     return inserted;
+  }
+
+  async latestOccurredAt(): Promise<Date | null> {
+    const times = [...this.events.values()].flatMap(({ occurredAt }) => (occurredAt ? [occurredAt.getTime()] : []));
+    const pastTimes = times.filter((timeMs) => timeMs <= Date.now());
+    return pastTimes.length > 0 ? new Date(Math.max(...pastTimes)) : null;
   }
 }
