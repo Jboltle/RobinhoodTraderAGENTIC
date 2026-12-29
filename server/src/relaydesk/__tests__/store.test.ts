@@ -72,11 +72,27 @@ describe('PostgresIngestStore', () => {
     expect(eventInserts()[0]?.params.filter((param) => keys.includes(String(param)))).toEqual(keys);
   });
 
-  it('keeps the signal on the event and takes it for no Caller', async () => {
-    await new PostgresIngestStore(() => fakeClient(statements)).insertNew([eventFrom('a')]);
+  it('stores the signal with the event, after its Caller, and leaves caller_id to the database', async () => {
+    const answer: Answer = async ({ text }) =>
+      text.includes('from "caller_signals"') ? [['signal-a', CALLER_NAME, null, false, 'caller-1']] : [];
+    await new PostgresIngestStore(() => fakeClient(statements, answer)).insertNew([eventFrom('a')]);
 
-    expect(statements.some(({ text }) => text.includes('"callers"'))).toBe(false);
-    expect(eventInserts()[0]?.params.some((param) => String(param).includes('"signalId":"signal-a"'))).toBe(true);
+    expect(eventInserts()[0]?.params).toEqual(expect.arrayContaining(['a', CALLER_NAME, 'signal-a']));
+    expect(eventInserts()[0]?.text).not.toContain('caller_id');
+    expect(statements.at(-1)).toBe(eventInserts()[0]);
+  });
+
+  it('stores an event without a Caller when the database refuses its signal', async () => {
+    const store = new PostgresIngestStore(() =>
+      fakeClient(statements, async ({ text }) => {
+        if (text.includes('"caller_signals"')) throw databaseError(PRIVATE_TEXT, DATE_OUT_OF_RANGE);
+        return text.includes('insert into "ingest_events"') ? [['a']] : [];
+      })
+    );
+
+    await expect(store.insertNew([eventFrom('a')])).resolves.toEqual(['a']);
+    expect(output).toContain('stored without a Caller');
+    expect(output).not.toContain(PRIVATE_TEXT);
   });
 
   it('saves events and gaps without a transaction, where a lost connection would end the process', async () => {
@@ -87,9 +103,8 @@ describe('PostgresIngestStore', () => {
     await store.closeCatchUp(NOW, { from: NOW, to: NOW, reason: 'limit_reached' });
 
     expect(begin).not.toHaveBeenCalled();
-    expect(statements).toHaveLength(2);
-    expect(statements[0]?.text).toContain('pg_notify');
-    expect(statements[1]?.text).toMatch(/insert into "ingest_gaps".*update "ingest_status"/s);
+    expect(eventInserts()[0]?.text).toContain('pg_notify');
+    expect(statements.at(-1)?.text).toMatch(/insert into "ingest_gaps".*update "ingest_status"/s);
   });
 
   it('stores the good events beside one Postgres refuses, and the bad one without its content', async () => {
@@ -112,7 +127,8 @@ describe('PostgresIngestStore', () => {
 
   it('does not take a database that is down for a bad event', async () => {
     const store = new PostgresIngestStore(() =>
-      fakeClient(statements, async () => {
+      fakeClient(statements, async ({ text }) => {
+        if (!text.includes('insert into "ingest_events"')) return [];
         throw databaseError('connect refused', 'ECONNREFUSED');
       })
     );

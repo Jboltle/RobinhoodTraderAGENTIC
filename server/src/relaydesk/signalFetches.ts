@@ -5,9 +5,8 @@
  */
 import type { FetchRequests } from './fetchRequests.js';
 import { pause } from './pause.js';
-import type { IngestEvent } from './types.js';
+import { isEntry, type IngestEvent } from './types.js';
 
-const ENTRY_EVENT_TYPE = 'entry';
 /** Counted from the frame. The first fetch is immediate. */
 export const RETRY_TIMES_MS: readonly number[] = [1_000, 3_000];
 /** Frames this soon after the first are about the same callout. If one is not, the regular check finds it. */
@@ -43,7 +42,7 @@ export class SignalFetches {
 
   /** Stop repeating for callouts whose entry has arrived. */
   noteStored(events: readonly IngestEvent[]): void {
-    const entries = events.filter(({ raw }) => raw.eventType === ENTRY_EVENT_TYPE);
+    const entries = events.filter(({ raw }) => isEntry(raw));
     for (const callout of this.announced) {
       callout.isStored ||= entries.some(({ raw }) => callout.symbol === null || raw.symbol === callout.symbol);
     }

@@ -3,8 +3,10 @@ import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 
 import { createLogger } from '../shared/logger.js';
+import { recordSignals } from './callerDirectory.js';
+import { postgresCallerTables } from './callerTables.js';
 import { IDENTITY_FIELDS, type EventIdentity } from './reusedIds.js';
-import { ingestEvents, ingestGaps, ingestStatus } from './schema.js';
+import { callers, callerSignals, ingestEvents, ingestGaps, ingestStatus } from './schema.js';
 import { StoreError, toStoreError } from './storeError.js';
 import type { IngestEvent, IngestGap } from './types.js';
 
@@ -72,10 +74,11 @@ async function insertTogether(db: PostgresJsDatabase, events: readonly IngestEve
     db
       .insert(ingestEvents)
       .values(
-        inLockOrder(events).map(({ externalId, occurredAt, callerLabel, raw }) => ({
+        inLockOrder(events).map(({ externalId, occurredAt, callerLabel, signalId, raw }) => ({
           externalId,
           occurredAt,
           callerLabel,
+          signalId,
           raw,
         }))
       )
@@ -89,10 +92,14 @@ async function insertTogether(db: PostgresJsDatabase, events: readonly IngestEve
 }
 
 /** Stands in for an event Postgres will not hold, already judged, so that nothing waits on it or reads it again. */
-async function insertRefused(tx: Transaction, { externalId, signalId, raw }: IngestEvent, code: string | null): Promise<string[]> {
+async function insertRefused(
+  tx: Transaction,
+  { externalId, signalId, raw }: IngestEvent,
+  code: string | null
+): Promise<string[]> {
   const inserted = await tx
     .insert(ingestEvents)
-    .values({ externalId, raw: { [REFUSED_EVENT_CODE]: code, signalId, fields: Object.keys(raw).sort() } })
+    .values({ externalId, signalId, raw: { [REFUSED_EVENT_CODE]: code, fields: Object.keys(raw).sort() } })
     .onConflictDoNothing({ target: ingestEvents.externalId })
     .returning({ externalId: ingestEvents.externalId });
   await tx.execute(sql`
@@ -111,6 +118,7 @@ interface Connection {
 
 export class PostgresIngestStore implements IngestStore {
   private connection: Connection;
+  private readonly reportedSignals = new Set<string>();
 
   /** `connect` is called again whenever a connection stops answering. */
   constructor(private readonly connect: () => postgres.Sql) {
@@ -121,7 +129,7 @@ export class PostgresIngestStore implements IngestStore {
   async assertReady(): Promise<void> {
     try {
       await this.run(async (db) => {
-        for (const table of [ingestEvents, ingestStatus, ingestGaps]) await db.select().from(table).limit(0);
+        for (const table of [callers, callerSignals, ingestEvents, ingestStatus, ingestGaps]) await db.select().from(table).limit(0);
       });
     } catch (err) {
       if (!(err instanceof StoreError) || !MISSING_SCHEMA_CODES.has(err.code ?? '')) throw err;
@@ -151,19 +159,10 @@ export class PostgresIngestStore implements IngestStore {
     });
   }
 
-  /** Falls back to one event at a time when a value is refused, so that one bad event cannot block the rest. */
   async insertNew(events: readonly IngestEvent[]): Promise<string[]> {
     if (events.length === 0) return [];
-    try {
-      return await this.run((db) => insertTogether(db, events));
-    } catch (err) {
-      if (!(err instanceof StoreError) || !err.isRefusedValue) throw err;
-      const [event] = events;
-      if (events.length === 1 && event) return this.storeRefused(event, err);
-    }
-    const storedIds: string[] = [];
-    for (const event of events) storedIds.push(...(await this.insertNew([event])));
-    return storedIds;
+    await this.recordSignals(events);
+    return this.insert(events);
   }
 
   loadProgress(): Promise<StoredProgress> {
@@ -248,6 +247,45 @@ export class PostgresIngestStore implements IngestStore {
     return this.run(async (db) => {
       await db.insert(ingestStatus).values(values).onConflictDoUpdate({ target: ingestStatus.onlyRow, set: values });
     });
+  }
+
+  /** A signal the database refuses must not keep the event itself out. */
+  private async recordSignals(events: readonly IngestEvent[]): Promise<void> {
+    try {
+      const recorded = await this.run((db) => recordSignals(postgresCallerTables(db), events));
+      for (const event of events) if (!recorded.has(event.signalId ?? '')) this.reportUnknownSignal(event);
+      return;
+    } catch (err) {
+      if (!(err instanceof StoreError) || !err.isRefusedValue) throw err;
+      const [event] = events;
+      if (events.length === 1 && event) {
+        log.error("the database refused an event's signal; stored without a Caller", { externalId: event.externalId, code: err.code });
+        return;
+      }
+    }
+    for (const event of events) await this.recordSignals([event]);
+  }
+
+  /** Once per signal: a feed without entries posts all day. */
+  private reportUnknownSignal({ signalId, callerLabel }: IngestEvent): void {
+    const key = signalId ?? '';
+    if (this.reportedSignals.has(key)) return;
+    this.reportedSignals.add(key);
+    log.warn('no entry has named this signal yet; its events are stored without a Caller', { signalId, callerLabel });
+  }
+
+  /** Falls back to one event at a time when a value is refused, so that one bad event cannot block the rest. */
+  private async insert(events: readonly IngestEvent[]): Promise<string[]> {
+    try {
+      return await this.run((db) => insertTogether(db, events));
+    } catch (err) {
+      if (!(err instanceof StoreError) || !err.isRefusedValue) throw err;
+      const [event] = events;
+      if (events.length === 1 && event) return this.storeRefused(event, err);
+    }
+    const storedIds: string[] = [];
+    for (const event of events) storedIds.push(...(await this.insert([event])));
+    return storedIds;
   }
 
   private async storeRefused(event: IngestEvent, { code }: StoreError): Promise<string[]> {
