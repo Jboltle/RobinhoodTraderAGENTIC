@@ -19,6 +19,34 @@ npm run capture:listen:rth           # same poll for 4h (sparse ~30m callouts)
 
 Optional: `RELAYDESK_WS_URL` from HAR/`intercept.mjs` for a short WebSocket sample.
 
+## Research listener — `listen-signals.mjs` (REST and WebSocket together)
+
+Runs through a market session and records every alert from both transports, to answer the feasibility questions: coverage, payload shape, stable ids, latency, rate limits. Read-only: `GET /api/activity` and the app's own socket, with no database, mapping or trading.
+
+```bash
+RELAYDESK_BEARER=eyJ... npm run listen          # until Ctrl+C
+npm run listen -- --duration 23400 --pretty     # 6.5h, full JSON on screen
+npm test
+```
+
+- `RELAYDESK_BEARER` lasts about an hour. When it is refused the listener pauses; paste a new one into `.env` and it resumes without a restart. It does not use the Firebase refresh token.
+- `RELAYDESK_WS_URL` is optional and defaults to `wss://app.relaydesk.io/ws`.
+- `--interval` is the poll interval in seconds, 30 at the least.
+
+Output is `out/relaydesk-signals-research-YYYY-MM-DD.jsonl`, one JSON object per line:
+
+| Field | Meaning |
+|-------|---------|
+| `record` | `event` (an alert), or `transport` (connection, auth, rate limit, possible gap, final summary) |
+| `source` | `rest` or `ws` |
+| `status` | `new` is the first sight of an alert; `duplicate` is another event for a known alert, usually the other transport's copy. Exact repeats are only counted. |
+| `backlog` | `true` for items already in Activity at startup |
+| `firstSource`, `msAfterFirst` | On duplicates: which transport was first, and by how much |
+| `lagMs` | Receive time minus the payload's own time, when it has one |
+| `raw` | The untouched payload |
+
+Socket frames that are not alerts (positions, bots, quotes) are counted by type, and their contents are not written.
+
 ## Option B — `intercept.mjs` (browser + WebSocket while you click)
 
 ```bash
