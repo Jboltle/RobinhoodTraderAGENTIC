@@ -100,12 +100,17 @@ payload's fields in
   before every trade, the exit is late, or the market is closed.
 - **An open trade here is the Caller's, not the user's**: a contract that any of
   their feeds entered, that has not expired, and that no Sell has closed since.
-  The trader looks it up in the transaction that writes the verdict. Proposed: a
-  ticker alone is not enough while a trade may be missing from our records. That
-  means during a catch-up, with an unacknowledged gap, with an earlier event of
-  that Caller still unjudged, or with an entry in that ticker that we couldn't
-  read, that doesn't name its feed, or whose feed was renamed to a test name.
-  Such an entry counts until the operator acknowledges it.
+  The trader looks it up in the transaction that writes the verdict.
+- **A ticker alone sells nothing while a trade may be missing from our
+  records.** This is a default: the owner was told on Dec 29, 2026, hasn't
+  objected and can still change it. It applies:
+  - during a catch-up;
+  - while a gap is unacknowledged;
+  - while an earlier event of that Caller is unjudged; or
+  - while the operator still has to check an entry that nobody could buy and
+    that may be in that ticker. #18 lists the seven codes that count, under
+    "Entries the operator has to check". The operator is alerted about each one,
+    and acknowledging it ends both the alert and the flagging.
 - **"Sold X of Y" is a running total, not the size of the latest sale.**
   Compared with the highest total so far in that trade, it only shows whether
   the Caller sold something new:
@@ -149,8 +154,15 @@ payload's fields in
   ended counts as held, even if nothing is recorded as filled.
 - **Both go by Caller, not by feed.** One Caller can have several `signalId`s,
   and their messages arrive under only one of them. Following covers all their
-  feeds. What has no Caller never trades, and the operator is alerted unless it
-  is a test feed:
+  feeds, as the owner decided.
+- **We group feeds into Callers by name**, leaving out the risk label. This is
+  our choice, because the alerts don't say which feeds belong together.
+  RelayDesk's own feed list links 39 of its 47 feeds, and those links give the
+  same groups. The other 8 have only a name. The operator is told about each new
+  feed and can move it, because a wrong group can miss exits or match them to
+  another Caller's trades.
+- **What has no Caller never trades**, and the operator is alerted unless it is
+  a test feed:
   - A feed with a test name from the start has no Caller. One that is renamed to
     a test name later keeps its Caller: its exits go on, its buys are blocked.
     This is a default too. The owner was told on Dec 29, 2026 and hasn't
@@ -393,14 +405,22 @@ record.
 - #31 stores no Caller yet, as of `eea6ddc`. Until it does, nothing it stores
   can be followed or sold.
 - Not every exit is copied. #21 flags what it can't read completely, which is
-  nearly every exit written by hand: it sells on 1 of the 96 captured. A
-  purchase on the Caller's exits alone then stays open until the user acts or
-  Max Loss fires. So every live account needs a Max Loss, whatever its exit
-  choice (owner's decision, Dec 29, 2026).
+  most exits written by hand: it sold on 1 of the 96 captured, before its latest
+  fixes. Those have not been run on the capture yet. A purchase on the Caller's
+  exits alone then stays open until the user acts or Max Loss fires. So every
+  live account needs a Max Loss, whatever its exit choice (owner's decision, Dec
+  29, 2026).
 - After downtime, late buys land as `missed` and late exits wait for approval.
-  Nothing late trades on its own, so an exit can sit until the user acts. A text
-  message will tell them (owner's decision, Dec 29, 2026). It is built at the
-  end, with the SMS for outage alerts. Until then only the dashboard shows it.
+  Nothing late trades on its own, so an exit can sit until the user acts.
+- **An exit that needs an answer will also send a text message** (owner's
+  decision, Dec 29, 2026): one when any sale for a Caller's exit starts waiting,
+  late or not, and one when a "check if this was an exit" notice opens. It is
+  built at the end, with the SMS for outage alerts. Until then only the
+  dashboard shows it. Two details are our defaults, not the owner's decisions:
+  - A sale that seems never to have arrived sends a text whatever it was for,
+    the user's own exits included.
+  - A notice that opens only because of a gap sends none, because no exit is
+    known.
 - New events don't wait for a catch-up, so they can be judged before older ones.
   That is why a ticker alone sells nothing until the catch-up is done.
 - RelayDesk is a single point of failure. Alerts on stale ingest and on worker
@@ -425,14 +445,9 @@ first:
    id as a second event, so that it isn't dropped as a duplicate.
 4. **Edits.** The first write wins. Does an entry's contract or price ever
    change under the same `id`?
-5. **Callers.** Which feeds belong to one Caller? The alerts don't say, and no
-   Discord author id has been seen. RelayDesk's feed list links 39 of its 47
-   feeds, and those links give the same groups as the names. The other 8 have
-   only a name. The operator checks the grouping, because a wrong one can miss
-   exits or match them to another Caller's trades.
-6. **Delay.** Do callouts arrive well inside two minutes, and is
+5. **Delay.** Do callouts arrive well inside two minutes, and is
    `occurredAt` the time of the post?
-7. **Socket.** Does it announce every callout a bot follows, and does it ever
+6. **Socket.** Does it announce every callout a bot follows, and does it ever
    announce others, or a Caller's exits? The Dec 30 test should show.
 
 The brokers have to be tested too: whether each refuses a used id, also when two
