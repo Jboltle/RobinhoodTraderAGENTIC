@@ -6,6 +6,29 @@
  *   - stsTokenManager.refreshToken
  */
 
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+function loadDotEnv(dir) {
+  const path = join(dir, ".env");
+  if (!existsSync(path)) return;
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith("'") && val.endsWith("'")) || (val.startsWith('"') && val.endsWith('"'))) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] == null || process.env[key] === "") process.env[key] = val;
+  }
+}
+
+loadDotEnv(dirname(fileURLToPath(import.meta.url)));
+
 let cachedIdToken = process.env.RELAYDESK_BEARER?.trim() || "";
 let cachedRefresh = process.env.RELAYDESK_FIREBASE_REFRESH_TOKEN?.trim() || "";
 const apiKey = process.env.RELAYDESK_FIREBASE_API_KEY?.trim() || "";
