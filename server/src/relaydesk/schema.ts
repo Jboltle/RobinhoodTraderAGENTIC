@@ -9,9 +9,6 @@ import type { GapReason } from './types.js';
 
 const isoTimestamp = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
 
-/** The worker never writes `unknown`: an unnamed feed gets no row. A person may. */
-export type SignalRisk = RiskLabel | 'unknown';
-
 /** Whole people: every signal of theirs leads to one row. */
 export const callers = pgTable('callers', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -25,14 +22,14 @@ export const callerSignals = pgTable('caller_signals', {
   signalId: text('signal_id').primaryKey(),
   signalName: text('signal_name').notNull(),
   /** Null means the name carries no label. */
-  riskLabel: text('risk_label').$type<SignalRisk>(),
+  riskLabel: text('risk_label').$type<RiskLabel>(),
   /** Has no Caller, so nobody can follow it. Every other signal must have one. */
   isTest: boolean('is_test').notNull().default(false),
   callerId: uuid('caller_id'),
   lastSeenAt: isoTimestamp('last_seen_at').notNull(),
 });
 
-/** Leaves out `caller_id`, which a trigger fills in from `caller_signals`. */
+/** Leaves out `caller_id`, which triggers keep in step with `caller_signals`. */
 export const ingestEvents = pgTable('ingest_events', {
   externalId: text('external_id').notNull().unique(),
   occurredAt: isoTimestamp('occurred_at'),
@@ -52,7 +49,7 @@ export const ingestStatus = pgTable('ingest_status', {
 
 /** Periods whose events were never read. */
 export const ingestGaps = pgTable('ingest_gaps', {
-  startedAt: isoTimestamp('started_at').notNull(),
+  startedAt: isoTimestamp('started_at').notNull().unique(),
   endedAt: isoTimestamp('ended_at').notNull(),
   reason: text('reason').$type<GapReason>().notNull(),
   acknowledgedAt: isoTimestamp('acknowledged_at'),

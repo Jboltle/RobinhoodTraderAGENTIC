@@ -120,6 +120,12 @@ describe('PostgresIngestStore', () => {
     expect(statements.at(-1)?.text).toMatch(/insert into "ingest_gaps".*update "ingest_status"/s);
   });
 
+  it('saves a gap again without failing, and reopens it only if it grew', async () => {
+    await new PostgresIngestStore(() => fakeClient(statements)).closeCatchUp(NOW, { from: NOW, to: NOW, reason: 'limit_reached' });
+
+    expect(statements[0]?.text).toMatch(/on conflict \("started_at"\) do update set.*greatest\(.*case when excluded\.ended_at <=/s);
+  });
+
   it('stores the good events beside one Postgres refuses, and the bad one without its content', async () => {
     const refusePoison: Answer = async ({ text, params }) => {
       const isPoison = params.includes('bad') && params.some((param) => String(param).includes(PRIVATE_TEXT));

@@ -224,6 +224,14 @@ export class PostgresIngestStore implements IngestStore {
                 db
                   .insert(ingestGaps)
                   .values({ startedAt: gap.from, endedAt: gap.to, reason: gap.reason })
+                  // A restart or an overlapping worker saves the same gap again. One that grew needs a person again.
+                  .onConflictDoUpdate({
+                    target: ingestGaps.startedAt,
+                    set: {
+                      endedAt: sql`greatest(${ingestGaps.endedAt}, excluded.ended_at)`,
+                      acknowledgedAt: sql`case when excluded.ended_at <= ${ingestGaps.endedAt} then ${ingestGaps.acknowledgedAt} end`,
+                    },
+                  })
                   .returning({ reason: ingestGaps.reason })
               ),
           ]
@@ -278,7 +286,7 @@ export class PostgresIngestStore implements IngestStore {
     const key = signalId ?? '';
     if (this.reportedSignals.has(key)) return;
     this.reportedSignals.add(key);
-    log.warn('no entry has named this signal yet; its events are stored without a Caller', {
+    log.warn('no entry has named this signal yet; its events have no Caller until one does', {
       signalId,
       callerLabel,
     });

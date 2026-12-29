@@ -1,24 +1,23 @@
 /**
- * Keeps `caller_signals` up to date, from which a database trigger gives every
- * new event its Caller. Call it before storing the events.
+ * Keeps `caller_signals` up to date, from which database triggers give every
+ * event its Caller. Call it before storing the events.
  *
  * Only entries name a signal: messages carry other names, so one that came
  * first would split a Caller in two. Until its first entry a signal has no row,
- * and its events are stored without a Caller. A row that exists keeps its
- * Caller, so a wrong grouping can be corrected in the database.
+ * and its events have no Caller. A row that exists keeps its Caller, so a wrong
+ * grouping can be corrected in the database.
  *
  * Every step is one statement that is safe to repeat. A Caller without signals
  * does no harm if a later step fails.
  */
-import { identifyCaller, type CallerIdentity } from './callerIdentity.js';
-import type { SignalRisk } from './schema.js';
+import { identifyCaller, type CallerIdentity, type RiskLabel } from './callerIdentity.js';
 import { isEntry, type IngestEvent } from './types.js';
 
 /** One row of `caller_signals`. */
 export interface Signal {
   readonly signalId: string;
   readonly signalName: string;
-  readonly riskLabel: SignalRisk | null;
+  readonly riskLabel: RiskLabel | null;
   readonly isTest: boolean;
   /** Null only for a test feed, so that nobody can follow it. */
   readonly callerId: string | null;
