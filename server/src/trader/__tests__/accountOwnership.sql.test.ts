@@ -32,6 +32,8 @@ import { randomUUID } from 'node:crypto';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import type { Decision } from '../../shared/types.js';
+
 import { createTraderDb, type TraderDb } from '../db.js';
 
 const DATABASE_URL = process.env.ACCOUNT_OWNERSHIP_TEST_DATABASE_URL?.trim() ?? '';
@@ -196,6 +198,26 @@ describe.skipIf(!RUN)('account ownership, in the real SQL', () => {
 
   // Last: it adds an account. The rule for "connected" is SQL the fake
   // re-implements, so it is run here too.
+  it('every waiting trade is listed past the limit, an answered one counts as new, and neither crosses accounts', async () => {
+    const decision = (messageId: string, minute: number, kind: Decision['kind']): Decision => ({
+      at: new Date(Date.UTC(2030, 0, 1, 12, minute)).toISOString(),
+      messageId, kind, code: null, reason: messageId, ticker: 'XYZ', action: 'buy', order: null,
+    });
+    const account = owner.robinhoodAccountId;
+    await db.recordDecision(account, decision('waiting-1', 1, 'pending_approval'));
+    await db.recordDecision(account, decision('waiting-2', 2, 'pending_approval'));
+    for (const minute of [3, 4, 5]) await db.recordDecision(account, decision(`skipped-${minute}`, minute, 'risk_rejected'));
+    await db.recordDecision(other.robinhoodAccountId, decision('not-mine', 9, 'pending_approval'));
+    const listed = async () => (await db.listDecisionsToShow(account, 2)).map((d) => d.messageId);
+
+    expect(await listed()).toEqual(['skipped-5', 'skipped-4', 'waiting-2', 'waiting-1']);
+
+    await db.resolvePendingApproval(account, 'waiting-1', {
+      kind: 'rejected', code: null, reason: 'no', order: null, approvedAt: '2030-01-01T13:00:00.000Z',
+    });
+    expect(await listed()).toEqual(['skipped-5', 'waiting-2', 'waiting-1']);
+  });
+
   it('an Alpaca account is connected by its row alone; a legacy SnapTrade row never is', async () => {
     const [legacy] = await sql<{ id: string }[]>`
       insert into public.accounts

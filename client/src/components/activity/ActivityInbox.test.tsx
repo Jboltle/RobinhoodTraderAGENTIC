@@ -107,6 +107,10 @@ afterEach(() => {
 test("Following waits for the settings; everyone's activity never stands in", async () => {
   let answerSettings: (settings: FollowingSettings) => void = () => {}
   api.fetchSettings.mockImplementation(() => new Promise((resolve) => (answerSettings = resolve)))
+  api.fetchCallouts.mockResolvedValue([
+    callout('demon-1', 'Demon', 'Buying NVDA here'),
+    callout('bishop-1', 'Bishop', 'Buying TSLA here'),
+  ])
   renderInbox()
   await waitFor(() => expect(api.fetchSettings).toHaveBeenCalled())
   await act(async () => {})
@@ -294,4 +298,52 @@ test('only a press that starts on the backdrop closes the drawer', async () => {
   fireEvent.pointerDown(drawer)
   fireEvent.click(drawer)
   expect(drawer.isConnected).toBe(false)
+})
+
+test.each([
+  ['the callouts', () => api.fetchCallouts.mockRejectedValue(new Error('down')), /^Details of NVDA/],
+  ['the settings', () => api.fetchSettings.mockRejectedValue(new Error('down')), /^Details of Demon/],
+])('a waiting trade stays listed when %s cannot be read', async (_, breakRead, row) => {
+  breakRead()
+  const queryClient = renderInbox()
+  expect((await screen.findByRole('alert')).textContent).toContain('unavailable (down)')
+  deliverDecisions(queryClient, [PENDING])
+
+  expect(await screen.findByText('awaiting approval: buy 4 NVDA')).toBeTruthy()
+  expect(screen.queryByText('Bishop')).toBeNull()
+  expect(within(openDetails(row)).getByRole('button', { name: 'Approve' })).toBeTruthy()
+  // Nothing is known about the rest, so no tab claims a count of it.
+  expect(screen.getByRole('button', { name: /^Did not trade/ }).textContent).toBe('Did not trade')
+})
+
+test('with live updates down, the page says waiting trades may be missing', async () => {
+  api.fetchCallouts.mockResolvedValue([])
+  const queryClient = renderInbox()
+  await screen.findByText('No recent activity.')
+  act(() => {
+    queryClient.setQueryData(['live-updates-down'], true)
+  })
+  expect((await screen.findByRole('alert')).textContent).toMatch(/waiting for your approval may be missing/)
+})
+
+test('an approved trade whose order state is unknown says so and needs attention', async () => {
+  const unknown: Decision = {
+    ...PENDING,
+    kind: 'execution_failed',
+    code: 'order_unknown',
+    reason: 'The order may have been placed: check your broker account.',
+  }
+  api.fetchSettings.mockResolvedValue({ followedCallerIds: [] })
+  api.fetchCallouts.mockResolvedValue([])
+  const queryClient = renderInbox()
+  await screen.findByText(/follows nobody yet/)
+  deliverDecisions(queryClient, [unknown])
+
+  await screen.findByText(unknown.reason)
+  expect(screen.getByRole('button', { name: /^Needs attention/ }).textContent).toContain('1')
+  expect(screen.getAllByText('order state unknown').length).toBeGreaterThan(0)
+  expect(screen.queryByText('failed')).toBeNull()
+  const drawer = openDetails(/^Details of NVDA/)
+  expect(drawer.textContent).not.toContain('0 of 4')
+  expect(within(drawer).queryByRole('button', { name: 'Approve' })).toBeNull()
 })

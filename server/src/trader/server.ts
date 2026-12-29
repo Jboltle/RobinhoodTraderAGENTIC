@@ -372,7 +372,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   // ---- Feed --------------------------------------------------------------------
 
-  // The selected account's trade outcomes, newest-first.
+  // The selected account's trade outcomes, newest-first. `limit` never drops
+  // one still waiting for approval.
   fastify.get('/api/decisions', async (request, reply) => {
     const account = requireAccount(request);
     const limitRaw = (request.query as { limit?: string }).limit;
@@ -380,7 +381,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (!Number.isInteger(limit) || limit < 1) {
       return reply.status(400).send({ error: 'limit must be a positive integer' });
     }
-    return reply.send({ decisions: await deps.db.listDecisions(account.id, limit) });
+    return reply.send({ decisions: await deps.db.listDecisionsToShow(account.id, limit) });
   });
 
   // Every callout the pipeline has seen, each carrying THIS account's outcome.
@@ -669,7 +670,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
     const pushDecisions = (): void => {
       void deps.db
-        .listDecisions(accountId, DEFAULT_DECISIONS_LIMIT)
+        .listDecisionsToShow(accountId, DEFAULT_DECISIONS_LIMIT)
         .then((decisions) => send('decisions', decisions))
         .catch((err: unknown) =>
           log.warn('could not push decisions frame', { error: (err as Error).message })

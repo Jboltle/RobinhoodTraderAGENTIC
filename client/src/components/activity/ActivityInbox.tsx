@@ -6,7 +6,13 @@ import { useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
 
 import type { CallerSelection } from '../../lib/book'
-import { CALLOUT_FEED_SIZE, useCalloutFeed, type CalloutFeed } from '../../lib/calloutFeed'
+import {
+  CALLOUT_FEED_SIZE,
+  LIVE_DOWN_TEXT,
+  useCalloutFeed,
+  type CalloutFeed,
+} from '../../lib/calloutFeed'
+import { needsUser } from '../../lib/decisions'
 import { CallerScopeSelect } from '../callers/CallerScopeSelect'
 import { Notice } from '../Notice'
 import { ActivityDetailDrawer } from './ActivityDetailDrawer'
@@ -39,20 +45,23 @@ export function ActivityInbox({ scope, onScopeChange }: ActivityInboxProps) {
     [callers.data],
   )
   const activity = useMemo(
-    () => callouts.data && buildActivity(callouts.data, decisionByMessageId, rosterByAuthorId),
+    () => buildActivity(callouts.data ?? [], decisionByMessageId, rosterByAuthorId),
     [callouts.data, decisionByMessageId, rosterByAuthorId],
   )
 
   // Until the settings load, whom the account follows is unknown, and
-  // everyone's activity must not stand in for the Following view.
+  // everyone's activity must not stand in for the Following view. A trade that
+  // needs the user is listed all the same, whatever could not be read.
   const isAwaitingFollowing = scope === 'following' && settings.data === undefined
   const followedCallerIds = settings.data?.followedCallerIds ?? null
-  const matching = isAwaitingFollowing
-    ? undefined
-    : activity?.filter(
-        (item) => isInScope(item, scope, followedCallerIds) && matchesSearch(item, search),
-      )
-  const visible = matching?.filter((item) => tab === 'all' || item.category === tab)
+  const isPartial = callouts.data === undefined || isAwaitingFollowing
+  const isLoading = callouts.isPending || (isAwaitingFollowing && settings.isPending)
+  const matching = activity.filter(
+    (item) =>
+      (isAwaitingFollowing ? needsUser(item.decision) : isInScope(item, scope, followedCallerIds)) &&
+      matchesSearch(item, search),
+  )
+  const visible = matching.filter((item) => tab === 'all' || item.category === tab)
   const problems = feedProblems(feed, scope)
 
   const closeDrawer = (): void => {
@@ -81,7 +90,7 @@ export function ActivityInbox({ scope, onScopeChange }: ActivityInboxProps) {
         />
       </div>
 
-      <ActivityTabs items={matching} tab={tab} onChange={setTab} />
+      <ActivityTabs items={isPartial ? undefined : matching} tab={tab} onChange={setTab} />
       <p className="text-xs text-ink-400">
         Covers the latest {CALLOUT_FEED_SIZE} messages from all Callers, and any trade waiting for
         your approval.
@@ -95,20 +104,20 @@ export function ActivityInbox({ scope, onScopeChange }: ActivityInboxProps) {
           <span role="alert" className="text-loss">
             {text}
           </span>
-          <button type="button" onClick={retry} className="text-brand hover:underline">
-            Try again
-          </button>
+          {retry && (
+            <button type="button" onClick={retry} className="text-brand hover:underline">
+              Try again
+            </button>
+          )}
         </div>
       ))}
 
       <div ref={listRef} tabIndex={-1} aria-label="Activity" role="region" className="outline-none">
-        {visible === undefined ? (
-          problems.length === 0 && <Notice>Loading…</Notice>
-        ) : visible.length === 0 ? (
+        {visible.length > 0 && <ActivityLedger items={visible} onSelect={setOpened} />}
+        {visible.length === 0 && !isPartial && (
           <Notice>{emptyMessage(scope, followedCallerIds, search, tab)}</Notice>
-        ) : (
-          <ActivityLedger items={visible} onSelect={setOpened} />
         )}
+        {visible.length === 0 && isLoading && <Notice>Loading…</Notice>}
       </div>
 
       {opened && (
@@ -129,11 +138,11 @@ export function ActivityInbox({ scope, onScopeChange }: ActivityInboxProps) {
  */
 function latestVersion(
   opened: ActivityItem,
-  activity: readonly ActivityItem[] | undefined,
+  activity: readonly ActivityItem[],
   decisionByMessageId: CalloutFeed['decisionByMessageId'],
 ): ActivityItem {
   return (
-    activity?.find((item) => item.messageId === opened.messageId) ?? {
+    activity.find((item) => item.messageId === opened.messageId) ?? {
       ...opened,
       decision: decisionByMessageId.get(opened.messageId) ?? opened.decision,
     }
@@ -142,12 +151,13 @@ function latestVersion(
 
 interface FeedProblem {
   text: string
-  retry: () => void
+  /** Null when it is already being retried. */
+  retry: (() => void) | null
 }
 
 /** What could not be read. Rows already loaded stay, so each says if they may be old. */
 function feedProblems(
-  { callouts, settings, callers }: CalloutFeed,
+  { callouts, settings, callers, isLiveDown }: CalloutFeed,
   scope: CallerSelection,
 ): FeedProblem[] {
   const sources = [
@@ -155,7 +165,8 @@ function feedProblems(
     ...(scope === 'following' ? [{ name: 'Followed Callers', query: settings }] : []),
     { name: 'Caller names', query: callers },
   ]
-  return sources.flatMap(({ name, query }) =>
+  const liveDown: FeedProblem[] = isLiveDown ? [{ text: LIVE_DOWN_TEXT, retry: null }] : []
+  const unread = sources.flatMap(({ name, query }): FeedProblem[] =>
     query.error
       ? [
           {
@@ -165,6 +176,7 @@ function feedProblems(
         ]
       : [],
   )
+  return [...liveDown, ...unread]
 }
 
 function ActivityTabs({
@@ -172,7 +184,7 @@ function ActivityTabs({
   tab,
   onChange,
 }: {
-  /** Undefined while loading: the tabs then show no counts. */
+  /** Undefined unless everything was read: the tabs then show no counts. */
   items: readonly ActivityItem[] | undefined
   tab: ActivityTab
   onChange: (tab: ActivityTab) => void

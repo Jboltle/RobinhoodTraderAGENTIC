@@ -4,6 +4,7 @@
  */
 import type { Caller, CalloutItem, Decision, RejectionCode } from '../../lib/api'
 import type { CallerSelection } from '../../lib/book'
+import { isOrderUnknown, needsUser } from '../../lib/decisions'
 import { callerFace, isShownToFollower, type TradeCallerFace } from '../../lib/following'
 import { contractText, orderStateLabel, type OrderStateLabel } from '../TradesTable'
 
@@ -11,7 +12,7 @@ export type ActivityCategory = 'trades' | 'attention' | 'not_traded' | 'other'
 
 export interface ActivityItem {
   messageId: string
-  /** Null for a parked trade whose message is no longer among the latest. */
+  /** Null for a trade that needs the user whose message is no longer among the latest. */
   callout: CalloutItem | null
   caller: TradeCallerFace | null
   /** Null when the pipeline recorded nothing for this account. */
@@ -58,6 +59,7 @@ export const REASON_LABELS: Record<RejectionCode, string> = {
   insufficient_capital: 'Not enough buying power',
   futures_not_enabled: 'Futures off',
   daily_loss_limit: 'Daily loss limit',
+  order_unknown: 'Check your broker',
   execution_error: 'Order failed',
 }
 
@@ -79,6 +81,7 @@ export function categorize(
     case 'parser_error':
       return 'attention'
     case 'execution_failed':
+      return isOrderUnknown(decision) ? 'attention' : 'not_traded'
     case 'risk_rejected':
     case 'rejected':
     case 'missed':
@@ -93,8 +96,8 @@ const hasEndedUnfilled = ({ order }: Decision): boolean =>
   orderStateLabel(order).tone === 'loss' && !order?.filledQuantity
 
 /**
- * One item per callout, newest first, after any parked trade whose message the
- * feed no longer reaches: it still waits for an answer, however old it is.
+ * One item per callout, newest first, after any trade that needs the user and
+ * whose message the feed does not hold: it needs them however old it is.
  */
 export function buildActivity(
   callouts: readonly CalloutItem[],
@@ -102,8 +105,8 @@ export function buildActivity(
   rosterByAuthorId: ReadonlyMap<string, Caller>,
 ): ActivityItem[] {
   const loaded = new Set(callouts.map((callout) => callout.messageId))
-  const parkedWithoutCallout = [...decisionByMessageId.values()]
-    .filter((decision) => decision.kind === 'pending_approval' && !loaded.has(decision.messageId))
+  const withoutCallout = [...decisionByMessageId.values()]
+    .filter((decision) => needsUser(decision) && !loaded.has(decision.messageId))
     .map(
       (decision): ActivityItem => ({
         messageId: decision.messageId,
@@ -123,16 +126,16 @@ export function buildActivity(
       category: categorize(callout, decision),
     }
   })
-  return [...parkedWithoutCallout, ...fromCallouts]
+  return [...withoutCallout, ...fromCallouts]
 }
 
-/** A parked trade is in every scope: it stays valid after its Caller is unfollowed. */
+/** A trade that needs the user is in every scope: unfollowing its Caller does not settle it. */
 export function isInScope(
   { callout, decision }: ActivityItem,
   scope: CallerSelection,
   followedCallerIds: readonly string[] | null,
 ): boolean {
-  if (scope === 'all' || decision?.kind === 'pending_approval') return true
+  if (scope === 'all' || needsUser(decision)) return true
   const authorId = callout?.authorId ?? null
   if (scope === 'following') return isShownToFollower(authorId, followedCallerIds)
   return authorId === scope.authorId
@@ -173,7 +176,9 @@ export function activityState({ callout, decision }: ActivityItem): OrderStateLa
     case 'pending_approval':
       return { text: 'needs approval', tone: 'muted' }
     case 'execution_failed':
-      return { text: 'failed', tone: 'loss' }
+      return isOrderUnknown(decision)
+        ? { text: 'order state unknown', tone: 'muted' }
+        : { text: 'failed', tone: 'loss' }
     case 'parser_error':
       return { text: 'not read', tone: 'loss' }
     case 'risk_rejected':

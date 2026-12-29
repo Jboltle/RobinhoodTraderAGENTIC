@@ -247,6 +247,12 @@ export interface TraderDb {
   saveFollowing(accountId: string, followedCallerIds: string[] | null): Promise<ResolvedTradeSettings>;
 
   listDecisions(accountId: string, limit: number): Promise<Decision[]>;
+  /**
+   * What the user is shown, newest first: every trade waiting for approval,
+   * however old, and the `limit` latest others. An answered trade counts from
+   * its answer, so an old one stays listed long enough to show how it ended.
+   */
+  listDecisionsToShow(accountId: string, limit: number): Promise<Decision[]>;
   /** Filled option buys this account still holds, minus the sells that name them. */
   listOpenOptionLots(accountId: string): Promise<OpenOptionLot[]>;
   /** Realized option P&L on sells filled since `since`, from the lot ledger. Negative is a loss. */
@@ -540,6 +546,26 @@ class DrizzleTraderDb implements TraderDb {
       .where(eq(trades.accountId, accountId))
       .orderBy(desc(trades.timestamp))
       .limit(limit);
+    return rows.map(toDecision);
+  }
+
+  async listDecisionsToShow(accountId: string, limit: number): Promise<Decision[]> {
+    const latest = this.db
+      .select({ id: trades.id })
+      .from(trades)
+      .where(and(eq(trades.accountId, accountId), ne(trades.kind, 'pending_approval')))
+      .orderBy(desc(sql`coalesce(${trades.approvedAt}, ${trades.timestamp})`))
+      .limit(limit);
+    const rows = await this.db
+      .select()
+      .from(trades)
+      .where(
+        and(
+          eq(trades.accountId, accountId),
+          or(eq(trades.kind, 'pending_approval'), inArray(trades.id, latest))
+        )
+      )
+      .orderBy(desc(trades.timestamp));
     return rows.map(toDecision);
   }
 

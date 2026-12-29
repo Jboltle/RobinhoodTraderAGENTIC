@@ -7,6 +7,7 @@ import { AccountGate } from '../components/AccountGate'
 import type {
   AccountsResponse,
   BookResponse,
+  CalloutItem,
   Decision,
   TrackedPosition,
   TradeSettings,
@@ -24,7 +25,7 @@ const api = vi.hoisted(() => ({
   setAccountChangedHandler: vi.fn(),
   fetchBook: vi.fn<() => Promise<BookResponse>>(),
   fetchCallers: vi.fn(async () => []),
-  fetchCallouts: vi.fn(async () => []),
+  fetchCallouts: vi.fn<() => Promise<CalloutItem[]>>(async () => []),
   fetchPortfolio: vi.fn(async () => ({ portfolioValueUsd: 1000, openPositions: 0 })),
   fetchSettings: vi.fn<() => Promise<Pick<TradeSettings, 'followedCallerIds'>>>(async () => ({
     followedCallerIds: null,
@@ -91,6 +92,7 @@ function expectPlaceholders(container: HTMLElement): void {
 beforeEach(() => {
   vi.clearAllMocks()
   api.fetchAccounts.mockResolvedValue(listViewing('account-robinhood'))
+  api.fetchCallouts.mockResolvedValue([])
 })
 
 afterEach(() => {
@@ -278,6 +280,19 @@ const PARKED: Decision = {
     status: null,
   },
 }
+const CALLOUT: CalloutItem = {
+  messageId: 'harvey-open',
+  channelId: 'c1',
+  channelName: 'alerts',
+  authorId: 'harvey',
+  authorName: 'Harvey',
+  timestamp: '2026-11-11T14:00:00.000Z',
+  content: 'Buying QQQ',
+  embeds: [],
+  parseStatus: 'parsed',
+  parse: { action: 'buy', limitPrice: null },
+  decision: null,
+}
 const bookWith = (decision: Decision): BookResponse => ({
   ...EMPTY_BOOK,
   open: [position({ messageId: 'harvey-open', ticker: 'QQQ', decision })],
@@ -302,9 +317,38 @@ test.each([
   api.fetchBook.mockResolvedValue(bookWith(bought))
   fireEvent.click(page.getAllByRole('button', { name: 'Approve' })[0]!)
   await waitFor(() => expect(api.approveTrade).toHaveBeenCalledTimes(1))
-  // The stream delivers the outcome, which reaches everything but the book.
+  // The stream is down and brings no outcome: the card has it from the book.
+  const card = within(container.querySelector<HTMLElement>('article')!)
+  await waitFor(() => expect(card.queryAllByRole('button', { name: /Approve|Working/ })).toEqual([]))
+})
+
+test('a trade handled in another tab stops being offered everywhere at once', async () => {
+  const callout = { ...CALLOUT, decision: PARKED }
+  api.fetchBook.mockResolvedValue(bookWith(PARKED))
+  api.fetchCallouts.mockResolvedValue([callout])
+  const { container, queryClient } = await renderDashboard()
+  const page = within(container)
   await act(async () => {
-    queryClient.setQueryData<Decision[]>(['decisions'], [bought])
+    queryClient.setQueryData<Decision[]>(['decisions'], [PARKED])
   })
-  await waitFor(() => expect(page.queryAllByRole('button', { name: /Approve|Working/ })).toEqual([]))
+  // The banner, the position card, My trades and the callout card.
+  await waitFor(() => expect(page.getAllByRole('button', { name: 'Approve' })).toHaveLength(4))
+
+  await act(async () => {
+    queryClient.setQueryData<Decision[]>(['decisions'], [{ ...PARKED, kind: 'submitted', reason: 'bought 4 QQQ' }])
+  })
+  await waitFor(() => expect(page.queryAllByRole('button', { name: 'Approve' })).toEqual([]))
+})
+
+test('with live updates down, the dashboard says waiting trades may be missing', async () => {
+  api.fetchBook.mockResolvedValue(EMPTY_BOOK)
+  const { container, queryClient } = await renderDashboard()
+  await waitFor(() => expect(container.textContent).toContain('Open 0'))
+  expect(container.textContent).not.toContain('Live updates are down')
+  await act(async () => {
+    queryClient.setQueryData(['live-updates-down'], true)
+  })
+  await waitFor(() =>
+    expect(container.textContent).toContain('waiting for your approval may be missing'),
+  )
 })

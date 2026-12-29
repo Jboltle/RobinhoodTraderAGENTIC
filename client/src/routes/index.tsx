@@ -24,7 +24,8 @@ import type {
   TradeSettings,
 } from '../lib/api'
 import { filterByCaller, summarizeBook, type CallerSelection } from '../lib/book'
-import { useCalloutFeed } from '../lib/calloutFeed'
+import { LIVE_DOWN_TEXT, useCalloutFeed } from '../lib/calloutFeed'
+import { latestDecision } from '../lib/decisions'
 import { isShownToFollower } from '../lib/following'
 
 export const Route = createFileRoute('/')({ component: Dashboard, ssr: false })
@@ -39,7 +40,7 @@ const CLOSED_HEADING: Record<BookPeriod, string> = {
 }
 
 function Dashboard() {
-  const { decisions, callouts, settings, callers, decisionByMessageId } = useCalloutFeed()
+  const { decisions, callouts, settings, callers, decisionByMessageId, isLiveDown } = useCalloutFeed()
   // No queryFn/polling: hydrated and kept live by the SSE stream
   // (lib/stream.ts) — snapshot on connect, pushes thereafter.
   const performance = useQuery<PerformanceRow[]>({
@@ -60,11 +61,18 @@ function Dashboard() {
     isShownToFollower(c.authorId, followedCallerIds),
   )
 
-  const pending = (decisions.data ?? []).filter((d) => d.kind === 'pending_approval')
+  const pending = [...decisionByMessageId.values()]
+    .filter((d) => d.kind === 'pending_approval')
+    .sort((a, b) => b.at.localeCompare(a.at))
 
   return (
     <div className="flex flex-col gap-8">
       <LiveStageBanner />
+      {isLiveDown && (
+        <p role="alert" className="self-start rounded-md bg-warn/10 px-3 py-1.5 text-xs text-warn">
+          {LIVE_DOWN_TEXT}
+        </p>
+      )}
       {pending.length > 0 && <PendingApprovals decisions={pending} />}
 
       <Book
@@ -103,7 +111,7 @@ function Dashboard() {
               before that would be a claim about an account not yet read. */}
           {decisions.data ? (
             <TradesTable
-              decisions={decisions.data}
+              decisions={decisions.data.map((d) => decisionByMessageId.get(d.messageId) ?? d)}
               positions={performance.data ?? []}
               callouts={callouts.data ?? []}
               callers={callers.data ?? []}
@@ -122,7 +130,7 @@ function Dashboard() {
           </EmptyState>
         )}
         {callouts.isPending && <EmptyState>Loading…</EmptyState>}
-        {callouts.isSuccess && <FeedList callouts={visibleCallouts} />}
+        {callouts.isSuccess && <FeedList callouts={visibleCallouts} decisionByMessageId={decisionByMessageId} />}
       </section>
     </div>
   )
@@ -267,7 +275,7 @@ function Book({
                 key={position.messageId}
                 position={position}
                 caller={callerById.get(position.authorId)}
-                decision={position.decision ?? decisionByMessageId.get(position.messageId)}
+                decision={latestDecision(decisionByMessageId.get(position.messageId), position.decision)}
                 density={density}
               />
             ))}
@@ -289,7 +297,7 @@ function Book({
                 key={position.messageId}
                 position={position}
                 caller={callerById.get(position.authorId)}
-                decision={position.decision ?? decisionByMessageId.get(position.messageId)}
+                decision={latestDecision(decisionByMessageId.get(position.messageId), position.decision)}
               />
             ))}
           </ul>
@@ -419,21 +427,30 @@ function EmptyState({ children }: { children: React.ReactNode }) {
 // =============================================================================
 
 /** Every callout the pipeline saw, newest-first, with this user's outcome. */
-function FeedList({ callouts }: { callouts: CalloutItem[] }) {
+function FeedList({
+  callouts,
+  decisionByMessageId,
+}: {
+  callouts: CalloutItem[]
+  decisionByMessageId: ReadonlyMap<string, Decision>
+}) {
   if (callouts.length === 0) {
     return <EmptyState>No callouts yet.</EmptyState>
   }
   return (
     <div className="flex flex-col gap-3">
       {callouts.map((callout) => (
-        <CalloutFeedCard key={callout.messageId} callout={callout} />
+        <CalloutFeedCard
+          key={callout.messageId}
+          callout={callout}
+          decision={decisionByMessageId.get(callout.messageId) ?? null}
+        />
       ))}
     </div>
   )
 }
 
-function CalloutFeedCard({ callout }: { callout: CalloutItem }) {
-  const { decision } = callout
+function CalloutFeedCard({ callout, decision }: { callout: CalloutItem; decision: Decision | null }) {
   return (
     <CalloutCard
       authorName={callout.authorName}

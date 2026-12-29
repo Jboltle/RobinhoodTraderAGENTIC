@@ -578,6 +578,20 @@ describe('/api/settings', () => {
 // Feed
 // ---------------------------------------------------------------------------
 
+/** Two trades waiting for approval, behind `newer` decisions made after them. */
+function seedWaitingBehind(newer: number): void {
+  const at = (minute: number): string => new Date(Date.UTC(2026, 6, 14, 14, minute)).toISOString();
+  for (const n of [1, 2]) {
+    harness.db.seedDecision(
+      ACCOUNT_ID,
+      decisionFixture(`waiting-${n}`, { at: at(n), kind: 'pending_approval', reason: `waiting ${n}` })
+    );
+  }
+  for (let n = 0; n < newer; n += 1) {
+    harness.db.seedDecision(ACCOUNT_ID, decisionFixture(`newer-${n}`, { at: at(10 + n), kind: 'risk_rejected' }));
+  }
+}
+
 describe('GET /api/decisions', () => {
   it('returns the caller\u2019s decisions newest-first', async () => {
     harness.db.seedDecision(ACCOUNT_ID, decisionFixture('older', { at: '2026-07-14T10:00:00.000Z' }));
@@ -601,6 +615,24 @@ describe('GET /api/decisions', () => {
 
   it('returns an empty feed for a user who has never traded', async () => {
     expect((await get('/api/decisions')).json()).toEqual({ decisions: [] });
+  });
+
+  it('always includes every trade waiting for approval, however old', async () => {
+    seedWaitingBehind(60);
+
+    const { decisions } = (await get('/api/decisions?limit=50')).json() as { decisions: Decision[] };
+
+    expect(decisions).toHaveLength(52);
+    expect(decisions.slice(-2).map((d) => d.messageId)).toEqual(['waiting-2', 'waiting-1']);
+  });
+
+  it('keeps showing an old waiting trade once it is answered, so its outcome is seen', async () => {
+    seedWaitingBehind(60);
+
+    await send('POST', '/api/trades/waiting-1/reject', {});
+
+    const { decisions } = (await get('/api/decisions')).json() as { decisions: Decision[] };
+    expect(decisions.find((d) => d.messageId === 'waiting-1')?.kind).toBe('rejected');
   });
 });
 
@@ -1541,6 +1573,31 @@ describe('GET /api/stream', () => {
     }
   }, 10_000);
 
+  it('sends every trade waiting for approval, however many decisions came after it', async () => {
+    seedWaitingBehind(60);
+    await harness.app.listen({ port: 0, host: '127.0.0.1' });
+    const { port } = harness.app.server.address() as { port: number };
+    const abort = new AbortController();
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/stream`, {
+        signal: abort.signal,
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      const reader = response.body!.getReader();
+      let buffer = '';
+      while (!/event: decisions\ndata: .*\n\n/.test(buffer)) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error('stream ended early');
+        buffer += new TextDecoder().decode(value);
+      }
+      expect(buffer).toContain('"reason":"waiting 1"');
+      expect(buffer).toContain('"reason":"waiting 2"');
+    } finally {
+      abort.abort();
+      await harness.app.close();
+    }
+  }, 10_000);
+
   describe('performance ticks', () => {
     // setInterval is faked once the server listens, so each test fires the
     // 10s performance timer and the 60s connection check by hand.
@@ -1593,7 +1650,8 @@ describe('GET /api/stream', () => {
         await stream.readUntil('"currentPrice":150');
         await stream.readUntil('event: decisions');
         expect(reads('getBrokerTokens')).toBe(1);
-        expect(reads('listDecisions')).toBe(2);
+        expect(reads('listDecisions')).toBe(1);
+        expect(reads('listDecisionsToShow')).toBe(1);
 
         for (const next of [151, 152, 153]) {
           await vi.advanceTimersByTimeAsync(TICK_MS);
@@ -1601,7 +1659,8 @@ describe('GET /api/stream', () => {
         }
         expect(markReads(harness.fakeBroker(ACCOUNT_ID), 'equity')).toHaveLength(4);
         expect(reads('getBrokerTokens')).toBe(1);
-        expect(reads('listDecisions')).toBe(2);
+        expect(reads('listDecisions')).toBe(1);
+        expect(reads('listDecisionsToShow')).toBe(1);
 
         // A logged decision pushes its snapshot now and re-reads both on the next tick.
         harness.db.seedDecision(ACCOUNT_ID, decisionFixture('live', { reason: 'live-push' }));
@@ -1610,7 +1669,8 @@ describe('GET /api/stream', () => {
         await vi.advanceTimersByTimeAsync(TICK_MS);
         await stream.readUntil('"currentPrice":154');
         expect(reads('getBrokerTokens')).toBe(2);
-        expect(reads('listDecisions')).toBe(4);
+        expect(reads('listDecisions')).toBe(2);
+        expect(reads('listDecisionsToShow')).toBe(2);
       } finally {
         await stream.close();
       }

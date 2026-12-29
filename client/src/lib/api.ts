@@ -158,6 +158,7 @@ export type RejectionCode =
   | 'insufficient_capital'
   | 'futures_not_enabled'
   | 'daily_loss_limit'
+  | 'order_unknown'
   | 'execution_error'
 
 /** Live trade lifecycle event from the trader's `stage` SSE frames. */

@@ -9,10 +9,14 @@ import type { UseQueryResult } from '@tanstack/react-query'
 
 import { fetchCallers, fetchCallouts, fetchSettings } from './api'
 import type { Caller, CalloutItem, Decision, TradeSettings } from './api'
+import { latestDecision } from './decisions'
 
 const FEED_POLL_MS = 60_000
 /** How many messages GET /api/callouts returns; mirrors DEFAULT_CALLOUTS_LIMIT in server/src/trader/server.ts. */
 export const CALLOUT_FEED_SIZE = 100
+/** Only the stream brings a waiting trade the feed no longer reaches. */
+export const LIVE_DOWN_TEXT =
+  'Live updates are down, reconnecting. Trades waiting for your approval may be missing.'
 
 /** Who can be followed, and whom this account follows. */
 export interface FollowingQueries {
@@ -25,6 +29,8 @@ export interface CalloutFeed extends FollowingQueries {
   callouts: UseQueryResult<CalloutItem[]>
   /** This account's latest outcome per callout message. */
   decisionByMessageId: Map<string, Decision>
+  /** The stream has gone without a snapshot long enough to say so. */
+  isLiveDown: boolean
 }
 
 export function useFollowingQueries(): FollowingQueries {
@@ -49,6 +55,7 @@ export function useCalloutFeed(): CalloutFeed {
     queryKey: ['decisions'],
     enabled: false,
   })
+  const isLiveDown = useQuery<boolean>({ queryKey: ['live-updates-down'], enabled: false }).data === true
   // Every callout the pipeline has recorded, each carrying this user's own
   // outcome. Polled: the SSE stream carries decisions, not the callouts
   // themselves, so a message that produced no decision arrives on this query.
@@ -61,23 +68,19 @@ export function useCalloutFeed(): CalloutFeed {
   const { settings, callers } = useFollowingQueries()
   useFetchUnseenCallouts(callouts.data, decisions.data)
 
-  // ponytail: both sources are the most recent page (50 decisions, 100
-  // callouts), so an older open entry can read "not traded" after a busy day.
-  // Upgrade path: a decisions lookup by message ids on /api/book.
+  // ponytail: both sources are the most recent page (50 decisions besides the
+  // waiting ones, 100 callouts), so an older open entry can read "not traded"
+  // after a busy day. Upgrade path: a decisions lookup by message ids on /api/book.
   const decisionByMessageId = useMemo(() => {
     const map = new Map<string, Decision>()
     for (const item of callouts.data ?? []) if (item.decision) map.set(item.messageId, item.decision)
-    for (const decision of decisions.data ?? []) {
-      // With the stream down its copy goes stale, and a trade once resolved is
-      // never parked again: the polled outcome is the later one.
-      const polled = map.get(decision.messageId)
-      const isStale = decision.kind === 'pending_approval' && polled && polled.kind !== decision.kind
-      if (!isStale) map.set(decision.messageId, decision)
+    for (const live of decisions.data ?? []) {
+      map.set(live.messageId, latestDecision(live, map.get(live.messageId)) ?? live)
     }
     return map
   }, [callouts.data, decisions.data])
 
-  return { decisions, callouts, settings, callers, decisionByMessageId }
+  return { decisions, callouts, settings, callers, decisionByMessageId, isLiveDown }
 }
 
 /**

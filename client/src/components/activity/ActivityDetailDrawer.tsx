@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { X } from 'lucide-react'
 
+import { isOrderUnknown } from '../../lib/decisions'
 import { CalloutCard } from '../CalloutCard'
 import { Outcome } from '../TradesTable'
 import { ActivityStateBadge, ReasonBadge } from './ActivityBadges'
@@ -77,7 +78,10 @@ export function ActivityDetailDrawer({ item, onClose }: ActivityDetailDrawerProp
           <dl className="grid grid-cols-2 gap-3 rounded-xl border border-ink-600 bg-ink-800 p-4 text-sm">
             <Fact label="Order" value={`${order.side} ${order.quantity}, ${order.orderType}`} />
             <Fact label="Limit" value={formatPrice(order.limitPrice)} />
-            <Fact label="Filled" value={`${order.filledQuantity ?? 0} of ${order.quantity}`} />
+            <Fact
+              label="Filled"
+              value={isOrderUnknown(decision) ? '—' : `${order.filledQuantity ?? 0} of ${order.quantity}`}
+            />
             <Fact label="Average fill" value={formatPrice(order.averageFillPrice)} />
           </dl>
         )}

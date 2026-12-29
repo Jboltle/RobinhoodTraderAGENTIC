@@ -1,9 +1,10 @@
 import type { RejectionCode } from '../../lib/api'
+import { needsUser } from '../../lib/decisions'
 import { TONE_CLASS, chipClass } from '../TradesTable'
 import { REASON_LABELS, activityState, type ActivityItem } from './activityModel'
 
 export function ActivityStateBadge({ item }: { item: ActivityItem }) {
-  if (item.decision?.kind === 'pending_approval') {
+  if (needsUser(item.decision)) {
     return <span className={`${chipClass} bg-warn/10 text-warn`}>{activityState(item).text}</span>
   }
   const { text, tone } = activityState(item)
