@@ -64,6 +64,30 @@ const tradeExecutionMode = (raw: string | undefined): TradeExecutionMode => {
   return value as TradeExecutionMode;
 };
 
+/** Null when unset, which turns that alert off. The error never echoes the value: it is a secret. */
+const pingUrl = (name: string, raw: string | undefined): string | null => {
+  const value = raw?.trim();
+  if (!value) return null;
+  if (!/^https?:\/\//.test(value) || !URL.canParse(value)) {
+    throw new Error(`${name} must be an http(s) URL.`);
+  }
+  return value;
+};
+
+const DEFAULT_INGEST_STALE_MINUTES = 60;
+/** 9:30 to 16:00 ET. A window this long never fits in a session, so it would never alert. */
+const TRADING_SESSION_MINUTES = 390;
+
+const ingestStaleMinutes = (raw: string | undefined): number => {
+  const minutes = Number(raw?.trim() || DEFAULT_INGEST_STALE_MINUTES);
+  if (!(minutes > 0 && minutes < TRADING_SESSION_MINUTES)) {
+    throw new Error(
+      `INGEST_STALE_AFTER_MINUTES must be above 0 and below ${TRADING_SESSION_MINUTES}, got "${raw}".`
+    );
+  }
+  return minutes;
+};
+
 // OAuth: the browser is redirected to `redirectUri`; the local listener binds
 // `callbackHost:callbackPort`. `redirectUri` defaults to the redirect host so
 // it need not be set explicitly, but stays overridable for WSL/remote setups.
@@ -165,6 +189,14 @@ export const config = {
    * at the close; set it higher for one boot to backfill older rows' fills.
    */
   fillLookbackMs: num(env.FILL_LOOKBACK_DAYS, 1) * 24 * 60 * 60 * 1000,
+
+  // ---- Ingest health alerts (docs/ops/ingest-health-alerts.md) -----------------
+  /** Healthchecks check the trader reports ingest freshness to. */
+  healthchecksIngestUrl: pingUrl('HEALTHCHECKS_INGEST_URL', env.HEALTHCHECKS_INGEST_URL),
+  /** Healthchecks check the ingest worker reports upstream contact to. */
+  healthchecksWorkerUrl: pingUrl('HEALTHCHECKS_WORKER_URL', env.HEALTHCHECKS_WORKER_URL),
+  /** Market-hours silence that counts as stale ingest. */
+  ingestStaleAfterMs: ingestStaleMinutes(env.INGEST_STALE_AFTER_MINUTES) * 60 * 1000,
 
   // ---- HTTP ------------------------------------------------------------------
   // 127.0.0.1 by default; every /api route verifies a session token, but a

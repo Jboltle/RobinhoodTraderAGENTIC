@@ -1,5 +1,6 @@
 import { assertConfigValid, config } from '../shared/config.js';
 import { createLogger, errorFields } from '../shared/logger.js';
+import { startIngestMonitor } from '../ops/ingestHealth.js';
 import { createTraderDb, ensureTraderSchema } from './db.js';
 import { TraderEvents } from './events.js';
 import { JevCalloutDecider } from './pipeline/decide.js';
@@ -99,6 +100,12 @@ async function main(): Promise<void> {
   // Its first drain doubles as catch-up: rows the Listener captured while
   // this process was down are judged now (stale ones land as 'missed').
   startPoller({ db, processor });
+
+  startIngestMonitor({
+    db,
+    pingUrl: config.healthchecksIngestUrl,
+    staleAfterMs: config.ingestStaleAfterMs,
+  });
 
   // Recap format-drift recovery: rows parsed under an older PARSER_VERSION
   // re-parse from raw content. Errors are contained; trading never depends on it.
