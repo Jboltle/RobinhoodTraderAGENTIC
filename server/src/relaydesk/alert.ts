@@ -1,15 +1,23 @@
 /**
  * The RelayDesk wire shape: one `GET /api/activity` item.
  *
- * Field names come from the capture tooling and migration plan, not from a
- * committed capture, so everything here fails closed: a field that is missing
- * or reads differently than expected is a validation error, never a guess.
+ * Field types follow the Dec 29, 2026 capture described in
+ * docs/research/relaydesk-signal-shape.md. Only call entries were observed, so
+ * everything here fails closed: a trade field that reads differently than
+ * expected is a validation error, never a guess.
  */
 import { z } from 'zod';
 
 import { OPTION_TYPES, OptionContractSchema } from '../shared/types.js';
 
-const ExternalIdSchema = z.union([z.string().trim().min(1), z.number()]).transform(String);
+const ExternalIdSchema = z.string().trim().min(1);
+
+/** "1.25": RelayDesk sends prices as decimal strings. No sign, symbol, separator or exponent. */
+const PriceTextSchema = z
+  .string()
+  .regex(/^\d+(?:\.\d+)?$/, { error: 'price must be a plain decimal string' })
+  .transform(Number)
+  .pipe(z.number().positive());
 
 /** What every activity item must carry before it can be judged at all. */
 export const RelayDeskActivityItemSchema = z.object({
@@ -18,7 +26,7 @@ export const RelayDeskActivityItemSchema = z.object({
   contract: z.unknown(),
 });
 
-/** "CRWV 2027-01-15 60 CALL" */
+/** "XYZ 2027-03-19 100 CALL" */
 const CONTRACT_TEXT =
   /^(?<ticker>[A-Z][A-Z0-9]{0,5})\s+(?<expiration>\d{4}-\d{2}-\d{2})\s+(?<strike>\d+(?:\.\d+)?)\s+(?<optionType>CALL|PUT)$/;
 
@@ -61,7 +69,7 @@ export const RelayDeskAlertSchema = z
     contract: ContractTextSchema,
     direction: z.string().trim().toLowerCase().pipe(z.enum(OPTION_TYPES)).nullish(),
     /** Per-contract premium when the alert fired. */
-    alertPrice: z.number().positive().nullish(),
+    alertPrice: PriceTextSchema.nullish(),
   })
   .superRefine((alert, ctx) => {
     const { ticker, option } = alert.contract;

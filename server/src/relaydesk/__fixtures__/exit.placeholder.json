@@ -1,11 +1,15 @@
 {
-  "id": "placeholder-activity-exit",
-  "alertId": "placeholder-alert-2",
+  "_comment": "GUESS: no exit or trim event has been observed. This is the entry shape with eventType changed.",
+  "id": "signal:placeholder-exit",
+  "kind": "signal",
   "eventType": "exit",
+  "occurredAt": "2026-01-05T16:00:00.000Z",
   "signalId": "placeholder-signal-1",
   "signalName": "Placeholder Caller",
-  "symbol": "CRWV",
-  "contract": "CRWV 2027-01-15 60 CALL",
+  "sourceId": null,
+  "symbol": "XYZ",
+  "contract": "XYZ 2027-03-19 100 CALL",
   "direction": "call",
-  "alertPrice": 6.1
+  "alertPrice": "2.50",
+  "alertId": "strat-placeholder-2"
 }

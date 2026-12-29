@@ -1,7 +1,7 @@
 /**
- * The fixtures are placeholders: field names follow the capture tooling, the
- * values are invented. Replace each file with a sanitized capture of the same
- * kind; a test that then fails is a real difference in RelayDesk's shape.
+ * Every fixture value is invented. The entry and commentary fixtures follow the
+ * shape observed on Dec 29, 2026 (docs/research/relaydesk-signal-shape.md). The
+ * exit fixture is a guess: no exit or trim has been observed.
  */
 import { describe, expect, it } from 'vitest';
 
@@ -27,21 +27,21 @@ describe('mapRelayDeskAlertToCallout — entries', () => {
       assetType: 'option',
       action: 'buy',
       isAddition: false,
-      ticker: 'CRWV',
+      ticker: 'XYZ',
       orderType: 'limit',
-      limitPrice: 4.25,
+      limitPrice: 1.25,
       sizeHint: null,
       positionSize: null,
-      option: { optionType: 'call', strike: 60, expiration: '2027-01-15' },
+      option: { optionType: 'call', strike: 100, expiration: '2027-03-19' },
       confidence: 1,
-      rationale: 'RelayDesk entry from Placeholder Caller: CRWV 60C 2027-01-15 at $4.25',
+      rationale: 'RelayDesk entry from Placeholder Caller: XYZ 100C 2027-03-19 at $1.25',
     });
   });
 
   it('returns the idempotency key and the Caller beside the callout', () => {
-    expect(mapToCallout({ ...entry, id: 42, signalId: 7 }).alert).toMatchObject({
-      id: '42',
-      signalId: '7',
+    expect(mapToCallout(entry).alert).toMatchObject({
+      id: 'signal:placeholder-entry',
+      signalId: 'placeholder-signal-1',
       signalName: 'Placeholder Caller',
     });
   });
@@ -55,6 +55,15 @@ describe('mapRelayDeskAlertToCallout — entries', () => {
     });
     expect(callout.ticker).toBe('SPY');
     expect(callout.option).toEqual({ optionType: 'put', strike: 612.5, expiration: '2026-12-31' });
+  });
+
+  it.each([
+    ['1.25', 1.25],
+    ['3', 3],
+    ['0.05', 0.05],
+    ['12.50', 12.5],
+  ])('reads the price string %j as %d', (alertPrice, limitPrice) => {
+    expect(mapToCallout({ ...entry, alertPrice }).callout).toMatchObject({ orderType: 'limit', limitPrice });
   });
 
   it('goes to market when the alert states no price', () => {
@@ -75,27 +84,38 @@ describe('mapRelayDeskAlertToCallout — entries', () => {
   it('produces a callout the existing risk check accepts at the strictest confidence', () => {
     const settings = { ...defaultSettings(), minConfidence: 1 };
     const risk = checkRisk(mapToCallout(entry).callout, settings, NO_TRADES_YET, DURING_MARKET_HOURS);
-    expect(risk).toMatchObject({ allow: true, assetType: 'option', orderType: 'limit', limitPrice: 4.25 });
+    expect(risk).toMatchObject({ allow: true, assetType: 'option', orderType: 'limit', limitPrice: 1.25 });
   });
 });
 
 describe('mapRelayDeskAlertToCallout — incomplete or contradictory entries', () => {
   it.each([
     ['no contract', { contract: null }, 'contract'],
-    ['an unreadable contract', { contract: 'CRWV 60C 1/15' }, 'unreadable contract'],
-    ['a multi-leg contract', { contract: 'CRWV 2027-01-15 60 CALL / 70 CALL' }, 'unreadable contract'],
-    ['a date that does not exist', { contract: 'CRWV 2027-02-30 60 CALL' }, 'expiration'],
-    ['a zero strike', { contract: 'CRWV 2027-01-15 0 CALL' }, 'strike'],
-    ['a symbol that contradicts the contract', { symbol: 'NVDA' }, 'contradicts contract ticker CRWV'],
+    ['an unreadable contract', { contract: 'XYZ 100C 3/19' }, 'unreadable contract'],
+    ['a multi-leg contract', { contract: 'XYZ 2027-03-19 100 CALL / 110 CALL' }, 'unreadable contract'],
+    ['a date that does not exist', { contract: 'XYZ 2027-02-30 100 CALL' }, 'expiration'],
+    ['a zero strike', { contract: 'XYZ 2027-03-19 0 CALL' }, 'strike'],
+    ['a symbol that contradicts the contract', { symbol: 'NVDA' }, 'contradicts contract ticker XYZ'],
     ['a direction that contradicts the contract', { direction: 'put' }, 'contradicts contract type call'],
     ['a direction that is neither call nor put', { direction: 'long' }, 'direction'],
     ['no signal to attribute it to', { signalId: null }, 'signalId'],
-    ['a zero price', { alertPrice: 0 }, 'alertPrice'],
-    ['a price sent as text', { alertPrice: '4.25' }, 'alertPrice'],
+    ['a numeric signal id', { signalId: 7 }, 'signalId'],
   ])('fails an entry with %s', (_case, override, reason) => {
     expect(mapRelayDeskAlertToCallout({ ...entry, ...override })).toEqual({
       disposition: 'failed',
       reason: expect.stringContaining(reason),
+    });
+  });
+});
+
+describe('mapRelayDeskAlertToCallout — prices that are not a plain positive decimal string', () => {
+  it.each([
+    '', ' ', '0', '0.00', '-1.25', '+1.25', '$1.25', '1,250.00', '1.25-1.40', '1.2.5', '.5', '1.',
+    ' 1.25', '1.25\n', '1e2', '0x10', 'NaN', 'Infinity', '9'.repeat(400), 1.25, 0, true, ['1.25'],
+  ])('fails %j instead of trading at market', (alertPrice) => {
+    expect(mapRelayDeskAlertToCallout({ ...entry, alertPrice })).toEqual({
+      disposition: 'failed',
+      reason: expect.stringContaining('alertPrice'),
     });
   });
 });
