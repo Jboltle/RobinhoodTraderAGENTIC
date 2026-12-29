@@ -86,7 +86,9 @@ _Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
 - **A new feed of a followed Caller is followed at once.** Whether its risky callouts are bought is up to the [risky settings](#risky-callouts).
 - **The feed still counts for two things**: the risk label, and [another entry in a contract still held](#the-same-contract-again).
 
-The alerts don't say which feeds belong together. RelayDesk's feed list seems to have links of its own between feeds, which is being checked. **Proposed until then**, except where marked:
+The alerts don't say which feeds belong together. **Proposed: group them by name.** RelayDesk's own feed list supports that. It links 39 of its 47 feeds to each other, and on the saved list of 2026-12-29 those links and the names give the same 14 groups. The risk labels agree on all 39. The other 8 feeds have no link, so for them there is only the name, and each has a name of its own.
+
+These rules are proposed too, except where marked:
 
 - **Feeds with the same name apart from the risk label are one Caller**, ignoring case, spaces and dashes. Every other feed starts as a Caller of its own.
 - **The operator is told about each new feed**, and can move it to another Caller or mark it as a test feed. Moving it changes the Caller on its events, trades, notices, follows and per-Caller settings in one transaction. If both Callers have settings on an account, the ones of the Caller it moves to stay. **Moving a feed from one Caller to another opens no notices for exits already judged.** Only a feed's first Caller does. After a move the operator checks by hand whether the right Caller's holders missed an exit.
@@ -947,7 +949,7 @@ Without test 6 they can cost at most $50.01.
 
 **Open questions for the owner:**
 
-- **Is grouping feeds by name right?** Feeds with the same name apart from the risk label count as [one Caller](#callers-and-their-feeds). If RelayDesk's own links between feeds can be used, they may replace this.
+- **Is grouping feeds by name right?** Feeds with the same name apart from the risk label count as [one Caller](#callers-and-their-feeds). On RelayDesk's saved feed list, its own links between feeds give the same groups for all 39 linked feeds. The other 8 have no link.
 - **What is deleted if permission ends?** Suggested: stop the worker, delete every `raw` payload, and keep our own trades and verdicts.
 
 **Known limits:**
