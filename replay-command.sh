@@ -2,8 +2,8 @@ bash <<'PR21_REPLAY'
 set -eu
 REPO=${REPO:-/workspace}
 OUT=${OUT:-$REPO/discord-test/relaydesk-capture/out}
-SHA=${SHA:-6a31e1683386327f6bd6d0bb2cf33733dfaeb5d0}
-BASE=${BASE:-721758fab16143a51bd6f78285712c1e991f4592}
+SHA=${SHA:-2d453985e0bc574f609a93e25ab627a8941007f1}
+BASE=${BASE:-6a31e1683386327f6bd6d0bb2cf33733dfaeb5d0}
 fail() { echo "STOPPED: $1"; exit 1; }
 
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' </dev/null || fail "needs Node 22 or newer"
@@ -31,8 +31,8 @@ git_ archive -o "$T/base.tar" "$BASE" server/src 2>"$T/log" && tar -xf "$T/base.
 
 cat > "$T/wt/server/replay.ts" <<'REPLAY_TS'
 /**
- * Replays captured RelayDesk messages through PR #21's mapper and prints counts only.
- * No network, no writes. Every printed label is a constant in this file or a string in the mapper's
+ * Replays captured RelayDesk messages through PR #21's mapper and prints counts and masked shapes only.
+ * No network, no writes. Every printed label or word is a constant in this file or a string in the mapper's
  * own source (labels.json, written by the command). A value from the capture is only compared with
  * them, and anything unknown is counted as "other".
  */
@@ -46,7 +46,7 @@ type Item = Record<string, unknown>;
 type Verdict = ReturnType<typeof map>;
 type Exit = Extract<Verdict, { kind: 'trim' | 'full_exit' | 'close_or_trim' }>;
 
-const FAILURE_CODES = ['invalid_alert', 'missing_contract', 'unrecognized_entry', 'unsupported_event', 'exit_unmatched', 'management_message'];
+const FAILURE_CODES = ['invalid_alert', 'needs_correction', 'missing_caller', 'missing_contract', 'unrecognized_entry', 'unsupported_event', 'exit_unmatched', 'management_message'];
 const REASON_CODES = ['management', 'expiration_recap', 'market_commentary', 'no_entry_recognized', 'none'];
 const EXIT_KINDS = ['trim', 'full_exit', 'close_or_trim'];
 const TARGET_KINDS = ['contract', 'partial_contract', 'ticker'];
@@ -409,6 +409,137 @@ function explainMissingEntries(items: readonly Item[], verdicts: readonly (reado
 const contractKey = (ticker: string, option: { strike: number; optionType: string; expiration: string }): string =>
   [ticker, option.expiration, option.strike, option.optionType].join(' ');
 
+// ---- Masked shapes: line breaks, punctuation, emoji and listed words stay. Everything else is a placeholder.
+
+/** Trading and everyday words that identify nobody. A word that is not here is never printed. */
+const WORDS = new Set((
+  'a about above account action active add added adding after again ago alert alerts all almost already also am an and another any anyone are area around as at average averaged averaging avg away ' +
+  'back bag bags balance be because been before being below best better between big bit bought both bounce break breakeven breaking buy buyers buying by call called calls came can cant careful cash caution chart check ' +
+  'close closed closes closing completely congrats contract contracts con cons could cut cutting daily dashboard date day days did didnt do does doing done dont double down drop dte dump due during each early easy either else end ended enter entered entry ' +
+  'eod even everyone everything ex except exit exited exiting exits exp expiration expire expired expires extra fast few fill filled final finally first flat flow for free from full fully further gain gained gains gap get getting give given go going gone gonna good got great green ' +
+  'had half halfway hard has have havent he held here high higher hit hits hold holding hope hot hour hours how huge i if im in initial instead into is isnt it its ive just keep keeping kept know last late later lead leave leaving left less let lets letting level levels like limit little live ll lock locked locking long look looking looks loss losses lot lots lotto low lower luck ' +
+  'made make making management many mark market max maybe me mental might min mins minute minutes missed moment money more morning most move moved moving much must my near need nearly never new next nice no none not note notes nothing now of off officially ok okay on once one only open opened or order our out over overnight own ' +
+  'p part partial partials pay paid per percent pl plan play plays please pnl point points position positions possible premium pretty price prices profit profitable profits pt pts pull pullback put puts quarter quick quickly re ready realized reached really reason recap red reduce reduced reenter remainder remaining remains remove resistance rest result return riding right risk risking risky roi roll rolled rolling room run runner runners running ' +
+  'safe safety same saw say scale scaled scaling secure secured securing see sell sellers selling set setup shares she short should side since size sized sl slight slightly slow small so sold solid some someone soon speculative spot spread spreads stay staying still stock stop stopped stopping stops strike strong super support sure swing swinging ' +
+  'table take taken takes taking target targets team test than thank thanks that thats the their them then there these they thing think third this those three through tight till time to today together tomorrow tonight too took top total touch tp trade traded trades trading trail trailing trim trimmed trimming trims try trying two u under unless until up update updated us value very ' +
+  'financial investment investing advice financially none linked paired matched hedged joined tied legs leg sides halves pair joint combined shared same strangle straddle follows runs keeps uses has rules exits retains follow its ' +
+  'wait waiting want wanted was watch watching way we weak week weekend weeks well were what when where which while who whole will win winner winners winning wins with without wont job jobs congratulations trimmer weekly weeklies filled fills sells sale sales locked nah yep bags hopefully work worked working would wow yes yesterday yet you your youre zero'
+).split(' '));
+const MONTH = String.raw`(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*`;
+const TOKEN = new RegExp([
+  String.raw`(?<link>https?:\/\/\S+|\b(?:www\.|discord\.gg\/)\S+)`,
+  String.raw`(?<mention><[^<>\s]*\d{5,}[^<>\s]*>|@[\p{L}\p{N}_]+)`,
+  String.raw`(?<date>\b\d{4}-\d{2}-\d{2}\b|(?<![\d.$])\d{1,2}[\/]\d{1,2}(?:[\/]\d{2,4})?(?![\d.%])|\b${MONTH}\.?\s?\d{1,2}(?:st|nd|rd|th)?\b(?:,?\s*20\d\d)?|\b0\s?DTE\b)`,
+  String.raw`(?<time>\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm])?\b)`,
+  String.raw`(?<contractTicker>\$?\b[A-Za-z]{1,6}\b)(?<gap>\s+\$?)(?<strike>\d+(?:\.\d+)?)(?<type>\s?(?:[CPcp]|[Cc]alls?|[Pp]uts?)\b)`,
+  String.raw`(?<bareStrike>\$?(?<![\d.])\d+(?:\.\d+)?(?=\s?[CPcp]\b))`,
+  String.raw`(?<cashtag>\$[A-Za-z]{1,6}\b)`,
+  String.raw`(?<number>\d[\d,]*(?:\.\d+)?|\.\d+)`,
+  String.raw`(?<word>[\p{L}][\p{L}\p{N}\p{M}'’]*)`,
+  String.raw`(?<space>[^\S\n]+)`,
+  String.raw`(?<other>[\s\S])`,
+].join('|'), 'gu');
+const PRINTABLE = /[\p{P}\p{S}\p{Emoji_Presentation}\uFE0F\u200D]/u;
+const MAX_LENGTH = 900;
+function numbering(prefix: string): (value: string) => string {
+  const seen = new Map<string, string>();
+  return (value) => {
+    if (!seen.has(value)) seen.set(value, `${prefix}${seen.size + 1}`);
+    return seen.get(value)!;
+  };
+}
+
+function shapeOf(text: string, symbols: ReadonlySet<string>, soldTicker?: string): string {
+  const [ticker, strike, date] = [numbering('T'), numbering('S'), numbering('D')];
+  const isListed = (word: string): boolean => WORDS.has(word.toLowerCase().replace(/['’]/g, ''));
+  const wordShape = (word: string): string => {
+    if (word.toUpperCase() === soldTicker && word !== word.toLowerCase()) return ticker(soldTicker);
+    if (isListed(word)) return word;
+    if (symbols.has(word)) return ticker(word);
+    return /^[A-Z][A-Z\d]*$/.test(word) ? '<CAPS>' : /^\p{Lu}/u.test(word) ? '<Name>' : '<word>';
+  };
+  const mentionShape = (mention: string): string =>
+    /^@(?:everyone|here)$/.test(mention) ? mention : mention.startsWith('<@&') ? '<role>' : mention.startsWith('<@') ? '<user>' : mention.startsWith('<#') ? '<channel>' : mention.startsWith('<t:') ? '<time>' : mention.startsWith('<') ? '<custom emoji>' : '<@name>';
+
+  const shape = text.replace(/\r/g, '').replace(TOKEN, (...args) => {
+    const g = args.at(-1) as Record<string, string | undefined>;
+    if (g.link) return '<link>';
+    if (g.mention) return mentionShape(g.mention);
+    if (g.date) return date(g.date.toLowerCase());
+    if (g.time) return '<time>';
+    if (g.strike) {
+      const name = g.contractTicker!;
+      const plain = name.replace('$', '');
+      const isTicker = name.startsWith('$') || symbols.has(plain.toUpperCase()) || (plain === plain.toUpperCase() && !isListed(plain));
+      const amount = `${isTicker ? strike(g.strike) : 'N'}`;
+      return `${name.startsWith('$') ? '$' : ''}${isTicker ? ticker(plain.toUpperCase()) : wordShape(plain)}${g.gap}${amount}${g.type}`;
+    }
+    if (g.bareStrike) return `${g.bareStrike.startsWith('$') ? '$' : ''}${strike(g.bareStrike.replace('$', ''))}`;
+    if (g.cashtag) return `$${ticker(g.cashtag.slice(1).toUpperCase())}`;
+    if (g.number) return 'N';
+    if (g.word) return wordShape(g.word);
+    if (g.space) return ' ';
+    return g.other === '\n' ? '\n' : PRINTABLE.test(g.other ?? '') ? g.other! : '?';
+  });
+  const merged = shape.replace(/<(word|Name|CAPS)>(?: <(?:word|Name|CAPS)>)+/g, '<words>');
+  const lines = merged.split('\n').map((line) => line.trim());
+  const joined = lines.join(' ⏎ ');
+  return `${lines.length} line${lines.length === 1 ? '' : 's'}: ${joined.length > MAX_LENGTH ? `${joined.slice(0, MAX_LENGTH)} …cut` : joined}`;
+}
+
+
+const DISCLAIMER_LINE = /^[^\S\n]*-# ?(.*?)[^\S\n]*$/gm;
+const DISCLAIMERS = ['None of this is financial advice', 'None of this is investment advice', 'None of this is investing advice', 'Not financial advice'];
+const PAIR_LINE = /^[^\n]*🔗[^\n]*$/gmu;
+
+const tally = (rows: Map<string, number>, key: string): void => void rows.set(key, (rows.get(key) ?? 0) + 1);
+
+function printShapes(title: string, rows: ReadonlyMap<string, number>): void {
+  const total = [...rows.values()].reduce((sum, n) => sum + n, 0);
+  console.log(`\n${title}: ${total} messages, ${rows.size} groups`);
+  for (const [key, n] of [...rows].sort((a, b) => b[1] - a[1])) console.log(`${String(n).padStart(7)}  ${key}`);
+}
+
+/** How many contracts the Caller entered in the sold ticker before this message that had not expired. Two or more leave a ticker-only sale open. */
+function openContracts(exit: Exit, at: number, caller: string | null, entries: readonly CapturedEntry[]): string {
+  const { target } = exit;
+  const live = entries.filter((entry) => entry.caller === caller && entry.at <= at && entry.key.startsWith(`${target.ticker} `) && (entry.key.split(' ')[1] ?? '') >= newYorkDay(at));
+  const fits = target.kind === 'contract' ? live.filter(({ key }) => key === contractKey(target.ticker, target.option)) : live;
+  const n = new Set(fits.map(({ key }) => key)).size;
+  return `${target.kind}; ${target.kind === 'contract' ? 'this contract' : "the Caller's unexpired contracts in the ticker"} entered before: ${n > 2 ? '3 or more' : n}`;
+}
+
+function reportShapes(items: readonly Item[], verdicts: readonly (readonly [Item, Verdict])[]): void {
+  const symbols = new Set(items.flatMap(({ symbol }) => (typeof symbol === 'string' && /^[A-Z]{1,6}$/.test(symbol) ? [symbol] : [])));
+  const entries = readEntries(items);
+  const callerOfFeed = new Map(items.filter((item) => item.eventType === 'entry').map((item) => [item.signalId, callerOf(item.signalName)]));
+  const [sold, flagged, pairLines, disclaimers] = [new Map<string, number>(), new Map<string, number>(), new Map<string, number>(), new Map<string, number>()];
+  for (const [item, verdict] of verdicts) {
+    if (item.kind !== 'source_observation') continue;
+    const text = textOf(item);
+    const result = outcomeOf(verdict);
+    if (isExit(verdict) && verdict.kind !== 'close_or_trim' && !BOT_CARD.test(text)) {
+      const facts = openContracts(verdict, Date.parse(String(item.occurredAt)), callerOfFeed.get(item.signalId) ?? null, entries);
+      tally(sold, `${outcomeOf(mapBefore(item) as Verdict)} -> ${result} [${facts}]\n           ${shapeOf(text, symbols, verdict.target.ticker)}`);
+      for (const [, line = ''] of text.matchAll(DISCLAIMER_LINE)) tally(disclaimers, known(line.replace(/\.$/, ''), DISCLAIMERS));
+    }
+    const isUpdate = /\bclose or trim\b/i.test(text);
+    if (isUpdate && !isExit(verdict)) tally(flagged, `${result}\n           ${shapeOf(text, symbols)}`);
+    const pairLine = isUpdate ? text.match(PAIR_LINE) : null;
+    if (pairLine) {
+      const heading = withoutMarkup(text).match(/\b\d+(?:\.\d+)?([CP])\b/);
+      const named = [...new Set([...pairLine.join(' ').matchAll(/\b\d+(?:\.\d+)?([CP])\b/g)].map(([contract]) => contract))];
+      const other = named.length !== 1 ? `${named.length} contracts in the line` : named[0]?.at(-1) === heading?.[1] ? 'the other contract is of the SAME type' : 'the other contract is of the opposite type';
+      tally(pairLines, `${result}; ${other}${isExit(verdict) && verdict.target.kind === 'contract' && `${verdict.target.option.strike}${verdict.target.option.optionType === 'call' ? 'C' : 'P'}` === heading?.[0] ? '; sells the contract in its heading' : ''}\n           ${shapeOf(pairLine.join('\n'), symbols)}`);
+    }
+  }
+  console.log('\nSHAPES. T, S and D stand for a ticker, a strike and a date, N for any other number. <word>, <Name> and <CAPS> are words not on the list.');
+  printShapes('EVERY HAND-WRITTEN MESSAGE THAT SELLS, before -> after', sold);
+  printShapes('THE SMALL PRINT ON THEM ("other" is none of the known disclaimers)', disclaimers);
+  printShapes('UPDATE CARDS STILL FLAGGED', flagged);
+  printShapes('THE 🔗 LINE ON UPDATE CARDS, sold or not', pairLines);
+}
+
 /** True when one sentence or clause alone gives the same sale of the same ticker. */
 function saysItInOneClause(item: Item, sale: Exit): boolean {
   return textOf(item).split(/[\n,;]+|[.!?](?=\s|$)|\s[-–—]\s/).some((messagePreview) => {
@@ -492,7 +623,7 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log(`PR #21 replay, counts only. Files: ${process.argv.length - 2}. Distinct items: ${items.length}. Unreadable lines: ${unreadable}.`);
+  console.log(`PR #21 replay, counts and masked shapes only. Files: ${process.argv.length - 2}. Distinct items: ${items.length}. Unreadable lines: ${unreadable}.`);
   const total = (prefix: string): number => [...counts].reduce((sum, [key, n]) => (key.startsWith(`${prefix}|`) ? sum + n : sum), 0);
   console.log(`Check: ${total('exit')} exits + ${total('entry')} entries + ${total('other')} no trade + ${total('code')} failed + ${total('verdict')} threw = ${total('exit') + total('entry') + total('other') + total('code') + total('verdict')}`);
   print('TRIMS, FULL EXITS, UPDATES (close_or_trim)', 'exit', EXIT_KINDS);
@@ -513,6 +644,7 @@ async function main(): Promise<void> {
   print('CONTRACT READ, AGAINST THE TEXT OF THE CARD', 'cardContract');
   print('FULL-EXIT CARDS REFUSED NOW: SALE WORDING BELOW THE FIRST LINE (one card can count twice)', 'cardBody');
   print('HAND-WRITTEN MESSAGES THAT CHANGED', 'handChange');
+  reportShapes(items, verdicts);
   explainMissingEntries(items, verdicts);
   print('  By kind', 'entered');
   print('  By time since the first captured entry', 'age');
