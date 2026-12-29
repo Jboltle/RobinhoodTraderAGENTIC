@@ -3,7 +3,7 @@ import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 
 import { createLogger } from '../shared/logger.js';
-import { recordSignals } from './callerDirectory.js';
+import { recordSignals, type RenamedSignal } from './callerDirectory.js';
 import { postgresCallerTables } from './callerTables.js';
 import { IDENTITY_FIELDS, type EventIdentity } from './reusedIds.js';
 import { callers, callerSignals, ingestEvents, ingestGaps, ingestStatus } from './schema.js';
@@ -121,7 +121,10 @@ export class PostgresIngestStore implements IngestStore {
   private readonly reportedSignals = new Set<string>();
 
   /** `connect` is called again whenever a connection stops answering. */
-  constructor(private readonly connect: () => postgres.Sql) {
+  constructor(
+    private readonly connect: () => postgres.Sql,
+    private readonly onRenamed: (signals: readonly RenamedSignal[]) => void = () => undefined
+  ) {
     this.connection = this.open();
   }
 
@@ -252,14 +255,18 @@ export class PostgresIngestStore implements IngestStore {
   /** A signal the database refuses must not keep the event itself out. */
   private async recordSignals(events: readonly IngestEvent[]): Promise<void> {
     try {
-      const recorded = await this.run((db) => recordSignals(postgresCallerTables(db), events));
-      for (const event of events) if (!recorded.has(event.signalId ?? '')) this.reportUnknownSignal(event);
+      const { signalIds, renamed } = await this.run((db) => recordSignals(postgresCallerTables(db), events));
+      for (const event of events) if (!signalIds.has(event.signalId ?? '')) this.reportUnknownSignal(event);
+      if (renamed.length > 0) this.onRenamed(renamed);
       return;
     } catch (err) {
       if (!(err instanceof StoreError) || !err.isRefusedValue) throw err;
       const [event] = events;
       if (events.length === 1 && event) {
-        log.error("the database refused an event's signal; stored without a Caller", { externalId: event.externalId, code: err.code });
+        log.error("the database refused an event's signal; the event keeps the Caller its signal already had, if any", {
+          externalId: event.externalId,
+          code: err.code,
+        });
         return;
       }
     }
@@ -271,7 +278,10 @@ export class PostgresIngestStore implements IngestStore {
     const key = signalId ?? '';
     if (this.reportedSignals.has(key)) return;
     this.reportedSignals.add(key);
-    log.warn('no entry has named this signal yet; its events are stored without a Caller', { signalId, callerLabel });
+    log.warn('no entry has named this signal yet; its events are stored without a Caller', {
+      signalId,
+      callerLabel,
+    });
   }
 
   /** Falls back to one event at a time when a value is refused, so that one bad event cannot block the rest. */

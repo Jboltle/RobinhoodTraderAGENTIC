@@ -16,6 +16,7 @@ import { connectPostgres } from '../shared/postgres.js';
 import { ActivityClient } from './activityClient.js';
 import { ActivityReader } from './activityReader.js';
 import { createRelayDeskAuth } from './auth.js';
+import type { RenamedSignal } from './callerDirectory.js';
 import { FetchRequests } from './fetchRequests.js';
 import { runIngest } from './ingest.js';
 import { regularCheck, toCheckIntervalMs } from './regularCheck.js';
@@ -43,8 +44,20 @@ function reportGaps(gaps: readonly IngestGap[], alerts: OneOffAlerts): void {
   void alerts.send(`INGEST GAP: RelayDesk events were never read ${listed}. Check RelayDesk for calls and exits.`);
 }
 
-async function openPostgresStore(): Promise<PostgresIngestStore> {
-  const store = new PostgresIngestStore(() => connectPostgres({ max: 1, connection: { options: CONNECTION_OPTIONS } }));
+/** Only a person can tell a new name from a signal that changed hands. */
+function reportRenamed(signals: readonly RenamedSignal[], alerts: OneOffAlerts): void {
+  for (const { signalId, oldName, newName, isTest } of signals) {
+    const outcome = isTest ? 'It counts as a test feed and has no Caller.' : 'It kept its Caller.';
+    log.error(`FEED RENAMED: ${outcome} Check its row in caller_signals.`, { signalId, oldName, newName });
+    void alerts.send(`FEED RENAMED: RelayDesk signal ${signalId} has a new name. ${outcome} Check its row in caller_signals.`);
+  }
+}
+
+async function openPostgresStore(alerts: OneOffAlerts): Promise<PostgresIngestStore> {
+  const store = new PostgresIngestStore(
+    () => connectPostgres({ max: 1, connection: { options: CONNECTION_OPTIONS } }),
+    (signals) => reportRenamed(signals, alerts)
+  );
   await store.assertReady();
   return store;
 }
@@ -70,10 +83,10 @@ async function main(): Promise<void> {
   const shutdown = new AbortController();
   stopOnSignal(shutdown);
 
-  const postgresStore = isDryRun ? null : await openPostgresStore();
+  const alerts = createOneOffAlerts(isDryRun ? null : noticePingUrl());
+  const postgresStore = isDryRun ? null : await openPostgresStore(alerts);
   const health = startWorkerHealth(isDryRun ? null : workerPingUrl());
   try {
-    const alerts = createOneOffAlerts(isDryRun ? null : noticePingUrl());
     const reader = new ActivityReader({
       source: new ActivityClient({ auth }),
       store: postgresStore ?? new MemoryIngestStore(),

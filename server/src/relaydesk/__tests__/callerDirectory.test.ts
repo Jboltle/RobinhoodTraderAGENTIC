@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 
-import { recordSignals, type CallerTables, type Signal } from '../callerDirectory.js';
+import { recordSignals, type CallerTables, type RecordedSignals, type Signal } from '../callerDirectory.js';
 import type { IngestEvent } from '../types.js';
 import { NOW } from './activityItems.js';
 
@@ -30,9 +30,9 @@ const entry = (signalId: string | null, name: string | null): IngestEvent => eve
 const message = (signalId: string, name: string): IngestEvent =>
   eventOf(signalId, name, 'source_message', 'source_observation');
 
-const record = (...events: IngestEvent[]): Promise<ReadonlySet<string>> => recordSignals(tables, events);
+const record = (...events: IngestEvent[]): Promise<RecordedSignals> => recordSignals(tables, events);
 
-const EXAMPLE = 'id of example alerts';
+const EXAMPLE = 'id of examplealerts';
 
 beforeEach(() => {
   signals = new Map();
@@ -44,7 +44,7 @@ describe('recordSignals', () => {
   it('gives every risk feed of a Caller the same Caller, and each its own label', async () => {
     await record(entry('a', 'Example Alerts'), entry('b', 'Example Alerts — High Risk'), entry('c', 'Example Alerts — Speculative'));
 
-    expect([...callers.keys()]).toEqual(['example alerts']);
+    expect([...callers.keys()]).toEqual(['examplealerts']);
     expect([...signals.values()]).toEqual([
       { signalId: 'a', signalName: 'Example Alerts', riskLabel: null, isTest: false, callerId: EXAMPLE },
       { signalId: 'b', signalName: 'Example Alerts — High Risk', riskLabel: 'High Risk', isTest: false, callerId: EXAMPLE },
@@ -53,7 +53,7 @@ describe('recordSignals', () => {
   });
 
   it('gives a test feed no Caller', async () => {
-    await expect(record(entry('t', 'Example Alerts (Testing)'))).resolves.toEqual(new Set(['t']));
+    await expect(record(entry('t', 'Example Alerts (Testing)'))).resolves.toEqual({ signalIds: new Set(['t']), renamed: [] });
 
     expect(callers.size).toBe(0);
     expect(signals.get('t')).toMatchObject({ isTest: true, callerId: null });
@@ -70,19 +70,37 @@ describe('recordSignals', () => {
     }
   );
 
-  it('takes the Caller away when a real signal turns into a test feed', async () => {
+  it('keeps the Caller of a signal that gets another name, and reports it once', async () => {
+    await record(entry('a', 'Example Alerts'), entry('b', 'Other Alerts'));
+    const { renamed } = await record(entry('a', 'Other Alerts — High Risk'));
+
+    expect(renamed).toEqual([{ signalId: 'a', oldName: 'Example Alerts', newName: 'Other Alerts — High Risk', isTest: false }]);
+    expect(signals.get('a')).toMatchObject({ callerId: EXAMPLE, riskLabel: 'High Risk' });
+    await expect(record(entry('a', 'Other Alerts — High Risk'))).resolves.toMatchObject({ renamed: [] });
+  });
+
+  it('reports no new name when only the label, case, spaces or dashes change', async () => {
     await record(entry('a', 'Example Alerts'));
-    await record(entry('a', 'Example Alerts (Testing)'));
+
+    await expect(record(entry('a', 'EXAMPLE-alerts — High Risk'))).resolves.toMatchObject({ renamed: [] });
+    expect(signals.get('a')).toMatchObject({ callerId: EXAMPLE, riskLabel: 'High Risk' });
+  });
+
+  it('takes the Caller away when a real signal turns into a test feed, and reports it', async () => {
+    await record(entry('a', 'Example Alerts'));
+    await expect(record(entry('a', 'Example Alerts (Testing)'))).resolves.toMatchObject({
+      renamed: [{ signalId: 'a', isTest: true }],
+    });
 
     expect(signals.get('a')).toMatchObject({ isTest: true, callerId: null });
   });
 
   it.each(['Some Author', 'Example Alerts'])('takes no name from a message, known or not: %s', async (name) => {
     await record(entry('a', 'Example Alerts'));
-    await expect(record(message('b', name))).resolves.toEqual(new Set());
+    await expect(record(message('b', name))).resolves.toEqual({ signalIds: new Set(), renamed: [] });
 
     expect([...signals.keys()]).toEqual(['a']);
-    expect([...callers.keys()]).toEqual(['example alerts']);
+    expect([...callers.keys()]).toEqual(['examplealerts']);
   });
 
   it('names a signal by its entry, whatever its messages say before, beside or after it', async () => {
@@ -91,7 +109,7 @@ describe('recordSignals', () => {
     await record(message('b', 'Some Author'));
 
     expect(signals.get('b')).toMatchObject({ signalName: 'Example Alerts — High Risk', callerId: EXAMPLE });
-    expect([...callers.keys()]).toEqual(['example alerts']);
+    expect([...callers.keys()]).toEqual(['examplealerts']);
   });
 
   it('keeps a Caller corrected in the database, and still follows the name', async () => {
@@ -123,7 +141,7 @@ describe('recordSignals', () => {
   });
 
   it('has no row for an entry without a name or without a signal', async () => {
-    await expect(record(entry('a', null), entry(null, 'Example Alerts'))).resolves.toEqual(new Set());
+    await expect(record(entry('a', null), entry(null, 'Example Alerts'))).resolves.toEqual({ signalIds: new Set(), renamed: [] });
 
     expect(signals.size).toBe(0);
   });

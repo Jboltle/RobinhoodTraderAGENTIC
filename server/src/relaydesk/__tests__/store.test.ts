@@ -82,6 +82,19 @@ describe('PostgresIngestStore', () => {
     expect(statements.at(-1)).toBe(eventInserts()[0]);
   });
 
+  it('passes on a signal whose entries carry a new name', async () => {
+    const answer: Answer = async ({ text }) =>
+      text.includes('from "caller_signals"') ? [['signal-a', 'Former Name', null, false, 'caller-1']] : [];
+    const onRenamed = vi.fn();
+    const event = eventFrom('a');
+    const entry = { ...event, raw: { ...event.raw, kind: 'signal', eventType: 'entry' } };
+    await new PostgresIngestStore(() => fakeClient(statements, answer), onRenamed).insertNew([entry]);
+
+    expect(onRenamed).toHaveBeenCalledExactlyOnceWith([
+      { signalId: 'signal-a', oldName: 'Former Name', newName: CALLER_NAME, isTest: false },
+    ]);
+  });
+
   it('stores an event without a Caller when the database refuses its signal', async () => {
     const store = new PostgresIngestStore(() =>
       fakeClient(statements, async ({ text }) => {
@@ -91,7 +104,7 @@ describe('PostgresIngestStore', () => {
     );
 
     await expect(store.insertNew([eventFrom('a')])).resolves.toEqual(['a']);
-    expect(output).toContain('stored without a Caller');
+    expect(output).toContain("refused an event's signal");
     expect(output).not.toContain(PRIVATE_TEXT);
   });
 

@@ -45,6 +45,21 @@ interface NamedSignal {
   readonly identity: CallerIdentity;
 }
 
+/** A signal whose entries now carry another Caller's name, or a test feed's. */
+export interface RenamedSignal {
+  readonly signalId: string;
+  readonly oldName: string;
+  readonly newName: string;
+  /** Has no Caller now. If false, it kept the one it had. */
+  readonly isTest: boolean;
+}
+
+export interface RecordedSignals {
+  /** The signals that have a row, test feeds included. */
+  readonly signalIds: ReadonlySet<string>;
+  readonly renamed: readonly RenamedSignal[];
+}
+
 const unique = (values: readonly (string | null)[]): string[] => [
   ...new Set(values.filter((value) => value !== null)),
 ];
@@ -56,8 +71,8 @@ function toNamedSignals(events: readonly IngestEvent[]): NamedSignal[] {
   });
 }
 
-/** Saves what the events show about their signals. Returns the signals that have a row, test feeds included. */
-export async function recordSignals(tables: CallerTables, events: readonly IngestEvent[]): Promise<ReadonlySet<string>> {
+/** Saves what the events show about their signals. */
+export async function recordSignals(tables: CallerTables, events: readonly IngestEvent[]): Promise<RecordedSignals> {
   const known = await tables.readSignals(unique(events.map(({ signalId }) => signalId)));
   const named = toNamedSignals(events);
   const callersByName = await tables.findOrCreateCallers(
@@ -69,7 +84,15 @@ export async function recordSignals(tables: CallerTables, events: readonly Inges
   await tables.saveSignals(changed);
   await tables.touchSignals(unchanged);
   await tables.touchCallers(unique([...changed.values(), ...unchanged.values()].map(({ callerId }) => callerId)));
-  return new Set([...known.keys(), ...changed.keys()]);
+  return {
+    signalIds: new Set([...known.keys(), ...changed.keys()]),
+    renamed: [...changed.values()].flatMap((signal) => toRenamed(known.get(signal.signalId), signal)),
+  };
+}
+
+function toRenamed(before: Signal | undefined, { signalId, signalName, isTest }: Signal): RenamedSignal[] {
+  if (!before || identifyCaller(before.signalName)?.nameKey === identifyCaller(signalName)?.nameKey) return [];
+  return [{ signalId, oldName: before.signalName, newName: signalName, isTest }];
 }
 
 function toChangedSignals(named: readonly NamedSignal[], known: Signals, callersByName: CallersByName): Signals {

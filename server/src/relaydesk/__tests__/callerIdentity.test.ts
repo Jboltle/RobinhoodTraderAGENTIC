@@ -8,8 +8,11 @@ describe('identifyCaller', () => {
     'Example Alerts — High Risk',
     'Example Alerts — Speculative',
     '  EXAMPLE   Alerts —  speculative ',
+    'Example Alerts - high-risk',
+    'Example-Alerts–High Risk',
+    'ExampleAlerts High Risk',
   ])('takes "%s" for the same Caller, without the risk label', (name) => {
-    expect(identifyCaller(name)).toMatchObject({ nameKey: 'example alerts', isTest: false });
+    expect(identifyCaller(name)).toMatchObject({ nameKey: 'examplealerts', isTest: false });
   });
 
   it.each([
@@ -26,8 +29,8 @@ describe('identifyCaller', () => {
     expect(identifyCaller('Example Alerts — High Risk')?.displayName).toBe('Example Alerts');
   });
 
-  it.each(['Example Bot', 'Example', 'Example Alerts High Risk', 'Example Alerts - High Risk'])('keeps "%s" apart from Example Alerts', (name) => {
-    expect(identifyCaller(name)?.nameKey).not.toBe('example alerts');
+  it.each(['Example Bot', 'Example', 'Example Alerts Nonspeculative'])('keeps "%s" apart from Example Alerts', (name) => {
+    expect(identifyCaller(name)?.nameKey).not.toBe('examplealerts');
   });
 
   it.each(['High Risk', 'Speculative'])('keeps a name that is only a label: %s', (name) => {
@@ -38,7 +41,7 @@ describe('identifyCaller', () => {
     'marks "%s" as a test feed, never as the real Caller',
     (name) => {
       expect(identifyCaller(name)?.isTest).toBe(true);
-      expect(identifyCaller(name)?.nameKey).not.toBe('example alerts');
+      expect(identifyCaller(name)?.nameKey).not.toBe('examplealerts');
     }
   );
 
@@ -46,7 +49,7 @@ describe('identifyCaller', () => {
     expect(identifyCaller(name)?.isTest).toBe(false);
   });
 
-  it.each([null, '', '   ', 'x'.repeat(201)])('names no one from %j', (name) => {
+  it.each([null, '', '   ', ' — ', 'x'.repeat(201)])('names no one from %j', (name) => {
     expect(identifyCaller(name)).toBeNull();
   });
 });
