@@ -324,6 +324,14 @@ update public.ingest_verdicts
 update public.ingest_verdicts set disposition = null, parse = null where ingest_event_id = pg_temp.id('e1');
 select pg_temp.assert_refused(
   $$update public.ingest_verdicts set disposition = 'recap'$$, 'ingest_verdicts_disposition_check');
+-- An entry without a name on a signal we know: it has a Caller, and still fails.
+update public.ingest_verdicts
+   set disposition = 'failed', code = 'missing_caller', reason = 'the entry does not name its signal'
+ where ingest_event_id = pg_temp.id('e1');
+select pg_temp.assert(
+  (select caller_id is not null from public.ingest_events where id = pg_temp.id('e1')),
+  'the verdict decides that an unnamed entry is not traded, not its Caller');
+update public.ingest_verdicts set disposition = null, code = null, reason = null where ingest_event_id = pg_temp.id('e1');
 
 update public.ingest_verdicts
    set disposition = 'callout', parse = '{"ticker":"SPY"}', processed_at = now(), claimed_at = null

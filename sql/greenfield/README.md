@@ -205,6 +205,7 @@ RelayDesk splits one Caller into up to three signals, one per risk label, and po
 
 - **`name_key` groups them:** the signal's name without its risk label, in lower case, without spaces and dashes. "Example Alerts — High Risk" gives `examplealerts`.
 - **Only an entry names a signal**, because messages can carry other names. From the first one, the worker saves `callers`, then `caller_signals`, then the events. Until then, and always for a signal without a name, there is no `caller_signals` row. Its events have no Caller, so nobody can follow or trade them.
+- **An entry that doesn't name its signal trades for no one**, now or later, and the operator is alerted. Its verdict is `failed` with code `missing_caller`. Judge that by the entry's own name, not by `caller_id`: if the signal has a row, the trigger still fills in the Caller.
 - **A test signal has `is_test` and no Caller.** What was bought from it before it was marked keeps its Caller, whose exits still close it.
 - **The worker never changes the Caller of a signal that has a row**, or it would undo a correction.
 
@@ -269,7 +270,7 @@ A copied exit, an own exit, an approved sale, a button and Max Loss can all want
 1. Begin, and lock the purchases: `select id from trades where id = any ($purchases) order by id for no key update`. Always in `id` order, or two sales can deadlock.
 2. **In a second statement**, run `update trades set open_quantity = open_quantity where id = any ($purchases)`, then read it. Locking and reading in one statement misses a sale that committed while it waited. The update counts a Max Loss sale that was saved while the purchase was locked, with or without a link; without it, this sale is refused until Max Loss has its answer.
 3. For a target, **now** read which gains `exit_lots.gain_pcts` lists for the purchase, over all its sales and all days. Read before the lock, two traders both sell the target. A listed gain has sold, except for contracts its sale left unsold when it ended: those may be sold again. The database refuses a repeat only on the same day.
-4. Size the sale from those purchases only, and never above what the broker says is held. With nothing open, send nothing. The current code falls back to the whole position; do not port that.
+4. Size the sale from those purchases only, and never above what the broker says is held. With nothing open, send nothing. A Close button on a position with no recorded purchase sells the broker's position, less what our purchases still hold, less what working sales can still sell, less our own saved sales without an answer; subtract each sale once. The current code falls back to the whole position; do not port that.
 5. Save the `trades` row as `sending`, with `exit_lots`, and commit. No lock is ever held during a broker call.
 6. Send only if your own insert created the row, passing `client_order_id`. Set `sent_at`.
 7. Save the broker's answer. A timeout is not a failure: the row stays `sending`.

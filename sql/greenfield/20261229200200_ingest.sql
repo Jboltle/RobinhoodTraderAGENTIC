@@ -70,8 +70,9 @@ create table public.ingest_verdicts (
   -- Null until judged.
   disposition text check (disposition in ('callout', 'not_callout', 'failed', 'missed')),
   -- Why, as a stable code from the mapper ('invalid_alert', 'missing_contract',
-  -- ...), for counting and filtering. No fixed list: a code missing from one
-  -- would block the verdict, and new ones are expected.
+  -- 'missing_caller' for an entry that does not name its signal, ...), for
+  -- counting and filtering. No fixed list: a code missing from one would block
+  -- the verdict, and new ones are expected.
   code text check (code <> ''),
   -- Why, in words an operator can act on.
   reason text,
