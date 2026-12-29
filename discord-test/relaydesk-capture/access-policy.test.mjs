@@ -12,6 +12,7 @@ import { getFromRelayDesk, RELAYDESK_ORIGIN, resolveAllowedUrl, resolveSocketUrl
 import { captureEndpoints, captureRest, captureWebSocket } from "./capture-api-endpoints.mjs";
 
 const TOKEN = "invented-token";
+const [NEWEST, OLDER, OLDEST] = ["/api/activity", "/api/activity?cursor=older", "/api/activity?cursor=oldest"];
 
 function recordingFetch() {
   const requests = [];
@@ -31,21 +32,22 @@ function assertAllAllowed(requests) {
 }
 
 test("allows the reads in ACCESS-POLICY.md", () => {
-  for (const path of [
-    "/api/activity",
-    "/api/activity?cursor=invented",
-    "/api/activity/summary",
-    "/api/trades?limit=30",
-    "/api/profile",
-    "/api/bots",
-    "/api/signals/invented-1/history",
-  ]) {
+  for (const path of ["/api/activity", "/api/activity?cursor=invented"]) {
     assert.equal(resolveAllowedUrl(path).href, RELAYDESK_ORIGIN + path);
   }
 });
 
 test("refuses other paths and other hosts", () => {
   for (const path of [
+    "/api/strategies",
+    "/api/strategies/invented-1/history-summary",
+    "/api/strategies/invented-1/story",
+    "/api/community-bots/catalog",
+    "/api/signals/invented-1/history",
+    "/api/activity/summary",
+    "/api/trades?limit=30",
+    "/api/profile",
+    "/api/bots",
     "/api/discord/identity",
     "/api/partner-access",
     "/api/partner-access/verify",
@@ -53,7 +55,7 @@ test("refuses other paths and other hosts", () => {
     "/api/community-bots/installed-overview",
     "/api/broker-connections",
     "/api/activity/../broker-connections",
-    "/api/bots?action=delete",
+    "/api/activity?action=delete",
     "/api/activity?limit=100000",
     "/api/activity/%2e%2e/broker-connections",
     "/ingest/e",
@@ -73,7 +75,7 @@ test("a refused path is never requested", async () => {
 
 test("requests are GETs that do not follow redirects off the allowlist", async () => {
   const { requests, fetchImpl } = recordingFetch();
-  await getFromRelayDesk("/api/bots", { token: TOKEN, fetchImpl });
+  await getFromRelayDesk(NEWEST, { token: TOKEN, fetchImpl });
   assertAllAllowed(requests);
   assert.equal(requests[0].init.redirect, "manual");
 });
@@ -90,23 +92,23 @@ test("one endpoint that never answers does not lose the others", async (t) => {
   const keepAlive = setTimeout(() => {}, 5_000);
   t.after(() => clearTimeout(keepAlive));
   const fetchImpl = async (url, { signal }) =>
-    url.pathname === "/api/bots"
+    url.href.endsWith(NEWEST)
       ? new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)))
       : Response.json({ ok: true });
-  const endpoints = await captureEndpoints(["/api/bots", "/api/profile"], { token: TOKEN, fetchImpl, timeoutMs: 20 });
-  assert.match(endpoints["/api/bots"].error, /timeout/);
-  assert.equal(endpoints["/api/profile"].status, 200);
+  const endpoints = await captureEndpoints([NEWEST, OLDER], { token: TOKEN, fetchImpl, timeoutMs: 20 });
+  assert.match(endpoints[NEWEST].error, /timeout/);
+  assert.equal(endpoints[OLDER].status, 200);
 });
 
 test("the token never reaches the results, even when a response or error repeats it", async () => {
   const replies = {
-    "/api/bots": () => new Response(`bad header authorization: Bearer ${TOKEN}`, { status: 400 }),
-    "/api/profile": () => Response.json({ note: `you sent ${TOKEN}` }),
-    "/api/activity": () => Promise.reject(new TypeError(`"Bearer ${TOKEN}" is an invalid header value.`)),
+    [NEWEST]: () => new Response(`bad header authorization: Bearer ${TOKEN}`, { status: 400 }),
+    [OLDER]: () => Response.json({ note: `you sent ${TOKEN}` }),
+    [OLDEST]: () => Promise.reject(new TypeError(`"Bearer ${TOKEN}" is an invalid header value.`)),
   };
   const endpoints = await captureEndpoints(Object.keys(replies), {
     token: TOKEN,
-    fetchImpl: async (url) => replies[url.pathname](),
+    fetchImpl: async (url) => replies[url.pathname + url.search](),
   });
   assert.doesNotMatch(JSON.stringify(endpoints), /invented-token/);
 });
@@ -115,14 +117,14 @@ test("a token repeated in a header, encoded or cut short is removed too", async 
   const [header, payload, signature] = ["eyJhbGciOiJub25lIn0", "eyJzdWIiOiJpbnZlbnRlZCBwZXJzb24ifQ", "invented-signature-value"];
   const token = [header, payload, signature].join(".");
   const replies = {
-    "/api/bots": () => new Response("{}", { headers: { "content-type": `text/plain; t=${token}` } }),
-    "/api/profile": () => new Response(`next=${token.replaceAll(".", "%252E")}`),
-    "/api/activity": () => new Response(`next=${header}%252E${payload.slice(0, 20)}…`),
+    [NEWEST]: () => new Response("{}", { headers: { "content-type": `text/plain; t=${token}` } }),
+    [OLDER]: () => new Response(`next=${token.replaceAll(".", "%252E")}`),
+    [OLDEST]: () => new Response(`next=${header}%252E${payload.slice(0, 20)}…`),
   };
-  const endpoints = await captureEndpoints(Object.keys(replies), { token, fetchImpl: async (url) => replies[url.pathname]() });
+  const endpoints = await captureEndpoints(Object.keys(replies), { token, fetchImpl: async (url) => replies[url.pathname + url.search]() });
   const saved = JSON.stringify(endpoints);
   for (const secret of [payload.slice(0, 20), signature]) assert.ok(!saved.includes(secret), `${secret} left in ${saved}`);
-  assert.match(endpoints["/api/bots"].headers["content-type"], /^text\/plain/);
+  assert.match(endpoints[NEWEST].headers["content-type"], /^text\/plain/);
 });
 
 test("a badly pasted token is not printed", () => {

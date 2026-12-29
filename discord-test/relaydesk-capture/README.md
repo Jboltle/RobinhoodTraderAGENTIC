@@ -40,7 +40,7 @@ node intercept.mjs
 Sign in in the opened Chrome window, visit **Bots**, **Signals**, and **Activity**. When a callout hits (or you load history), press **Ctrl+C**. Inspect `out/relaydesk-capture-*.json`:
 
 - `websocket_in` — real-time `signalEvents` pushes (likely the fastest path)
-- `response` with `/api/activity`, `/api/bots`, `/api/trades`, `/api/signals/...`
+- `response` with `/api/activity`, `/api/bots`, `/api/trades`, `/api/strategies/...`
 
 ## Option C — Chrome DevTools (no install)
 
@@ -60,13 +60,16 @@ reverse-api-engineer agent -p "List every API and WebSocket message used on the 
 
 ## What to look for in the capture
 
+The page requests these itself. Our scripts request only `/api/activity`.
+
 | Pattern | Meaning |
 |---------|---------|
 | `GET /api/bots` | Bot list + config |
 | `GET /api/activity` or `/api/activity/summary` | Inbox-style alert stream |
 | `GET /api/trades` | Fills tied to signals |
 | WebSocket + `signalEvents` | Live alert fan-out |
-| `/api/signals/{id}/history` | Per-signal alert history |
+| `GET /api/strategies/{id}/history-summary` | Alert and trade counts for one feed |
+| `GET /api/strategies/{id}/story` | One feed's own page, with its recent alerts |
 
 ## What is redacted
 

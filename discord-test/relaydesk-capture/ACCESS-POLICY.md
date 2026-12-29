@@ -9,16 +9,25 @@ It covers capture scripts, workers and code review, whichever repository they li
 | Call | Purpose |
 |------|---------|
 | `POST https://securetoken.googleapis.com/v1/token` | Refresh the Firebase ID token. This goes to Google and is the only `POST`. |
-| `GET /api/activity`, with or without `?cursor=…` | Main signal stream, the same as the Activity tab |
-| `GET /api/activity/summary` | Aggregates for dashboard KPIs |
-| `GET /api/trades?limit=N` | Corroboration and fill display |
-| `GET /api/profile`, `GET /api/bots` | Research or UI parity only; not needed for trading ingest |
-| `GET /api/signals/{id}/history` | Research only. This path was inferred, and no response has been observed yet. |
-| WebSocket at `wss://app.relaydesk.io`, on the default port only | Sign in with `signalEvents: true`, then read signal messages such as `signal_received`, as an open tab does |
+| `GET /api/activity`, with or without `?cursor=…` | Main signal stream, the same as the Activity tab. It is the ingest worker's only HTTP request to RelayDesk. |
+| WebSocket at `wss://app.relaydesk.io`, on the default port only | Sign in with `signalEvents: true`, then read signal messages such as `signal_received`, as an open tab does. The worker uses them as a reason to read `/api/activity`. |
+
+These are the ingest worker's reads (`server/src/relaydesk/`). Any other path needs the owner's approval first.
 
 **Cadence:** poll `GET /api/activity` no more than once every 30 seconds.
 
 **Storage:** a worker keeps the full raw payload on insert, validates it with a schema and alerts when the shape changes.
+
+## One-time reads, done
+
+The owner approved one read of each on 2026-12-29, for research into Caller metrics. All four are done and answered 200. Reading any of them again needs a new approval, so `access-policy.mjs` refuses them.
+
+| Call | What it returned |
+|------|------------------|
+| `GET /api/strategies` | The list of feeds |
+| `GET /api/strategies/{id}/history-summary` | Alert and trade counts for one feed |
+| `GET /api/strategies/{id}/story` | One feed's own page, with its recent alerts |
+| `GET /api/community-bots/catalog` | The first page of the shared-bot library |
 
 ## What we forbid
 
@@ -26,7 +35,7 @@ It covers capture scripts, workers and code review, whichever repository they li
 |------------------|-----|
 | Any `POST`, `PATCH` or `DELETE` on bots, broker connections, partner access, community-bot installs or trade actions | Changes RelayDesk-side automation or account state |
 | Clicking "enable bot", "connect broker" or "install community bot" while capturing | Same |
-| Any `GET` not listed above, such as Discord identity, partner access or broker connections | Returns personal or broker data we do not need |
+| Any `GET` not listed under "What we allow", such as bots, trades, profile, Discord identity, partner access or broker connections | Not approved, and some return personal or broker data we do not need |
 | `/ingest/*` | RelayDesk's own product analytics |
 | Re-streaming partner signals to third parties | Licensing risk |
 
