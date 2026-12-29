@@ -20,8 +20,8 @@ import { fileURLToPath } from "node:url";
 
 import { ensureAccessToken, getAccessToken, hasRefreshCredentials, refreshIdToken } from "./firebase-auth.mjs";
 
-function loadDotEnv(dir) {
-  const path = join(dir, ".env");
+function loadDotEnv(dir, fileName = ".env") {
+  const path = join(dir, fileName);
   if (!existsSync(path)) return;
   for (const line of readFileSync(path, "utf8").split("\n")) {
     const trimmed = line.trim();
@@ -38,7 +38,8 @@ function loadDotEnv(dir) {
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-loadDotEnv(__dirname);
+loadDotEnv(__dirname, ".env");
+loadDotEnv(__dirname, "secrets.env");
 const BASE = "https://app.relaydesk.io";
 
 const REST_PATHS = [

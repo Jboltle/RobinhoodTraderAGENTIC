@@ -10,8 +10,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-function loadDotEnv(dir) {
-  const path = join(dir, ".env");
+function loadDotEnv(dir, fileName = ".env") {
+  const path = join(dir, fileName);
   if (!existsSync(path)) return;
   for (const line of readFileSync(path, "utf8").split("\n")) {
     const trimmed = line.trim();
@@ -27,18 +27,36 @@ function loadDotEnv(dir) {
   }
 }
 
-loadDotEnv(dirname(fileURLToPath(import.meta.url)));
+/** Public client key from RelayDesk's web bundle (`main-*.js`); not a server secret. */
+const RELAYDESK_PUBLIC_FIREBASE_API_KEY = "AIzaSyAUsPwxLX7no5JZRPSZNa99NzsnjIjayD8";
 
-let cachedIdToken = process.env.RELAYDESK_BEARER?.trim() || "";
-let cachedRefresh = process.env.RELAYDESK_FIREBASE_REFRESH_TOKEN?.trim() || "";
-const apiKey = process.env.RELAYDESK_FIREBASE_API_KEY?.trim() || "";
+const envDir = dirname(fileURLToPath(import.meta.url));
+
+let cachedIdToken = "";
+let cachedRefresh = "";
+
+function firebaseApiKey() {
+  return process.env.RELAYDESK_FIREBASE_API_KEY?.trim() || RELAYDESK_PUBLIC_FIREBASE_API_KEY;
+}
+
+function syncCredentialsFromEnv() {
+  loadDotEnv(envDir, ".env");
+  loadDotEnv(envDir, "secrets.env");
+  if (process.env.RELAYDESK_BEARER?.trim()) cachedIdToken = process.env.RELAYDESK_BEARER.trim();
+  if (process.env.RELAYDESK_FIREBASE_REFRESH_TOKEN?.trim()) {
+    cachedRefresh = process.env.RELAYDESK_FIREBASE_REFRESH_TOKEN.trim();
+  }
+}
+
+syncCredentialsFromEnv();
 
 export function getAccessToken() {
   return cachedIdToken;
 }
 
 export function hasRefreshCredentials() {
-  return Boolean(apiKey && cachedRefresh);
+  syncCredentialsFromEnv();
+  return Boolean(firebaseApiKey() && cachedRefresh);
 }
 
 function jwtExpiresAtMs(idToken) {
@@ -61,11 +79,13 @@ export function shouldRefreshProactively() {
 }
 
 export async function refreshIdToken(reason = "scheduled") {
-  if (!apiKey || !cachedRefresh) {
-    throw new Error("RELAYDESK_FIREBASE_API_KEY and RELAYDESK_FIREBASE_REFRESH_TOKEN required to refresh");
+  syncCredentialsFromEnv();
+  const key = firebaseApiKey();
+  if (!key || !cachedRefresh) {
+    throw new Error("RELAYDESK_FIREBASE_REFRESH_TOKEN in .env required to refresh (API key uses RelayDesk public client key)");
   }
 
-  const url = `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`;
+  const url = `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(key)}`;
   const body = new URLSearchParams({
     grant_type: "refresh_token",
     refresh_token: cachedRefresh,
@@ -98,9 +118,19 @@ export async function refreshIdToken(reason = "scheduled") {
   return cachedIdToken;
 }
 
+function isAccessTokenExpired() {
+  const exp = jwtExpiresAtMs(cachedIdToken);
+  return Boolean(cachedIdToken && exp && Date.now() >= exp);
+}
+
 export async function ensureAccessToken({ force = false } = {}) {
-  if (force || shouldRefreshProactively() || !cachedIdToken) {
-    if (hasRefreshCredentials()) await refreshIdToken(force ? "force" : "proactive");
+  syncCredentialsFromEnv();
+  const needs =
+    force || !cachedIdToken || isAccessTokenExpired() || shouldRefreshProactively();
+  if (needs && hasRefreshCredentials()) {
+    await refreshIdToken(
+      force ? "force" : isAccessTokenExpired() ? "expired" : "proactive",
+    );
   }
   return cachedIdToken;
 }

@@ -6,7 +6,12 @@ Goal: see **what RelayDesk sends to the browser** when community callouts arrive
 
 ```bash
 cd discord-test/relaydesk-capture
-export RELAYDESK_BEARER='eyJ...'   # or copy .env.example → .env
+Copy `.env.example` → `.env`. For long RTH capture, add **`RELAYDESK_FIREBASE_REFRESH_TOKEN`** (Apps secrets do not feed this shell script). API key is optional — we default to RelayDesk’s public Firebase client key.
+
+```bash
+RELAYDESK_FIREBASE_REFRESH_TOKEN=...
+RELAYDESK_BEARER=eyJ...   # optional; refresh mints a new one
+```
 npm run capture                      # one-shot JSON under out/
 npm run capture:listen               # poll /api/activity every 30s for 2 min
 npm run capture:listen:rth           # same poll for 4h (sparse ~30m callouts)
