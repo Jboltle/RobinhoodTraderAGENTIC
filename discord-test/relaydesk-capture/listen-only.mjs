@@ -39,6 +39,12 @@ const OUTPUT_DIR = join(dirname(fileURLToPath(import.meta.url)), "out");
 const FETCH_WAITS_MS = [0, 1_000, 2_000];
 const RECENT_ENTRY_MS = 5 * 60_000;
 const TOKEN_WAIT_MS = 1_000;
+/** Kept between any two requests to Activity, extra pages included. Signals this close together share a read. */
+const MIN_READ_GAP_MS = 1_000;
+/** Requests to Activity in one session, across restarts. The closing read has its own share. */
+const MAX_READS = { day: 300, closing: 150 };
+const READ_KIND = { day: "day_read", closing: "closing_read" };
+const FAILED_READ_KINDS = ["http_error", "request_failed", "unrecognized_body"];
 
 const HISTORY_PAGE_GAP_MS = 1_000;
 /** Four times the busiest 24 hours seen, at 25 items a page. */
@@ -48,6 +54,7 @@ const HISTORY_GIVE_UP_MS = 60 * 60_000;
 const CLOCK_CHECK_MS = 5_000;
 
 const HEALTHY_SILENCE_MS = 90_000;
+const STILL_RUNNING_EVERY_MS = 30_000;
 const CHECK_TIMEOUT_MS = 45_000;
 const CHECK_PING_MS = 2_000;
 
@@ -84,14 +91,46 @@ async function waitUntil(time, signal) {
   }
 }
 
+/**
+ * Limits and spaces every request to Activity. Each one is written to the session
+ * file before it is sent, so a restart cannot start the count again.
+ */
+function createReadBudget(records, { limits, minGapMs, note }) {
+  const countOf = (kind) => records.filter((record) => record.kind === kind).length;
+  const used = { day: countOf(READ_KIND.day), closing: countOf(READ_KIND.closing) };
+  let lastReadAt = Date.parse(records.findLast(({ kind }) => Object.values(READ_KIND).includes(kind))?.at ?? 0);
+  let phase = "day";
+  const isSpent = () => used[phase] >= limits[phase];
+  return {
+    isSpent,
+    startClosing: () => (phase = "closing"),
+    async take(signal) {
+      const waitMs = lastReadAt + minGapMs - Date.now();
+      if (waitMs > 0) await pause(waitMs, signal);
+      signal.throwIfAborted();
+      if (isSpent()) throw new Error(`the ${phase} limit of ${limits[phase]} Activity requests is used up`);
+      used[phase] += 1;
+      lastReadAt = Date.now();
+      note(READ_KIND[phase]);
+    },
+  };
+}
+
+async function noteStillRunning(recorder, signal) {
+  while (!signal.aborted) {
+    recorder.transport("listener", "still_running", {}, { isRoutine: true });
+    await pause(STILL_RUNNING_EVERY_MS, signal);
+  }
+}
+
 // --- Fetching when told to ---------------------------------------------------
 
 /**
  * Reads Activity only when asked. Requests that are due together share one read,
  * so several bots reporting one callout cost no more than one of them.
  */
-function createFetcher(ctx, poller, fetchWaitsMs) {
-  const { recorder, restBearer, signal, tokenRecheckMs } = ctx;
+function createFetcher(ctx, poller, { fetchWaitsMs, minReadGapMs }) {
+  const { recorder, restBearer, readBudget, signal, tokenRecheckMs } = ctx;
   let waiting = [];
   let recentEntries = [];
   let quietUntil = 0;
@@ -136,7 +175,7 @@ function createFetcher(ctx, poller, fetchWaitsMs) {
     },
 
     async run() {
-      while (!signal.aborted) {
+      while (!signal.aborted && !readBudget.isSpent()) {
         wake = new AbortController();
         const nextAt = Math.max(quietUntil, Math.min(...waiting.map((request) => request.dueAt)));
         if (nextAt > Date.now()) {
@@ -152,10 +191,14 @@ function createFetcher(ctx, poller, fetchWaitsMs) {
         const read = await readActivity(token);
         if (signal.aborted) return;
         remember(read.items);
-        quietUntil = Date.now() + read.waitMs;
+        quietUntil = Date.now() + Math.max(read.waitMs, minReadGapMs);
         const isDone = new Set(due.filter((request) => !settle(request, read)));
         waiting = waiting.filter((request) => !isDone.has(request));
       }
+      if (signal.aborted) return;
+      recorder.transport("rest", "read_limit_reached");
+      // Signals are still saved, so the session goes on without reads.
+      await waitUntil(Infinity, signal);
     },
   };
 }
@@ -164,8 +207,9 @@ function createFetcher(ctx, poller, fetchWaitsMs) {
 
 /** One pass through the day, newest first. A page that fails is asked for again, not the whole day. */
 async function readHistory(ctx, { from, pageGapMs, retryMs, giveUpMs }) {
-  const { recorder, restBearer, signal } = ctx;
+  const { recorder, restBearer, readBudget, signal } = ctx;
   recorder.transport("rest", "history_read_started");
+  readBudget.startClosing();
   let deadline = Date.now() + giveUpMs;
   let waitMs = retryMs.min;
   let cursor = null;
@@ -186,7 +230,8 @@ async function readHistory(ctx, { from, pageGapMs, retryMs, giveUpMs }) {
     }
   };
 
-  while (!signal.aborted && !isComplete && pages < MAX_HISTORY_PAGES && Date.now() < deadline) {
+  const mayContinue = () => !readBudget.isSpent() && pages < MAX_HISTORY_PAGES && Date.now() < deadline;
+  while (!signal.aborted && !isComplete && mayContinue()) {
     const page = await readPage();
     if (!page.items) {
       if (page.isDeadCursor) cursor = null;
@@ -210,12 +255,12 @@ async function readHistory(ctx, { from, pageGapMs, retryMs, giveUpMs }) {
 
 // --- The session -------------------------------------------------------------
 
-async function listen(ctx, { until, fetchWaitsMs }) {
+async function listen(ctx, { until, ...fetching }) {
   const session = new AbortController();
   const signal = AbortSignal.any([ctx.signal, session.signal]);
   const socketHooks = {};
   const listening = { ...ctx, signal, socketHooks };
-  const fetcher = createFetcher(listening, createActivityPoller(listening), fetchWaitsMs);
+  const fetcher = createFetcher(listening, createActivityPoller(listening), fetching);
 
   let logins = 0;
   socketHooks.onReady = () => {
@@ -249,6 +294,8 @@ export async function runListenOnly({
   outputDir = OUTPUT_DIR,
   login: loginOptions = {},
   fetchWaitsMs = FETCH_WAITS_MS,
+  minReadGapMs = MIN_READ_GAP_MS,
+  maxReads = MAX_READS,
   history = {},
   log = console.log,
   signal,
@@ -273,6 +320,11 @@ export async function runListenOnly({
     fileName: () => fileName,
     readCandidates: login.candidates,
     onTokenRefused: login.onRefused,
+    readBudget: createReadBudget(readRecords(path), {
+      limits: maxReads,
+      minGapMs: minReadGapMs,
+      note: (kind) => recorder.transport("rest", kind, {}, { isRoutine: true }),
+    }),
     startedAt: from,
     log,
     signal,
@@ -281,11 +333,12 @@ export async function runListenOnly({
   recorder.transport("listener", "started", { commit, mode: "listen-only" });
 
   const loginEnd = new AbortController();
-  const loginLoop = login.keepFresh(AbortSignal.any([signal, loginEnd.signal]));
+  const helpersSignal = AbortSignal.any([signal, loginEnd.signal]);
+  const helpers = [login.keepFresh(helpersSignal), noteStillRunning(recorder, helpersSignal)];
   try {
     if (Date.now() < from) recorder.transport("listener", "waiting", { until: new Date(from).toISOString() });
     await waitUntil(from, signal);
-    if (!signal.aborted && Date.now() < until) await listen(ctx, { until, fetchWaitsMs });
+    if (!signal.aborted && Date.now() < until) await listen(ctx, { until, fetchWaitsMs, minReadGapMs });
     if (!signal.aborted) {
       await readHistory(ctx, {
         from,
@@ -297,7 +350,7 @@ export async function runListenOnly({
     }
   } finally {
     loginEnd.abort();
-    await loginLoop;
+    await Promise.all(helpers);
   }
 
   if (signal.aborted) {
@@ -382,7 +435,10 @@ export async function runCheck({
       isOptional: true,
       note: "the session will reconnect at each renewal instead, which leaves short gaps",
     },
-    { name: `Activity can be read (${activity?.items?.length ?? 0} items)`, isOk: Boolean(activity?.items) },
+    {
+      name: `Activity is switched on and can be read (${activity?.items?.length ?? 0} items)`,
+      isOk: Boolean(activity?.items) && activity.facts.activityEnabled !== false,
+    },
     { name: "Results can be saved", isOk: recorder.failedWrites() === 0 },
   ];
 }
@@ -397,8 +453,8 @@ export function describeStatus(records, { from, until }, now = Date.now()) {
 
   const ending = last("report", "stopped", "started");
   if (ending?.kind === "report" || isHistoryComplete(records)) {
-    return { 
-      isOk: true,
+    return {
+      isOk: isHistoryComplete(records),
       lines: ["Finished.", "", formatReport(buildReport(records, { from, until }))],
     };
   }
@@ -412,6 +468,16 @@ export function describeStatus(records, { from, until }, now = Date.now()) {
   const loginLine = isLoginOk
     ? `Login valid for ${ageText(expiresAt - now)}, renewed ${count("login_renewed")} time(s)`
     : `PROBLEM: no valid login (${loginRecord?.problem ?? "never renewed"})`;
+  const lastSignOfLife = Date.parse(last("still_running")?.at ?? 0);
+  if (now - lastSignOfLife > HEALTHY_SILENCE_MS) {
+    return {
+      isOk: false,
+      lines: [
+        "PROBLEM: the listener is not running. If its tmux session is still there, it is waiting to restart.",
+        "If not, the start command carries on with the same day.",
+      ],
+    };
+  }
   if (now < from) return { isOk: isLoginOk, lines: [`Waiting to start in ${ageText(from - now)}.`, loginLine] };
   if (now >= until) return { isOk: isLoginOk, lines: ["Reading the day's history.", loginLine] };
 
@@ -420,12 +486,15 @@ export function describeStatus(records, { from, until }, now = Date.now()) {
   const isDown = Date.parse(last("closed")?.at ?? 0) > Date.parse(alive?.at ?? 0);
   const isSocketOk = !isDown && silentMs < HEALTHY_SILENCE_MS;
   const frames = records.filter((record) => record.record === "event" && record.source === "ws").length;
+  const isReadOk = !FAILED_READ_KINDS.includes(last("poll", ...FAILED_READ_KINDS)?.kind);
   return {
-    isOk: isLoginOk && isSocketOk,
+    isOk: isLoginOk && isSocketOk && isReadOk,
     lines: [
       isSocketOk ? `Listening. Last frame ${ageText(silentMs)} ago.` : "PROBLEM: the socket is not up.",
       loginLine,
-      `Signals heard: ${frames}. Activity reads: ${count("poll")}. Socket logins: ${count("authenticated")}. Starts: ${count("started")}.`,
+      ...(isReadOk ? [] : ["PROBLEM: the last read of Activity failed."]),
+      ...(last("read_limit_reached") ? ["NOTE: the day's reads are used up. Signals are still saved."] : []),
+      `Signals heard: ${frames}. Activity requests: ${count(READ_KIND.day)} of ${MAX_READS.day}. Socket logins: ${count("authenticated")}. Starts: ${count("started")}.`,
     ],
   };
 }

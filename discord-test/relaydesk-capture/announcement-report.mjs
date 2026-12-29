@@ -22,7 +22,7 @@ const EXIT_WORDING =
 
 const share = (part, whole) => (whole === 0 ? null : Math.round((part / whole) * 1000) / 10);
 const timeOf = (item) => eventTime(item)?.ms ?? null;
-const botsOf = (item) => (Array.isArray(item.bots) ? item.bots : []);
+const botsOf = (item) => (Array.isArray(item.bots) ? item.bots.filter(Boolean) : []);
 const listsBot = (item, botId) => botId != null && botsOf(item).some((bot) => bot.botId === botId);
 
 function delaySummary(delaysMs) {
@@ -135,6 +135,7 @@ function announcedShare(items) {
     judged: judged.length,
     announced,
     announcedPercent: share(announced, judged.length),
+    received: judged.filter((item) => item.frames.some((frame) => frame.raw.event === "signal_received")).length,
   };
 }
 
@@ -220,8 +221,6 @@ function describeFetches(records) {
 }
 
 const countKind = (records, kind) => records.filter((record) => record.kind === kind).length;
-const sumPages = (records, kind) =>
-  records.filter((record) => record.kind === kind).reduce((sum, record) => sum + record.pages, 0);
 
 export const isHistoryComplete = (records) =>
   records.some((record) => record.kind === "history_read" && record.isComplete);
@@ -262,10 +261,11 @@ export function buildReport(records, window) {
     signalFrames: { total: frames.length, matchedBy, unmatched: unmatched.length },
     fetches: describeFetches(records),
     activityRequests: {
-      duringTheDay: sumPages(records, "poll"),
-      closingRead: sumPages(records, "history_read"),
+      duringTheDay: countKind(records, "day_read"),
+      closingRead: countKind(records, "closing_read"),
       refused: countKind(records, "http_error"),
       failed: countKind(records, "request_failed"),
+      isDayLimitReached: countKind(records, "read_limit_reached") > 0,
     },
     socket: {
       ...describeSocket(records, window),
@@ -300,6 +300,7 @@ export function formatReport(report) {
     shareLine("Entries", entries.all),
     shareLine("  with a bot", entries.withBot),
     shareLine("    at least one bot active", entries.withActiveBot),
+    `    of those, with a signal_received frame: ${entries.withActiveBot.received} of ${entries.withActiveBot.judged}`,
     shareLine("    every bot inactive", entries.withInactiveBotsOnly),
     shareLine("  without a bot", entries.withoutBot),
     messageLine("Exits and trims, judged by wording", messages.exitsAndTrims),
@@ -314,6 +315,7 @@ export function formatReport(report) {
     `Socket up ${socket.upPercent}% of the session, longest gap ${socket.longestGapSeconds} s, ${report.starts} start(s)`,
     `Login renewals: ${report.login.renewals}, failed: ${report.login.failedRenewals}`,
     `Activity requests: ${requests.duringTheDay} during the day, ${requests.closingRead} after the close`,
+    requests.isDayLimitReached ? "The day's reads ran out, so later signals were saved without a read." : null,
   ]
     .filter((line) => line != null)
     .join("\n");

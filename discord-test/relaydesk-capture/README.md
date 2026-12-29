@@ -73,6 +73,12 @@ Measures how much of a day the socket announces by itself. It keeps the socket o
 - after a signal: at once, then about 1 and 3 seconds later if the callout has not appeared
 - after the session: once through the whole day, as the reference for the results
 
+A read normally takes one request. It takes up to five more when items were missed since the last one, and a failed read is tried again. Every request counts toward these limits, which hold across restarts because each one is noted in the session file:
+
+- at least 1 second between requests
+- 300 requests during the session. After that it only listens, and still saves every signal
+- 150 more for the read after the session
+
 ```bash
 node listen-only.mjs --live --check       # before the session: login, renewal, socket, one read
 tmux new-session -d -s relaydesk-listen-only \
@@ -82,8 +88,8 @@ tmux send-keys -t relaydesk-listen-only C-c   # stop early
 ```
 
 - **Login:** needs `RELAYDESK_FIREBASE_REFRESH_TOKEN` in `secrets.env` or `.env`. It gets a new login token from Google ten minutes before the old one expires, and sends it on the open socket. This changes nothing in the RelayDesk account.
-- **Restarts:** everything goes to one file per session, `out/relaydesk-listen-only-<start>.jsonl`. `run-listen-only.sh` starts the listener again after a crash. After a stop or a reboot, run the start command again with the same `--from` and `--until`. A finished session is not read again.
-- **`--status`** reads only that file. It exits with 0 when all is well and 2 when something needs attention.
+- **Restarts:** everything goes to one file per session, `out/relaydesk-listen-only-<start>.jsonl`. `run-listen-only.sh` starts the listener again after a crash, at most 10 times, waiting 5 seconds at first and up to 5 minutes later. After a stop or a reboot, run the start command again with the same `--from` and `--until`. A finished session is not read again.
+- **`--status`** reads only that file. It exits with 0 when all is well and 2 when something needs attention, such as a listener that has shown no sign of life for 90 seconds or a failed last read.
 - **Results** are printed at the end and saved as the `report` record. They hold counts, shares and delays, with no names, ids, tickers or message text. The rest of the file, and `out/listen-only-console.log`, hold Caller messages: do not commit or share them.
 
 How the results are worked out:

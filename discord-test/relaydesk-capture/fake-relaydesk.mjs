@@ -41,7 +41,7 @@ export async function startFakeRelayDesk({ onActivity, onAuth, onUpgrade, onRene
     const token = req.headers.authorization?.replace("Bearer ", "");
     // Editors and cloud VMs probe newly opened local ports; those are not the listener.
     if (!token) return res.writeHead(401).end();
-    const request = { method: req.method, path: url.pathname, cursor: url.searchParams.get("cursor"), token };
+    const request = { at: Date.now(), method: req.method, path: url.pathname, cursor: url.searchParams.get("cursor"), token };
     fake.requests.push(request);
     return reply(fake.onActivity(request));
   });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -88,6 +88,7 @@ async function startDay(t, { lengthMs = 600, pageSize = 25, tokenLifeMs = HOUR_M
         ...window, ...addresses, outputDir, login,
         tokenRecheckMs: 10,
         fetchWaitsMs: [0, 40, 40],
+        minReadGapMs: 0,
         history: { pageGapMs: 1, retryMs: { min: 5, max: 20 }, giveUpMs: 300 },
         socketTiming: { minReconnectMs: 10, maxReconnectMs: 40, pingMs: 20 },
         log: (line) => day.logs.push(line),
@@ -276,6 +277,135 @@ test("no token is written or shown", async (t) => {
   assert.ok(day.requests.every(({ method, path }) => method === "GET" && path === "/api/activity"));
 });
 
+// --- Limits ------------------------------------------------------------------
+
+test("signals share the day's limit on reads, and are still saved once it is used up", async (t) => {
+  const day = await startDay(t, { lengthMs: 500 });
+  const run = day.begin({ maxReads: { day: 6, closing: 5 } });
+  await ready(day);
+  let sent = 0;
+  const flood = setInterval(() => day.fake.push(frame(`b${(sent += 1)}`)), 10);
+  await waitFor(() => day.kind("read_limit_reached").length === 1, "the limit");
+  assert.equal(day.requests.length, 6);
+  const heardAtLimit = day.records().filter((record) => record.source === "ws" && record.record === "event").length;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  clearInterval(flood);
+  assert.equal(day.requests.length, 6);
+  const { isFinished, report } = await run.done;
+  assert.ok(report.signalFrames.total > heardAtLimit);
+  assert.equal(isFinished, true);
+  assert.equal(day.requests.length, 7);
+  assert.equal(report.isHistoryComplete, true);
+  assert.deepEqual(report.activityRequests, { duringTheDay: 6, closingRead: 1, refused: 0, failed: 0, isDayLimitReached: true });
+  assert.match(formatReport(report), /reads ran out/);
+});
+
+test("a restart carries on with the same count of reads", async (t) => {
+  const day = await startDay(t, { lengthMs: 1_500 });
+  const maxReads = { day: 5, closing: 5 };
+  const first = day.begin({ maxReads });
+  await ready(day);
+  day.fake.push(frame("b1"));
+  await waitFor(() => day.kind("fetch_done").length === 2, "three tries");
+  await first.stop();
+  assert.equal(day.requests.length, 4);
+  appendFileSync(day.path, '{"runId":"cut off');
+
+  const second = day.begin({ maxReads });
+  await waitFor(() => day.kind("read_limit_reached").length === 1, "the limit");
+  assert.equal(day.requests.length, 5);
+  await second.stop();
+
+  const { report } = await day.begin({ maxReads }).done;
+  assert.equal(report.starts, 3);
+  assert.equal(day.requests.length, 6, "the third start made only the closing read");
+  assert.equal(report.isHistoryComplete, true);
+});
+
+test("the read after the close has its own limit, which a restart does not reset", async (t) => {
+  const day = await startDay(t, { lengthMs: 200, onActivity: () => ({ status: 500 }) });
+  const maxReads = { day: 1, closing: 4 };
+  const history = { pageGapMs: 1, retryMs: { min: 5, max: 5 }, giveUpMs: 1_000 };
+  const { report } = await day.begin({ maxReads, history }).done;
+  assert.equal(day.requests.length, 5);
+  assert.equal(report.isHistoryComplete, false);
+  await day.begin({ maxReads, history }).done;
+  assert.equal(day.requests.length, 5);
+  assert.equal(describeStatus(day.records(), day.window).isOk, false);
+});
+
+test("every request keeps its distance from the last, extra pages and restarts included", async (t) => {
+  const minReadGapMs = 60;
+  const day = await startDay(t, { lengthMs: 1_200, pageSize: 2 });
+  const first = day.begin({ minReadGapMs });
+  await ready(day);
+  day.items = Array.from({ length: 7 }, (_, i) => message(i, Date.now() - i, "x"));
+  for (const bot of ["b1", "b2", "b3"]) {
+    day.fake.push(frame(bot));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  await waitFor(() => day.kind("fetch_done").length === 4, "all three to give up");
+  assert.ok(day.requests.some(({ cursor }) => cursor), "extra pages were read");
+  await first.stop();
+  await day.begin({ minReadGapMs }).done;
+  const gaps = day.requests.slice(1).map(({ at }, i) => at - day.requests[i].at);
+  const timerSlackMs = 10;
+  assert.ok(Math.min(...gaps) >= minReadGapMs - timerSlackMs, `gaps: ${gaps}`);
+});
+
+test("the newest items are saved before older pages are waited for", async (t) => {
+  const minReadGapMs = 150;
+  const day = await startDay(t, { lengthMs: 1_500, pageSize: 2 });
+  day.begin({ minReadGapMs });
+  await ready(day);
+  day.items = [entry(1, Date.now(), { bots: [["b1"]] }), ...Array.from({ length: 5 }, (_, i) => message(i, Date.now() - 1 - i, "x"))];
+  day.fake.push(frame("b1"));
+  const isSaved = (id) => day.records().some((record) => record.raw?.id === id);
+  await waitFor(() => isSaved("signal:1"), "the entry");
+  assert.equal(isSaved("source:4"), false);
+  await waitFor(() => isSaved("source:4"), "the older pages");
+});
+
+test("an empty bot in an item does not stop the session or its report", async (t) => {
+  const day = await startDay(t, { lengthMs: 400 });
+  const run = day.begin();
+  await ready(day);
+  day.items = [{ ...entry(1, Date.now(), { bots: [["b1"]] }), bots: [null, { botId: "b1", reasonCode: null }] }];
+  day.fake.push(frame("b1"));
+  const { report } = await run.done;
+  assert.equal(report.signalFrames.matchedBy.bot, 1);
+});
+
+/** Runs run-listen-only.sh with a listener that ends with `exitCode`, and returns its starts and waits. */
+function runRunner(t, exitCode) {
+  const dir = mkdtempSync(join(tmpdir(), "relaydesk-runner-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runner = join(dir, "run-listen-only.sh");
+  copyFileSync(fileURLToPath(new URL("./run-listen-only.sh", import.meta.url)), runner);
+  const calls = join(dir, "calls");
+  const stub = (name, body) => writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  stub("node", `echo "start $*" >> "${calls}"; exit ${exitCode}`);
+  stub("sleep", `echo "wait $1" >> "${calls}"`);
+  const { status } = spawnSync("bash", [runner, "--live"], { env: { PATH: `${dir}:${process.env.PATH}` }, timeout: 10_000 });
+  const lines = readFileSync(calls, "utf8").trim().split("\n");
+  return {
+    status,
+    starts: lines.filter((line) => line === "start listen-only.mjs --live").length,
+    waits: lines.filter((line) => line.startsWith("wait")).map((line) => Number(line.split(" ")[1])),
+  };
+}
+
+test("a listener that keeps crashing is restarted ten times, with growing waits", (t) => {
+  const { status, starts, waits } = runRunner(t, 1);
+  assert.equal(starts, 11);
+  assert.deepEqual(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300, 300]);
+  assert.equal(status, 2);
+});
+
+test("a listener that finished or needs a person is not restarted", (t) => {
+  for (const exitCode of [0, 2]) assert.deepEqual(runRunner(t, exitCode), { status: exitCode, starts: 1, waits: [] });
+});
+
 // --- Login -------------------------------------------------------------------
 
 test("a refresh token is read from any env file, and a login token pasted in its place is ignored", (t) => {
@@ -346,6 +476,11 @@ test("the check proves the login, its renewal, the socket and Activity with one 
   assert.equal(day.sockets.length, 1);
 });
 
+test("the check fails when Activity is switched off for the account", async (t) => {
+  const day = await startDay(t, { onActivity: () => ({ body: { activityEnabled: false, items: [] } }) });
+  assert.deepEqual(failures(await checkDay(day)), ["Activity is switched on and can be read (0 items)"]);
+});
+
 test("the check names what is wrong", async (t) => {
   const rejected = await startDay(t, { onRenew: () => ({ status: 400, body: { error: { message: "TOKEN_EXPIRED" } } }) });
   const names = failures(await checkDay(rejected));
@@ -367,6 +502,7 @@ test("the status tells listening from a dead socket, an expired login and a stop
     { runId: "a", kind: "login_renewed", at, expiresAt: iso(now + HOUR_MS) },
     { runId: "a", kind: "authenticated", source: "ws", at },
     { runId: "a", kind: "socket_alive", source: "ws", at, lastFrameAt: at },
+    { runId: "a", kind: "still_running", source: "listener", at },
   ];
   assert.equal(describeStatus([], window).isOk, false);
   assert.equal(describeStatus(records, window, now).isOk, true);
@@ -375,6 +511,44 @@ test("the status tells listening from a dead socket, an expired login and a stop
   assert.match(describeStatus([...records, { runId: "a", kind: "stopped", at }], window, now).lines[0], /Stopped early/);
   const expired = records.map((record) => (record.expiresAt ? { ...record, expiresAt: iso(now - 1) } : record));
   assert.match(describeStatus(expired, window, now).lines[1], /PROBLEM: no valid login/);
+});
+
+test("the status notices a listener that died while waiting or in the closing read", () => {
+  const now = Date.now();
+  const records = [
+    { kind: "started", at: iso(now) },
+    { kind: "login_renewed", at: iso(now), expiresAt: iso(now + HOUR_MS) },
+    { kind: "still_running", at: iso(now) },
+  ];
+  const waiting = { from: now + HOUR_MS, until: now + 2 * HOUR_MS };
+  const closing = { from: now - HOUR_MS, until: now - 1 };
+  for (const window of [waiting, closing]) {
+    assert.equal(describeStatus(records, window, now).isOk, true);
+    const later = describeStatus(records, window, now + 2 * MINUTE_MS);
+    assert.equal(later.isOk, false);
+    assert.match(later.lines[0], /PROBLEM: the listener is not running/);
+  }
+});
+
+test("the status reports failed reads until one works, and a used up limit", () => {
+  const now = Date.now();
+  const window = { from: now - HOUR_MS, until: now + HOUR_MS };
+  const at = iso(now);
+  const records = [
+    { kind: "started", at },
+    { kind: "login_renewed", at, expiresAt: iso(now + HOUR_MS) },
+    { kind: "still_running", at },
+    { kind: "authenticated", source: "ws", at },
+  ];
+  for (const kind of ["http_error", "request_failed", "unrecognized_body"]) {
+    const failed = describeStatus([...records, { kind: "poll", at }, { kind, at }], window, now);
+    assert.equal(failed.isOk, false);
+    assert.match(failed.lines.join(), /last read of Activity failed/);
+    assert.equal(describeStatus([...records, { kind, at }, { kind: "poll", at }], window, now).isOk, true);
+  }
+  const limited = describeStatus([...records, { kind: "day_read", at }, { kind: "read_limit_reached", at }], window, now);
+  assert.equal(limited.isOk, true);
+  assert.match(limited.lines.join(), /reads are used up.*Activity requests: 1 of 300/);
 });
 
 test("the command refuses to run without --live, a refresh token or a time zone", () => {
@@ -421,10 +595,22 @@ test("the report splits entries by bot, and gives shares and delays", () => {
   assert.equal(withActiveBot.announcedPercent, 100);
   assert.equal(withInactiveBotsOnly.announcedPercent, 0);
   assert.equal(withoutBot.announcedPercent, 0);
+  assert.equal(withActiveBot.received, 1);
   assert.deepEqual(report.botResults.bot_inactive, { withFrame: 0, withoutFrame: 2 });
   assert.equal(report.delaysInSeconds.announcementAfterCallout.median, 0.2);
   assert.equal(report.delaysInSeconds.detailsAfterAnnouncement.median, 1);
   assert.equal(report.silentItems.seenOnlyAfterTheClose, 2);
+});
+
+test("an entry whose bots only rejected it is not counted as received", () => {
+  const records = [
+    ...upAllDay,
+    heard(noon + 200, "b1", { event: "signal_rejected" }),
+    rest(entry(1, noon, { bots: [["b1", "entry_window_closed"]] }), noon + 1_000),
+    ...finished,
+  ];
+  const { withActiveBot } = buildReport(records, DAY).entries;
+  assert.deepEqual([withActiveBot.announced, withActiveBot.received], [1, 0]);
 });
 
 test("callouts made while the socket was down do not count against it", () => {

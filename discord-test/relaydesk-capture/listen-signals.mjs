@@ -647,7 +647,8 @@ function parseJson(text) {
   }
 }
 
-export async function fetchActivityPage({ baseUrl, restBearer, recorder }, { token, cursor, signal }) {
+export async function fetchActivityPage({ baseUrl, restBearer, recorder, readBudget }, { token, cursor, signal }) {
+  await readBudget?.take(signal);
   const url = new URL(ACTIVITY_PATH, baseUrl);
   if (cursor) url.searchParams.set("cursor", cursor);
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -788,9 +789,11 @@ export function createActivityPoller(ctx) {
       const head = await fetchActivityPage(ctx, request);
       if (!head.items) return { items: [], isComplete: false, waitMs: head.waitMs };
 
+      // Saved before older pages are read, which would make the newest items look late.
+      for (const item of head.items) record(item);
       const hadGap = reader.openGapCount() > 0;
       const read = await reader.readDown(head, request);
-      for (const item of read.items) record(item);
+      for (const item of read.items.slice(head.items.length)) record(item);
       recorder.endPoll();
 
       lastPollAt = pollStartedAt;
@@ -1025,6 +1028,7 @@ export function createContext({
   socketTiming = {},
   socketHooks = {},
   startedAt = Date.now(),
+  readBudget = null,
   pretty = false,
   log = console.log,
   signal,
@@ -1040,6 +1044,7 @@ export function createContext({
     signal,
     startedAt,
     socketHooks,
+    readBudget,
     recorder: createRecorder({ outputDir, fileName, pretty, log, runId: randomUUID(), maxUpdatesPerItem }),
     availability: createAvailability(settleMs),
     restBearer: createBearerSource(readCandidates, bearerOptions),
