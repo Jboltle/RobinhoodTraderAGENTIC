@@ -454,6 +454,7 @@ describe('a request that changes something, from a page that names no account', 
     { name: 'approve', method: 'POST', url: '/api/trades/msg-pending/approve', body: {} },
     { name: 'reject', method: 'POST', url: '/api/trades/msg-pending/reject', body: {} },
     { name: 'settings save', method: 'PUT', url: '/api/settings', body: { maxTradesPerDay: 1 } },
+    { name: 'following save', method: 'PUT', url: '/api/settings/following', body: { followedCallerIds: [] } },
     { name: 'disconnect', method: 'POST', url: '/api/broker/disconnect', body: {} },
   ] as const;
 

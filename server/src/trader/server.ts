@@ -15,7 +15,8 @@ import { z } from 'zod';
 
 import { createLogger } from '../shared/logger.js';
 import {
-  TradeSettingsSchema,
+  FollowingSaveSchema,
+  SettingsSaveSchema,
   type AssetType,
   type Decision,
   type ExecutionMode,
@@ -377,7 +378,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   // ---- Feed --------------------------------------------------------------------
 
-  // The selected account's trade outcomes, newest-first.
+  // The selected account's trade outcomes, newest-first. `limit` never drops
+  // one still waiting for approval.
   fastify.get('/api/decisions', async (request, reply) => {
     const account = requireAccount(request);
     const limitRaw = (request.query as { limit?: string }).limit;
@@ -385,7 +387,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (!Number.isInteger(limit) || limit < 1) {
       return reply.status(400).send({ error: 'limit must be a positive integer' });
     }
-    return reply.send({ decisions: await deps.db.listDecisions(account.id, limit) });
+    return reply.send({ decisions: await deps.db.listDecisionsToShow(account.id, limit) });
   });
 
   // Every callout the pipeline has seen, each carrying THIS account's outcome.
@@ -549,11 +551,24 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const account = requireAccount(request);
     // strict(): a typo'd key ("maxTradesperDay") must 400, not be silently
     // stripped and leave the user thinking they raised a limit they didn't.
-    const parsed = TradeSettingsSchema.strict().safeParse(request.body);
+    const parsed = SettingsSaveSchema.strict().safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'invalid settings', detail: parsed.error.message });
     }
     return reply.send({ settings: await deps.db.saveSettings(account.id, parsed.data) });
+  });
+
+  // Following alone, so choosing Callers never writes back settings that were
+  // changed elsewhere since the page read them.
+  fastify.put('/api/settings/following', async (request, reply) => {
+    const account = requireAccount(request);
+    const parsed = FollowingSaveSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'body must be { followedCallerIds: string[] | null }' });
+    }
+    return reply.send({
+      settings: await deps.db.saveFollowing(account.id, parsed.data.followedCallerIds),
+    });
   });
 
   // ---- Portfolio ------------------------------------------------------------------
@@ -627,7 +642,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
     const pushDecisions = (): void => {
       void deps.db
-        .listDecisions(accountId, DEFAULT_DECISIONS_LIMIT)
+        .listDecisionsToShow(accountId, DEFAULT_DECISIONS_LIMIT)
         .then((decisions) => send('decisions', decisions))
         .catch((err: unknown) =>
           log.warn('could not push decisions frame', { error: (err as Error).message })

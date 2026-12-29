@@ -465,7 +465,7 @@ cd server && SUPABASE_DB_URL=postgresql://postgres@127.0.0.1:54342/staging TRADE
 
 ## Risk controls
 
-Per user, not per environment. Each user owns one row in `settings`, edited from the dashboard's Settings page; the defaults below live in `TradeSettingsSchema` ([`server/src/shared/types.ts`](server/src/shared/types.ts)) and are the only source. There is no env or file layer behind them.
+Per user, not per environment. Each user owns one row in `settings`, edited from the dashboard's Settings page (whom it follows can also be changed on the Callers page, so a settings save that leaves the followed list out keeps it); the defaults below live in `TradeSettingsSchema` ([`server/src/shared/types.ts`](server/src/shared/types.ts)) and are the only source. There is no env or file layer behind them.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |

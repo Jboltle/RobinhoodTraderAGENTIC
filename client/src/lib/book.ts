@@ -47,6 +47,18 @@ const bucket = (positions: readonly TrackedPosition[]): PnlBucket => ({
 /** "Whose book": everyone, the Callers this account follows, or one Caller. */
 export type CallerSelection = 'all' | 'following' | { authorId: string }
 
+const CALLER_KEY_PREFIX = 'caller:'
+
+/** A selection as one string, for a <select> value or a URL. */
+export const callerSelectionKey = (selection: CallerSelection): string =>
+  typeof selection === 'string' ? selection : `${CALLER_KEY_PREFIX}${selection.authorId}`
+
+/** Anything unrecognised reads as Following, the view that shows the least. */
+export function callerSelectionFromKey(key: string): CallerSelection {
+  if (key.startsWith(CALLER_KEY_PREFIX)) return { authorId: key.slice(CALLER_KEY_PREFIX.length) }
+  return key === 'all' ? 'all' : 'following'
+}
+
 export function filterByCaller<T extends { authorId: string }>(
   positions: readonly T[],
   selection: CallerSelection,

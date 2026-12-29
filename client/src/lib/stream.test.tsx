@@ -2,7 +2,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, renderHook, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
-import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { useTraderStream } from './stream'
 
@@ -141,4 +141,44 @@ test('rerendering with the same account keeps the stream open', async () => {
 
   expect(opened[0].signal.aborted).toBe(false)
   expect(opened).toHaveLength(1)
+})
+
+describe('an outage', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+  const PAST_NOTICE_MS = 6_000
+  const isDown = (queryClient: QueryClient) => queryClient.getQueryData(['live-updates-down'])
+
+  test.each([
+    ['is refused', async () => new Response('no', { status: 502 })],
+    ['never answers', () => new Promise<Response>(() => {})],
+  ])('a stream that %s is reported down, and up again once decisions arrive', async (_, answer) => {
+    const working = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation(answer)
+    const { queryClient, rerender } = renderStream({ enabled: true, viewedAccountId: 'a' })
+    expect(isDown(queryClient)).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(PAST_NOTICE_MS)
+    expect(isDown(queryClient)).toBe(true)
+
+    vi.mocked(fetch).mockImplementation(working)
+    rerender({ enabled: true, viewedAccountId: 'b' })
+    await vi.advanceTimersByTimeAsync(PAST_NOTICE_MS)
+    opened.at(-1)!.push(decisionsFrame([]))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(isDown(queryClient)).toBe(false)
+    await vi.advanceTimersByTimeAsync(PAST_NOTICE_MS)
+    expect(isDown(queryClient)).toBe(false)
+  })
+
+  test('what the stream sent outlives a long visit to a page that does not read it', async () => {
+    const { queryClient } = renderStream({ enabled: true, viewedAccountId: 'a' })
+    await vi.advanceTimersByTimeAsync(0)
+    opened[0].push(decisionsFrame([{ messageId: 'waiting' }]))
+    await vi.advanceTimersByTimeAsync(60 * 60_000)
+    expect(queryClient.getQueryData(['decisions'])).toEqual([{ messageId: 'waiting' }])
+  })
 })

@@ -28,6 +28,7 @@ import type {
   SubmittedOrder,
 } from '../lib/api'
 import { callerPrice, priceGapPct } from '../lib/callerPrice'
+import { DEAD_ORDER_STATES } from '../lib/decisions'
 import { resolveTradeCaller, type TradeCallerFace } from '../lib/following'
 
 /** Decision kinds that belong in the trades table at all. */
@@ -122,9 +123,6 @@ export const SHORT_TIME: Intl.DateTimeFormatOptions = {
   minute: '2-digit',
 }
 
-/** Broker states after which an order will never change again. */
-const DEAD_ORDER_STATES = new Set(['cancelled', 'canceled', 'rejected', 'failed', 'expired'])
-
 export interface OrderStateLabel {
   text: string
   tone: 'gain' | 'loss' | 'muted'
@@ -153,14 +151,14 @@ export function orderStateLabel(order: SubmittedOrder | null): OrderStateLabel {
   return { text: 'working', tone: 'muted' }
 }
 
-const TONE_CLASS: Record<OrderStateLabel['tone'], string> = {
+export const TONE_CLASS: Record<OrderStateLabel['tone'], string> = {
   gain: 'bg-gain/10 text-gain',
   loss: 'bg-loss/10 text-loss',
   muted: 'bg-ink-700 text-ink-400',
 }
 
 /** "AAPL $150 call 9/26" for options, plain ticker for equities. */
-function contractText(decision: Decision): string {
+export function contractText(decision: Decision): string {
   const ticker = decision.order?.symbol ?? decision.ticker
   if (!ticker) return '—'
   const option = decision.order?.option
@@ -584,7 +582,7 @@ function matchPosition(
   })
 }
 
-function CallerCell({ caller }: { caller: TradeCallerFace | null }) {
+export function CallerCell({ caller }: { caller: TradeCallerFace | null }) {
   if (!caller) return <span className="text-ink-500">—</span>
   return (
     <span className="flex min-w-0 items-center gap-2 font-normal">
@@ -598,7 +596,7 @@ function CallerCell({ caller }: { caller: TradeCallerFace | null }) {
   )
 }
 
-function SideChip({ side }: { side: string }) {
+export function SideChip({ side }: { side: string }) {
   if (side !== 'buy' && side !== 'sell')
     return <span className="text-ink-500">{side}</span>
   const tone = side === 'buy' ? 'bg-gain/10 text-gain' : 'bg-loss/10 text-loss'
@@ -626,14 +624,21 @@ function ApprovalControls({ decision }: { decision: Decision }) {
   const accountId = useViewedAccountId()
   // `disabled` takes effect a redraw after the click; a second click can come sooner.
   const sending = useRef(false)
-  // The server pushes the resolved decision over SSE, so the mutation only
-  // needs to refresh the callout feed's copy of the same outcome.
+  // The server pushes the resolved decision over SSE; the callout feed and the
+  // book each carry a copy of it that does not. After an error too: the trade
+  // may have been handled in another tab.
+  const refreshCopies = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['callouts'] }),
+      queryClient.invalidateQueries({ queryKey: ['book'] }),
+    ])
   const act = useMutation({
     mutationFn: (action: 'approve' | 'reject') =>
       action === 'approve'
         ? approveTrade(decision.messageId, accountId)
         : rejectTrade(decision.messageId, accountId),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['callouts'] }),
+    onSuccess: refreshCopies,
+    onError: () => void refreshCopies(),
     onSettled: () => {
       sending.current = false
     },
@@ -662,7 +667,8 @@ function ApprovalControls({ decision }: { decision: Decision }) {
     <span className="flex flex-wrap items-center gap-2" onClick={(e) => e.stopPropagation()}>
       <button
         type="button"
-        disabled={act.isPending}
+        disabled={act.isPending || decision.order === null}
+        title={decision.order === null ? 'There is no order to place for this one' : undefined}
         onClick={() => send('approve')}
         className="rounded-md bg-gain/15 px-2.5 py-1 text-xs font-medium text-gain transition-colors hover:bg-gain/25 disabled:opacity-50"
       >
