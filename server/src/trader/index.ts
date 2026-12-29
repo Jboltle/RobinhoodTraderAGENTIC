@@ -1,6 +1,8 @@
 import { assertConfigValid, config } from '../shared/config.js';
 import { createLogger, errorFields } from '../shared/logger.js';
+import { ingestAlertSettings, noticePingUrl } from '../ops/alertSettings.js';
 import { startIngestMonitor } from '../ops/ingestHealth.js';
+import { createOneOffAlerts } from '../ops/oneOffAlert.js';
 import { createTraderDb, ensureTraderSchema } from './db.js';
 import { TraderEvents } from './events.js';
 import { JevCalloutDecider } from './pipeline/decide.js';
@@ -102,9 +104,9 @@ async function main(): Promise<void> {
   startPoller({ db, processor });
 
   startIngestMonitor({
-    db,
-    pingUrl: config.healthchecksIngestUrl,
-    staleAfterMs: config.ingestStaleAfterMs,
+    ...ingestAlertSettings(),
+    latestRowAt: () => db.latestIngestAt(),
+    oneOffAlerts: createOneOffAlerts(noticePingUrl()),
   });
 
   // Recap format-drift recovery: rows parsed under an older PARSER_VERSION

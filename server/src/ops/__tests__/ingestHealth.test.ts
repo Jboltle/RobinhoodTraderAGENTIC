@@ -1,110 +1,140 @@
-/** When silence counts as stale: only inside a session, measured over the whole window. */
-import { afterEach, describe, expect, it, vi } from 'vitest';
+/** Replays a session clock against a newest-row time, and checks what gets pinged. */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createFakeDb } from '../../trader/__tests__/fakeDb.js';
-import { judgeIngestFreshness, startIngestMonitor } from '../ingestHealth.js';
+import { startIngestMonitor } from '../ingestHealth.js';
 
+const PING_URL = 'https://hc-ping.com/uuid';
 const STALE_AFTER_MS = 60 * 60 * 1000;
+const REPORT_MS = 60 * 1000;
 
-const judge = (now: string, latestIngestAt: string | null, alreadyStale = false) =>
-  judgeIngestFreshness({
-    now: new Date(now),
-    latestIngestAt: latestIngestAt === null ? null : new Date(latestIngestAt),
+const fetchMock = vi.fn<typeof fetch>();
+const sendAlert = vi.fn(async (_summary: string): Promise<void> => {});
+let latestRow: Date | null = null;
+let stop: () => void = () => {};
+
+beforeEach(() => {
+  vi.stubGlobal('fetch', fetchMock);
+  fetchMock.mockImplementation(async () => new Response('OK'));
+  vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+});
+
+afterEach(() => {
+  stop();
+  fetchMock.mockReset();
+  sendAlert.mockClear();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function boot(): void {
+  stop = startIngestMonitor({
+    latestRowAt: async () => latestRow,
+    oneOffAlerts: { send: sendAlert },
+    pingUrl: PING_URL,
     staleAfterMs: STALE_AFTER_MS,
-    alreadyStale,
   });
+}
+
+function bootAt(now: string, newestRow: string | null): void {
+  vi.useFakeTimers({ now: new Date(now) });
+  latestRow = newestRow === null ? null : new Date(newestRow);
+  boot();
+}
+
+const runUntil = (at: string) => vi.advanceTimersByTimeAsync(Date.parse(at) - Date.now());
+const isGreen = (): boolean => String(fetchMock.mock.lastCall![0]) === PING_URL;
+const failedPings = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/fail'));
+
+/** Runs until the first failed ping and returns the time. */
+async function firstFailure(): Promise<string> {
+  while (failedPings().length === 0) await vi.advanceTimersByTimeAsync(REPORT_MS);
+  return new Date().toISOString();
+}
 
 // Monday 2027-01-04. New York is UTC-5, so the session is 14:30 to 21:00 UTC.
-const FRIDAY_EVENT = '2026-12-31T20:00:00Z';
+describe('the stale-ingest check', () => {
+  it('turns red past the threshold and green on the next row', async () => {
+    bootAt('2027-01-04T16:00:00Z', '2027-01-04T15:30:00Z');
+    await runUntil('2027-01-04T16:30:00Z');
+    expect(isGreen()).toBe(true);
+    await runUntil('2027-01-04T16:31:00Z');
+    expect(isGreen()).toBe(false);
 
-describe('judgeIngestFreshness', () => {
-  it('is healthy when a row landed inside the window', () => {
-    expect(judge('2027-01-04T17:00:00Z', '2027-01-04T16:01:00Z').healthy).toBe(true);
+    latestRow = new Date();
+    await runUntil('2027-01-04T16:32:00Z');
+    expect(isGreen()).toBe(true);
   });
 
-  it('is stale when the newest row is older than the window', () => {
-    const verdict = judge('2027-01-04T17:00:00Z', '2027-01-04T15:59:00Z');
-    expect(verdict.healthy).toBe(false);
-    expect(verdict.summary).toContain('60 minutes');
-    expect(verdict.summary).toContain('2027-01-04T15:59:00.000Z');
+  it('is red when nothing was ever ingested', async () => {
+    bootAt('2027-01-04T17:00:00Z', null);
+    await runUntil('2027-01-04T17:01:00Z');
+    expect(isGreen()).toBe(false);
   });
 
-  it('is stale when nothing was ever ingested', () => {
-    expect(judge('2027-01-04T17:00:00Z', null).healthy).toBe(false);
-  });
-
-  it('does not count the night before against the open', () => {
-    expect(judge('2027-01-04T14:31:00Z', FRIDAY_EVENT).healthy).toBe(true);
-    expect(judge('2027-01-04T15:29:00Z', FRIDAY_EVENT).healthy).toBe(true);
-    expect(judge('2027-01-04T15:30:00Z', FRIDAY_EVENT).healthy).toBe(false);
-  });
-
-  it('judges the summer session in daylight time', () => {
-    expect(judge('2027-07-06T14:29:00Z', FRIDAY_EVENT).healthy).toBe(true);
-    expect(judge('2027-07-06T14:30:00Z', FRIDAY_EVENT).healthy).toBe(false);
+  it('does not count the night against the open', async () => {
+    bootAt('2027-01-05T14:00:00Z', '2027-01-04T20:55:00Z');
+    await runUntil('2027-01-05T15:25:00Z');
+    expect(isGreen()).toBe(true);
   });
 
   it.each([
-    ['after the close', '2027-01-04T21:00:00Z'],
-    ['on a weekend', '2027-01-09T17:00:00Z'],
-    ['on a market holiday', '2027-01-01T17:00:00Z'],
-  ])('stays quiet %s', (_when, now) => {
-    expect(judge(now, null).healthy).toBe(true);
+    ['14:59', '2027-01-04T19:59:00Z', '2027-01-04T21:00:00.000Z'],
+    ['15:05', '2027-01-04T20:05:00Z', '2027-01-05T14:36:00.000Z'],
+    ['15:59', '2027-01-04T20:59:00Z', '2027-01-05T15:30:00.000Z'],
+  ])('carries silence that began at %s over the close', async (_time, lastRow, alertAt) => {
+    bootAt(lastRow, lastRow);
+    const alertedAt = Date.parse(await firstFailure());
+    expect(Math.abs(alertedAt - Date.parse(alertAt))).toBeLessThanOrEqual(REPORT_MS);
   });
-});
 
-describe('an outage still open at the close', () => {
-  it('stays stale until a row arrives', () => {
-    expect(judge('2027-01-04T21:30:00Z', '2027-01-04T15:00:00Z', true).healthy).toBe(false);
-    expect(judge('2027-01-04T21:30:00Z', '2027-01-04T21:29:00Z', true).healthy).toBe(true);
-  });
-});
-
-describe('startIngestMonitor', () => {
-  let stop: () => void = () => {};
-
-  afterEach(() => {
+  it('stays red through a restart outside market hours', async () => {
+    bootAt('2027-01-04T20:00:00Z', '2027-01-04T18:00:00Z');
+    await runUntil('2027-01-05T14:00:00Z');
     stop();
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
+    boot();
+    await runUntil('2027-01-05T14:20:00Z');
+    expect(failedPings()).toHaveLength(fetchMock.mock.calls.length);
+  });
+});
+
+describe('reminders while the check stays red', () => {
+  it('sends one per further threshold of market silence, so a new outage is not hidden', async () => {
+    // Quiet from 14:58 on Friday, then nothing on Monday either.
+    bootAt('2027-01-08T20:00:00Z', '2027-01-08T19:58:00Z');
+    await runUntil('2027-01-11T14:29:00Z');
+    expect(isGreen()).toBe(false);
+    expect(sendAlert).not.toHaveBeenCalled();
+
+    await runUntil('2027-01-11T15:30:00Z');
+    expect(sendAlert).toHaveBeenCalledTimes(1);
+    expect(sendAlert.mock.calls[0]![0]).toContain('Still stale');
+    await runUntil('2027-01-11T16:30:00Z');
+    expect(sendAlert).toHaveBeenCalledTimes(2);
   });
 
-  it('reports the newest stored row', async () => {
-    vi.useFakeTimers({ now: new Date('2027-01-04T17:00:00Z') });
-    const fetchMock = vi.fn<typeof fetch>(async () => new Response('OK'));
-    vi.stubGlobal('fetch', fetchMock);
-    const db = createFakeDb();
-    db.seedMessage({ messageId: 'old', sentAt: '2027-01-04T15:00:00.000Z' });
-
-    stop = startIngestMonitor({ db, pingUrl: 'https://hc-ping.com/uuid', staleAfterMs: STALE_AFTER_MS });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(String(fetchMock.mock.lastCall![0])).toBe('https://hc-ping.com/uuid/fail');
-
-    db.seedMessage({ messageId: 'new', sentAt: '2027-01-04T17:00:30.000Z' });
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(String(fetchMock.mock.lastCall![0])).toBe('https://hc-ping.com/uuid');
+  it('does not repeat one after a restart', async () => {
+    bootAt('2027-01-04T20:10:00Z', '2027-01-04T16:00:00Z');
+    await runUntil('2027-01-04T20:50:00Z');
+    expect(sendAlert).not.toHaveBeenCalled();
   });
 
-  it('does not report a recovery when the market closes on an outage', async () => {
-    vi.useFakeTimers({ now: new Date('2027-01-04T20:59:30Z') });
-    const fetchMock = vi.fn<typeof fetch>(async () => new Response('OK'));
-    vi.stubGlobal('fetch', fetchMock);
-
-    stop = startIngestMonitor({
-      db: createFakeDb(),
-      pingUrl: 'https://hc-ping.com/uuid',
-      staleAfterMs: STALE_AFTER_MS,
-    });
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
-      'https://hc-ping.com/uuid/fail',
-      'https://hc-ping.com/uuid/fail',
-    ]);
+  it('sends none when nothing was ever ingested', async () => {
+    bootAt('2027-01-04T15:00:00Z', null);
+    await runUntil('2027-01-04T20:50:00Z');
+    expect(sendAlert).not.toHaveBeenCalled();
   });
+});
 
-  it('does nothing without a ping URL', () => {
-    const latestIngestAt = vi.fn(async () => null);
-    stop = startIngestMonitor({ db: { latestIngestAt }, pingUrl: null, staleAfterMs: STALE_AFTER_MS });
-    expect(latestIngestAt).not.toHaveBeenCalled();
+it('does nothing without a ping URL', async () => {
+  vi.useFakeTimers();
+  const latestRowAt = vi.fn(async () => null);
+  stop = startIngestMonitor({
+    latestRowAt,
+    oneOffAlerts: { send: sendAlert },
+    pingUrl: null,
+    staleAfterMs: STALE_AFTER_MS,
   });
+  await vi.advanceTimersByTimeAsync(REPORT_MS);
+  expect(latestRowAt).not.toHaveBeenCalled();
 });

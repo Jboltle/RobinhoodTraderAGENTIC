@@ -6,14 +6,12 @@
  * See docs/ops/ingest-health-alerts.md.
  */
 import { createLogger, errorFields } from '../shared/logger.js';
+import { pingHealthchecks } from './healthchecks.js';
 
 const log = createLogger('ops:health');
 
 /** Healthchecks rate-limits a check pinged more than 5 times a minute. */
 export const REPORT_INTERVAL_MS = 60_000;
-const PING_TIMEOUT_MS = 10_000;
-/** A mistyped UUID or a rate-limited ping also answers 200, with a longer body. */
-const PING_ACCEPTED_BODY = 'OK';
 
 export interface HealthVerdict {
   readonly healthy: boolean;
@@ -25,10 +23,14 @@ export interface HealthReporterOptions {
   readonly name: string;
   /** Treat as a secret: anyone holding it can keep the check green. */
   readonly pingUrl: string;
-  readonly check: () => HealthVerdict | Promise<HealthVerdict>;
+  /** Null when there is nothing to vouch for yet; no ping is sent. */
+  readonly check: () => HealthVerdict | null | Promise<HealthVerdict | null>;
 }
 
-/** Starts reporting immediately. Returns a stopper. */
+/**
+ * Returns a stopper. The first report comes after one interval, not at boot, so
+ * a process that keeps crashing at startup goes silent and alerts.
+ */
 export function startHealthReporter(options: HealthReporterOptions): () => void {
   let stopped = false;
   let wasHealthy = true;
@@ -36,11 +38,18 @@ export function startHealthReporter(options: HealthReporterOptions): () => void 
 
   const report = async (): Promise<void> => {
     const verdict = await options.check();
+    if (verdict === null) return;
     if (verdict.healthy !== wasHealthy) {
       wasHealthy = verdict.healthy;
       logTransition(options.name, verdict);
     }
-    await sendPing(options.pingUrl, verdict);
+    await pingHealthchecks(options.pingUrl, verdict.healthy ? 'success' : 'fail', verdict.summary);
+  };
+
+  const schedule = (): void => {
+    if (stopped) return;
+    timer = setTimeout(tick, REPORT_INTERVAL_MS);
+    timer.unref();
   };
 
   const tick = (): void => {
@@ -50,14 +59,10 @@ export function startHealthReporter(options: HealthReporterOptions): () => void 
       .catch((err: unknown) =>
         log.warn('health ping not delivered', { check: options.name, ...errorFields(err) })
       )
-      .finally(() => {
-        if (stopped) return;
-        timer = setTimeout(tick, REPORT_INTERVAL_MS);
-        timer.unref();
-      });
+      .finally(schedule);
   };
 
-  tick();
+  schedule();
   return () => {
     stopped = true;
     clearTimeout(timer);
@@ -67,19 +72,4 @@ export function startHealthReporter(options: HealthReporterOptions): () => void 
 function logTransition(name: string, verdict: HealthVerdict): void {
   if (verdict.healthy) log.info('health check recovered', { check: name, summary: verdict.summary });
   else log.error('health check failing', { check: name, summary: verdict.summary });
-}
-
-async function sendPing(pingUrl: string, verdict: HealthVerdict): Promise<void> {
-  const url = new URL(pingUrl);
-  if (!verdict.healthy) url.pathname = `${url.pathname.replace(/\/$/, '')}/fail`;
-
-  const response = await fetch(url, {
-    method: 'POST',
-    body: verdict.summary,
-    signal: AbortSignal.timeout(PING_TIMEOUT_MS),
-  });
-  const body = (await response.text()).trim();
-  if (!response.ok || body !== PING_ACCEPTED_BODY) {
-    throw new Error(`Healthchecks did not accept the ping: ${response.status} ${body}`);
-  }
 }

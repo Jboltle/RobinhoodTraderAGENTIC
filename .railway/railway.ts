@@ -46,10 +46,6 @@ export default defineRailway((ctx) => {
       TRADE_EXECUTION_MODE: isProd ? preserve() : "paper_only",
       // No Discord token on staging: a Listener cannot run there.
       ...(isProd ? { DISCORD_USER_TOKEN: preserve() } : {}),
-      // Production only. Staging ingests nothing and sleeps, so its pings would
-      // be false alarms, or would hide a production outage on a shared check.
-      // Set it in Railway before planning (docs/ops/ingest-health-alerts.md).
-      ...(isProd ? { HEALTHCHECKS_INGEST_URL: preserve() } : {}),
       // Shared Alpaca paper keys (deployment-level). Under paper_only only the
       // paper account trades; production can still use the same keys for testing.
       ALPACA_API_KEY: preserve(),

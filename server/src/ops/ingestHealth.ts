@@ -4,95 +4,72 @@
  * The trader reports this from the database, so it also catches a worker that
  * looks healthy and stores nothing. Whether the worker itself is alive is the
  * other alert, in workerHealth.ts.
+ *
+ * The verdict depends only on the newest row and the clock. A restart, the
+ * closing bell or a second trader therefore cannot turn an outage green.
  */
 import { createLogger } from '../shared/logger.js';
-import { isoDateEt } from '../trader/book/ladder.js';
-import type { TraderDb } from '../trader/db.js';
-import { isRegularUsTradingHours } from '../trader/pipeline/riskFilter.js';
+import type { IngestAlertSettings } from './alertSettings.js';
 import { startHealthReporter, type HealthVerdict } from './healthReporter.js';
+import { marketMsBetween } from './marketCalendar.js';
+import type { OneOffAlerts } from './oneOffAlert.js';
 
 const log = createLogger('ops:ingest');
 
 const MS_PER_MINUTE = 60_000;
 
-/**
- * Weekdays the NYSE is closed all day (nyse.com/markets/hours-calendars). Add
- * each new year. A missing date costs a false alert, never a missed one.
- */
-const MARKET_HOLIDAYS: ReadonlySet<string> = new Set([
-  '2027-01-01',
-  '2027-01-18',
-  '2027-02-15',
-  '2027-03-26',
-  '2027-05-31',
-  '2027-06-18',
-  '2027-07-05',
-  '2027-09-06',
-  '2027-11-25',
-  '2027-12-24',
-]);
+/** When the newest ingested row was stored, by our clock; null when there is none. */
+export type LatestRowSource = () => Promise<Date | null>;
 
-export interface IngestFreshnessInput {
-  readonly now: Date;
-  readonly latestIngestAt: Date | null;
-  readonly staleAfterMs: number;
-  /** The previous verdict was stale. */
-  readonly alreadyStale: boolean;
-}
-
-export function judgeIngestFreshness(input: IngestFreshnessInput): HealthVerdict {
-  const { now, latestIngestAt, staleAfterMs, alreadyStale } = input;
-  const windowStart = new Date(now.getTime() - staleAfterMs);
-  const latest = latestIngestAt?.toISOString() ?? 'never';
-
-  if (latestIngestAt !== null && latestIngestAt >= windowStart) {
-    return { healthy: true, summary: `Ingest is fresh. Latest: ${latest}.` };
-  }
-
-  // Both ends must be in the session, or the overnight gap reads as silence at 9:30.
-  const openForWholeWindow = isMarketOpen(now) && isMarketOpen(windowStart);
-  // Only a new row ends an outage. The closing bell must not report a recovery.
-  if (openForWholeWindow || alreadyStale) {
-    const minutes = staleAfterMs / MS_PER_MINUTE;
-    return {
-      healthy: false,
-      summary: `No ingest for over ${minutes} minutes of market hours. Latest: ${latest}.`,
-    };
-  }
-  return { healthy: true, summary: 'Not judged: the market has not been open for the full window.' };
-}
-
-export interface IngestMonitorOptions {
-  readonly db: Pick<TraderDb, 'latestIngestAt'>;
-  readonly pingUrl: string | null;
-  readonly staleAfterMs: number;
+export interface IngestMonitorOptions extends IngestAlertSettings {
+  readonly latestRowAt: LatestRowSource;
+  readonly oneOffAlerts: OneOffAlerts;
 }
 
 /** Returns a stopper. Does nothing without a ping URL. */
 export function startIngestMonitor(options: IngestMonitorOptions): () => void {
-  const { db, pingUrl, staleAfterMs } = options;
-  if (pingUrl === null) {
-    log.info('stale-ingest alert is off: HEALTHCHECKS_INGEST_URL is not set');
-    return () => {};
-  }
+  const { latestRowAt, oneOffAlerts, pingUrl, staleAfterMs } = options;
+  if (pingUrl === null) return () => {};
   log.info('stale-ingest alert is on', { staleAfterMinutes: staleAfterMs / MS_PER_MINUTE });
-  let alreadyStale = false;
+
+  const isReminderDue = createReminderSchedule(staleAfterMs);
   return startHealthReporter({
     name: 'ingest-freshness',
     pingUrl,
     check: async () => {
-      const verdict = judgeIngestFreshness({
-        latestIngestAt: await db.latestIngestAt(),
-        now: new Date(),
-        staleAfterMs,
-        alreadyStale,
-      });
-      alreadyStale = !verdict.healthy;
+      const latest = await latestRowAt();
+      const silentMs = latest === null ? Infinity : marketMsBetween(latest, new Date());
+      const verdict = judgeIngestFreshness(latest, silentMs, staleAfterMs);
+      if (isReminderDue(silentMs)) {
+        log.error('ingest is still stale', { summary: verdict.summary });
+        void oneOffAlerts.send(`Still stale. ${verdict.summary}`);
+      }
       return verdict;
     },
   });
 }
 
-function isMarketOpen(at: Date): boolean {
-  return isRegularUsTradingHours(at) && !MARKET_HOLIDAYS.has(isoDateEt(at));
+function judgeIngestFreshness(latest: Date | null, silentMs: number, staleAfterMs: number): HealthVerdict {
+  if (latest === null) return { healthy: false, summary: 'Nothing has ever been ingested.' };
+  const silentMinutes = Math.floor(silentMs / MS_PER_MINUTE);
+  return {
+    healthy: silentMs <= staleAfterMs,
+    summary: `Market-hours minutes since the last ingested row: ${silentMinutes}. It was stored at ${latest.toISOString()}.`,
+  };
+}
+
+/**
+ * Due each time the silence grows by another full threshold after the first.
+ * The check notifies once and then stays down, so without this a false alarm on
+ * a quiet afternoon would hide an outage the next morning.
+ */
+function createReminderSchedule(staleAfterMs: number): (silentMs: number) => boolean {
+  // Null until the first look, so that a restart does not repeat a reminder.
+  let thresholdsSeen: number | null = null;
+  return (silentMs) => {
+    const thresholds = Math.floor(silentMs / staleAfterMs);
+    const isDue = thresholdsSeen !== null && thresholds > Math.max(thresholdsSeen, 1);
+    thresholdsSeen = thresholds;
+    return isDue;
+  };
 }

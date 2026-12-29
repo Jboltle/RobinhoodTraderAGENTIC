@@ -23,8 +23,27 @@ afterEach(() => {
 
 const lastPing = () => String(fetchMock.mock.lastCall![0]);
 
-it('allows the full timeout after boot, then fails without contact', async () => {
+it('never vouches for a worker that has only booted', async () => {
   worker = startWorkerHealth(PING_URL);
+  await vi.advanceTimersByTimeAsync(WORKER_CONTACT_TIMEOUT_MS);
+  expect(fetchMock).not.toHaveBeenCalled();
+
+  await vi.advanceTimersByTimeAsync(REPORT_INTERVAL_MS);
+  expect(lastPing()).toBe(`${PING_URL}/fail`);
+});
+
+it.each([20, 240])('lets a worker that crashes every %d seconds go silent', async (lifetimeSeconds) => {
+  for (let restart = 0; restart < 30; restart += 1) {
+    worker = startWorkerHealth(PING_URL);
+    await vi.advanceTimersByTimeAsync(lifetimeSeconds * 1000);
+    worker.stop();
+  }
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it('is healthy while contact is recent, and fails once it is not', async () => {
+  worker = startWorkerHealth(PING_URL);
+  worker.markContact();
   await vi.advanceTimersByTimeAsync(WORKER_CONTACT_TIMEOUT_MS);
   expect(lastPing()).toBe(PING_URL);
 

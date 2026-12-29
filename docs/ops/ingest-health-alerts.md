@@ -1,61 +1,80 @@
 # Ingest health alerts
 
-Ingest can stop without anything looking broken: the dashboard loads, `/health` answers `{"ok":true}`, and no callouts arrive. Two [Healthchecks.io](https://healthchecks.io) checks cover that.
+Ingest can stop without anything looking broken: the dashboard loads, `/health` answers `{"ok":true}`, and no callouts arrive. Three [Healthchecks.io](https://healthchecks.io) checks cover that.
 
-| Check | Question it answers | Reported by | Fails when |
+| Check | Question it answers | Reported by | Alerts when |
 | --- | --- | --- | --- |
-| `worker-contact` | Is the ingest worker alive and reaching its upstream? | The ingest worker | No successful upstream response for 5 minutes, at any hour |
-| `ingest-freshness` | Are rows landing in our database? | The trader | No new row for 60 minutes of market hours |
+| `worker-contact` | Is the ingest worker alive and reaching its upstream? | The ingest worker | No successful upstream read for 5 minutes, at any hour, or the worker stops reporting |
+| `ingest-freshness` | Are rows landing in our database? | The trader | No new row for 60 minutes of market hours, or the trader stops reporting |
+| `ingest-notices` | Did something happen that needs a person? | Both | Each time: a gap that was never read, or ingest still stale after another 60 market minutes |
 
-**Status.** `ingest-freshness` runs today and reads `messages`. `worker-contact` is written and tested, but nothing calls it until the RelayDesk worker lands ([below](#connecting-the-relaydesk-worker)).
+**Status.** The code is not switched on anywhere. `ingest-freshness` works in the trader today and reads `messages`. `worker-contact` and gap alerts need the RelayDesk worker to call them. See [Moving to callout-trader](#moving-to-callout-trader).
 
 ## Design
 
-**Why Healthchecks and not log alerts.** A crashed process logs nothing. Healthchecks alerts when we send a failure and also when we stop sending, so it covers a crash, a failed deploy and a Railway outage. Each change of state is also logged, under scope `ops:health`.
+**Why Healthchecks and not log alerts.** A crashed process logs nothing. Healthchecks alerts when we send a failure and also when we stop sending, so it covers a crash, a failed deploy and a Railway outage. Changes of state are also logged, under scope `ops:health`.
 
-**Why Railway's healthcheck is not enough.** Railway keeps requesting `/health` and restarts a replica that stops answering. The trader still answers `ok` when its database is unreachable or ingest has died.
+**Why Railway's healthcheck is not enough.** Railway requests `/health` and restarts a replica that stops answering. The trader still answers `ok` when its database is unreachable or ingest has died.
 
-**Why two checks.** A quiet room and a dead worker look the same in the database. `worker-contact` tells them apart, and it alerts within minutes at any hour. `ingest-freshness` is slower, but it catches a worker that looks healthy and stores nothing.
+**Why both a worker and a database check.** A quiet room and a dead worker look the same in the database. `worker-contact` tells them apart, and it alerts within minutes at any hour. `ingest-freshness` is slower, but it catches a worker that looks healthy and stores nothing.
 
 | Failure | `worker-contact` | `ingest-freshness` |
 | --- | --- | --- |
-| Worker crashed or not deployed | Alerts | Alerts |
-| RelayDesk login expired (401s) | Alerts | Alerts |
+| Worker crashed, crash-looping or not deployed | Alerts | Alerts |
+| RelayDesk login expired | Alerts | Alerts |
 | Worker connected, but events are dropped or their shape changed | Quiet | Alerts |
 | Trader crashed, or its database is down | Quiet | Alerts, because pings stop |
 | Quiet room | Quiet | Alerts if it outlasts the threshold |
 
-How `ingest-freshness` decides:
+How the checks decide:
 
-- It judges only when the market has been open for the whole window, so the first possible alert is at 10:30 ET with the default threshold.
-- Weekends and the 2027 NYSE holidays are skipped. Add later years to `MARKET_HOLIDAYS` in [`ingestHealth.ts`](../../server/src/ops/ingestHealth.ts); a missing date causes a false alert. Early closes are not modelled, so 26 November 2027 can alert falsely after 13:00 ET.
-- Once failing, it stays failing until a row arrives. The market closing does not count as a recovery. A trader restart outside market hours does clear it, until the next session.
-- If the database cannot be read, it sends nothing. A short blip stays inside the grace time, and a longer one alerts.
+- **Booting proves nothing.** The worker sends no ping until its first successful read, and every process waits a minute before its first ping. A crash loop therefore goes silent and alerts.
+- **Freshness depends only on the newest row and the clock.** It counts the market-open time since that row. A restart, the closing bell or a second trader cannot turn an outage green; only a new row can.
+- **Silence carries over the close.** With the default threshold, ingest that dies before 15:00 ET alerts by the close. If it dies at 15:05 the alert comes at about 09:35 the next session, and if it dies at 15:59, at about 10:30. Rows cannot show an outage before the open, because none are expected then. Only `worker-contact` can.
+- **A long outage alerts more than once.** Healthchecks notifies when a check changes state and is then quiet while it stays down. A false alarm on a quiet afternoon would hide an outage the next morning, so the trader also sends a notice for each further 60 market minutes of silence.
+- **An unreadable database sends nothing.** A short blip stays inside the grace time, and a longer one alerts.
+- **The calendar ends in 2029.** [`marketCalendar.ts`](../../server/src/ops/marketCalendar.ts) lists NYSE holidays and early closes for 2027 to 2029. A missing date causes a false alert.
 
 ## Environment variables
 
 | Variable | Set on | Default | Meaning |
 | --- | --- | --- | --- |
-| `HEALTHCHECKS_INGEST_URL` | Trader, production only | Unset: alert off | Ping URL of the `ingest-freshness` check |
-| `HEALTHCHECKS_WORKER_URL` | Ingest worker, production only | Unset: alert off | Ping URL of the `worker-contact` check |
-| `INGEST_STALE_AFTER_MINUTES` | Trader | `60` | Market-hours silence that counts as stale. Above 0, below 390 |
+| `HEALTHCHECKS_INGEST_URL` | Trader, production only | Unset: alert off | Ping URL of `ingest-freshness` |
+| `HEALTHCHECKS_WORKER_URL` | Ingest worker, production only | Unset: alert off | Ping URL of `worker-contact` |
+| `HEALTHCHECKS_NOTICE_URL` | Both, production only | Unset: one-off alerts off | Ping URL of `ingest-notices` |
+| `INGEST_STALE_AFTER_MINUTES` | Trader | `60` | Market-hours silence that counts as stale |
 
-Treat the URLs as secrets: anyone who has one can keep the check green. For the same reason, never put a production URL in a local `.env` or on staging. A malformed URL or threshold stops the process at boot.
+A malformed URL turns that one alert off and logs `ALERT IS OFF`. A malformed threshold logs an error and uses 60. Neither stops the process.
+
+Treat the URLs as secrets: anyone who has one can keep the check green. For the same reason, never put a production URL in a local `.env` or on staging.
 
 ## Setup
 
-1. In Healthchecks, create the two checks, each with a Simple schedule: **Period 1 minute, Grace 5 minutes**.
-2. Under **Filtering Rules**, set a paused check to ignore pings. By default the next ping un-pauses it, which defeats pausing for maintenance.
-3. Add a notification channel. SMS and phone calls need a paid Healthchecks plan.
-4. In Railway, open production's `RobinhoodTradingServer` and add `HEALTHCHECKS_INGEST_URL`. Do not add it on Staging, which ingests nothing and sleeps when idle.
-5. Deploy, then look for `stale-ingest alert is on` in the boot log and for pings on the check's page. `Healthchecks did not accept the ping: 200 OK (not found)` in the log means the URL is wrong.
-6. Test the notification from the check's page, or with `curl -X POST "<ping URL>/fail"`. The next healthy ping clears it.
+1. In Healthchecks, create the three checks with a Simple schedule:
 
-[`.railway/railway.ts`](../../.railway/railway.ts) already lists `HEALTHCHECKS_INGEST_URL` for production as `preserve()`. Set the value in Railway first, then confirm `railway config plan --environment production` reports no changes. If you also set `INGEST_STALE_AFTER_MINUTES`, add it to that file the same way.
+| Check | Period | Grace | When paused |
+| --- | --- | --- | --- |
+| `worker-contact`, `ingest-freshness` | 1 minute | 5 minutes | Ignore pings (under **Filtering Rules**), or the next ping un-pauses it during maintenance |
+| `ingest-notices` | 1 minute | 1 minute | Accept pings, which is the default, or a paused check drops the next notice |
+
+2. Add a notification channel to all three. SMS and phone calls need a paid Healthchecks plan. Each notice re-arms its check first, so turn off "up" notifications for `ingest-notices` if the channel allows it.
+3. In Railway, add the variables to the production services in the table above. Do not add them on Staging, which ingests nothing and sleeps when idle.
+4. If the service is managed by `.railway/railway.ts`, set the values in Railway first and then add them there, for production only:
+
+```ts
+...(isProd ? { HEALTHCHECKS_INGEST_URL: preserve(), HEALTHCHECKS_NOTICE_URL: preserve() } : {}),
+```
+
+Then confirm that `railway config plan --environment production` reports no changes.
+
+5. Deploy, and **confirm that `worker-contact` and `ingest-freshness` receive pings**. A check that has never been pinged never alerts. `Healthchecks did not accept the ping: 200 OK (not found)` in the log means the URL is wrong.
+6. Test the notifications with `curl -X POST "<ping URL>/fail"`. The next healthy ping clears the first two checks.
+
+`ingest-notices` stays down after a notice. That is normal, and pausing it in Healthchecks acknowledges it. The next notice still gets through.
 
 ## Choosing the threshold
 
-The default comes from Discord data: from 1 to 13 October 2026, the longest market-hours silence was 43 minutes across 14 channels ([report](../reports/2026-10-13-trading-forensics.md)). That counted every message. RelayDesk sends only trade alerts, so expect longer gaps. After about a week of RelayDesk data, run this and set the threshold above the longest normal gap:
+The default comes from Discord data: from 1 to 13 October 2026, the longest market-hours silence was 43 minutes across 14 channels ([report](../reports/2026-10-13-trading-forensics.md)). That counted every message. RelayDesk sends only trade alerts, so expect longer gaps and some false alarms at first. After about a week of RelayDesk data, run this and set the threshold above the longest normal gap:
 
 ```sql
 with session as (
@@ -72,30 +91,47 @@ with session as (
 select day, max(silence) as longest_silence from gaps group by day order by longest_silence desc;
 ```
 
-A day with no rows at all does not appear in the result.
+A day with no rows at all does not appear in the result. The check also adds the end of one session to the start of the next, which this query does not.
 
-## Connecting the RelayDesk worker
+## Moving to callout-trader
 
-**In the worker**, start the reporter at boot and mark each successful contact:
+Everything in `server/src/ops/` depends only on `shared/logger.ts`, so the folder can be copied as it is. What changes around it:
+
+**1. The trader reads the newest row from `ingest_events`.** `startIngestMonitor` takes a function that returns the time, so only that function changes:
 
 ```ts
-const health = startWorkerHealth(config.healthchecksWorkerUrl);
-
-// After every 2xx from GET /api/activity, even an empty page, and every WebSocket frame:
-health.markContact();
+startIngestMonitor({
+  ...ingestAlertSettings(),
+  latestRowAt: () => db.latestIngestAt(), // newest ingest_events.captured_at
+  oneOffAlerts: createOneOffAlerts(noticePingUrl()),
+});
 ```
 
-Do not mark contact on an error, a 401 or a Firebase token refresh alone. An expired login has to go stale. Then set `HEALTHCHECKS_WORKER_URL` on the worker's Railway service, and list it in `railway.ts` when that service is added.
+The query is `select captured_at from ingest_events order by captured_at desc limit 1`, which the index on `captured_at` in [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) serves. Do not use `occurred_at`: it is RelayDesk's time, and it can be null.
 
-**In the trader**, change `latestIngestAt()` in [`db.ts`](../../server/src/trader/db.ts) to read the newest `ingest_events.captured_at`, and add an index on that column, because the query runs once a minute. Do not sort by `occurred_at` as the `messages` version does with `sent_at`: it can be null, and an event without a time would not count as ingest.
+**2. The RelayDesk worker reports its own health and its gaps.** In `relaydesk/index.ts` from [#31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31):
+
+```ts
+const { markContact } = startWorkerHealth(isDryRun ? null : workerPingUrl());
+const oneOffAlerts = createOneOffAlerts(isDryRun ? null : noticePingUrl());
+
+// In reportGap, after the INGEST GAP log line. It never rejects, so there is nothing to await.
+void oneOffAlerts.send(`INGEST GAP (${reason}): events from ${from.toISOString()} to ${to.toISOString()} were never read.`);
+```
+
+Mark contact only after a read that succeeded, and for socket traffic only while reads are working. The worker already does this.
+
+**3. Set the variables on the new Railway services.** Set `HEALTHCHECKS_INGEST_URL` after the first event is stored, because an empty table counts as stale. Remove any of these variables from the old services first: two deployments pinging one check hide each other's outages.
 
 ## When an alert fires
 
 | Alert | Look at |
 | --- | --- |
-| `worker-contact` reported a failure | Worker logs for 401s (login expired: replace the refresh token), 429s or connection errors. Check that RelayDesk itself loads. |
-| `worker-contact` stopped pinging | Whether the worker's Railway deployment is running, and its last log lines. |
+| `worker-contact` reported a failure | Worker logs for `INGEST STOPPED` (login expired: replace the refresh token), 429s or connection errors. Check that RelayDesk itself loads. |
+| `worker-contact` stopped pinging | Whether the worker's Railway deployment is running or crash-looping, and its last log lines. |
 | `ingest-freshness` reported a failure | `worker-contact` first. If that is healthy, compare RelayDesk's Activity page with our newest rows. New items there and none here means the worker is dropping them. Nothing new there means a quiet room. |
 | `ingest-freshness` stopped pinging | Whether the trader is running, and its log for `health ping not delivered`, which gives the cause. |
+| `ingest-notices`: `INGEST GAP` | RelayDesk's Activity page for the period named, for calls and exits we never read. |
+| `ingest-notices`: `Still stale` | As for `ingest-freshness`. The outage or quiet spell has not ended. |
 
 While ingest is down, new callouts and exits do not arrive. Check open positions by hand.
