@@ -1,6 +1,6 @@
 # Spec: RelayDesk-style dashboard, following Callers
 
-Status: draft. The Activity and Callers pages are built on [PR #29](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/29), not merged. Exits and per-Caller settings are not built. All of it goes into a **new private repo, `callout-trader`**; see [Where this is built](#where-this-is-built).
+Status: draft. The Activity and Callers pages are built on [PR #29](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/29), not merged. Exits and per-Caller settings are not built. All of it lands on the branch **`relaydesk`**; see [Where this is built](#where-this-is-built).
 Date: 2026-12-29
 Glossary: [`CONTEXT.md`](../../CONTEXT.md). Following semantics: [`0001-caller-following.md`](0001-caller-following.md). Ingest is specified separately, in `0002-relaydesk-ingest.md` ([PR #18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18)); the tables it fills are in the `ingest_events` ADR ([PR #17](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/17)).
 
@@ -8,14 +8,12 @@ An earlier draft of this file is on [PR #16](https://github.com/Jboltle/Robinhoo
 
 ## Where this is built
 
-The RelayDesk version is a new private repo, `callout-trader`, with an empty database. This repo stays as it is. The new one starts as a copy of the files on [PR #24](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/24)'s list, taken at commit `407a3bd`, and gets the tables from [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23).
+The RelayDesk version is built in this repo on the branch `relaydesk` and runs in the Railway environment `RelayDesk`, with an empty database and the tables from [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23). **The live trader** is what runs from `main`. It stays as it is until the switch, apart from the sign-in change below.
 
-- **"Today" in this file means the code at `407a3bd`**, which the copy starts from.
-- **Paths are the same in both repos.** The copy keeps the `client/` and `server/` folders, `CONTEXT.md` and spec 0001, so the links here work there too. The RelayDesk worker is new, in `server/src/relaydesk/` ([PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31)).
-- **This file moves with it**, to the same path. PR #24's list does not name it yet.
-- **[PR #34](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/34) is not in the copy.** It adds the settings for callouts with no price and stops using the Caller's share count, for the current trader. Either merge it before the copy is taken, or apply it to the copy.
-- PR #24 renames `messageId` to `ingestEventId` and `authorId` to `callerId`. This file uses the new names.
-- Nothing is carried over. Users sign in, connect their broker and choose their Callers again.
+- **"Today" in this file means the code at `407a3bd`**, the head of `main` on Dec 29.
+- **Names:** `messageId` becomes `ingestEventId`, and `authorId` becomes `callerId`. This file uses the new names.
+- **Nothing is carried over.** Users sign in, connect their broker and choose their Callers again.
+- **Sign-in is by email and password**, no longer by email alone. That is a separate change, which also goes to the live trader.
 
 ## Problem Statement
 
@@ -57,7 +55,7 @@ Made by the owner on 2026-12-29, in our words.
 | Following filters the feed as well as the trades | |
 | Risky callouts are bought smaller, and only if the user allows them and says how much they are willing to lose, in % or $ | Replaces the earlier decision that an alert never says whether a trade is risky. See [Risky callouts](#risky-callouts) |
 | UI and API first, broker wiring after | |
-| The RelayDesk version goes in a new private repo named `callout-trader` | Settles PR #16's plan to change this repo in place |
+| The RelayDesk version is built in this repo on the branch `relaydesk`, with its own Railway environment and database | The live trader keeps running until the switch |
 | A callout with no price is skipped, unless the user chose to buy at the live price | A slippage percentage, 5% by default, limits how far above the live price that buy may go |
 | Activity shows clearly when a callout was skipped for having no price | |
 | Entry size comes only from the user's own settings | The Caller's share or contract count is never used, and never shown as if it were |
@@ -123,7 +121,9 @@ Everything else in this file is this spec's proposal. What still needs the owner
 
 ## Navigation
 
-Dashboard, Activity, Callers, Recaps, Settings. PR #29 also has Performance, which PR #24 leaves out of the new repo.
+Dashboard, Activity, Callers, Recaps, Settings. PR #29 also has Performance, which is removed on `relaydesk`.
+
+Before any of these comes the sign-in screen (`AuthScreen`), with an email and a password field. Today it asks only for the email. Its design belongs to the sign-in change, not to this spec.
 
 | Route | Screen | State |
 | --- | --- | --- |
@@ -797,7 +797,7 @@ This replaces `allowLottoTrades`, `optionsLottoPct` and `lotto_blocked`. A lotto
 | Unfollowed, position still open | Trim, Sell | **sells from that Caller's positions only** | ignored |
 | Unfollowed, nothing open | anything | nothing, no record | nothing, no record |
 
-Today the gate in `runForAccount` ([`server/src/trader/pipeline/index.ts`](../../server/src/trader/pipeline/index.ts)) returns before it looks at the Action, so every row for an unfollowed Caller is "nothing". [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has the same table for the new repo.
+Today the gate in `runForAccount` ([`server/src/trader/pipeline/index.ts`](../../server/src/trader/pipeline/index.ts)) returns before it looks at the Action, so every row for an unfollowed Caller is "nothing". [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has the same table for the new version.
 
 ### What exists, compared with RelayDesk
 
@@ -842,7 +842,7 @@ Needed for the decisions above:
 9. **Entry rules must not block copied exits.** The ticker lists, minimum confidence and regular-hours filter also apply to sells today, so any of them can leave a position open. They must apply to buys only. An exit that arrives while the market is closed cannot be filled, so it becomes a waiting sale. Age also blocks them: today's code records an exit handled more than 120 s after it was posted as `missed`. It has to become a [waiting sale](#late-exits) instead.
 10. **Two texts in Settings.** Exits says a Caller's full close still closes the rest, which change 4 makes false. Max loss says a stop rests at the broker, which is already false.
 11. **RelayDesk sends no exit we can act on.** None of the 7,790 captured items is a structured exit, and the mapper on PR #21 reads entries only. Until one can be mapped, "Copy their exits" copies nothing, and Settings, the Caller drawer and the Callers page must say so.
-12. **Entry size from the user's settings only.** Today a share or contract count in the message replaces the user's percentage, and a dollar amount lowers it. Neither may count for an entry. This is about buying; how much of a position a Caller's trim sells is a separate rule. PR #34 changes it for the current trader.
+12. **Entry size from the user's settings only.** Today a share or contract count in the message replaces the user's percentage, and a dollar amount lowers it. Neither may count for an entry. This is about buying; how much of a position a Caller's trim sells is a separate rule. [PR #35](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/35) does this.
 13. **Callouts with no price.** Today they go out as market orders. They need the [setting](#callouts-with-no-price), the slippage limit, and a mapper that passes them on.
 14. **Rules per broker**, and [Copy settings](#copy-settings): see [What must change for this](#what-must-change-for-this). Exit rules are then looked up in this order: the purchase's own, the Caller's, the broker's.
 15. **"Both" and the [close settings](#close-settings)**: the user's own exits are judged together, once per purchase, plus the highest price and a market calendar. **Max Loss keeps a check of its own**, as today, so that a failure in the others can't stop it.
@@ -897,9 +897,9 @@ Each broker has its own switch, `trading_enabled`, off when first connected. It 
 
 1. The deployment allows live orders. Under `paper_only` and `read_only`, neither can.
 2. The rules are complete: own exits or both have a Max Loss, for the broker and for every Caller with their own settings.
-3. As long as RelayDesk sends no exits we can act on, own exits or both are required, with targets of 100% in total, as PR #24 asks. Copying exits alone would never close anything.
+3. As long as RelayDesk sends no exits we can act on, own exits or both are required, with targets of 100% in total, as PR #18's go-live gate asks. Copying exits alone would never close anything.
 4. **Every open purchase has a Max Loss by the rules that apply to it**, its saved rules included, whenever live trading requires one. The account's settings alone do not prove that. The ones without are named, each with "Add max loss".
-5. The user confirms that this broker account is not connected to the old trader. We can't check that.
+5. The user confirms that this broker account is not connected to the live trader. We can't check that.
 6. That broker has passed the order tests in PR #18, for options.
 
 A failed check is named with a link to what fixes it, and trading stays off. While trading is on, a save that would break a check is refused.
@@ -1034,7 +1034,7 @@ Copying RelayDesk's sizing means adding fixed dollars and contracts. The user pi
 
 ## API
 
-PR #29 works on today's routes. These replace them. The new repo has one client and no older version to keep working, so there is no `v2` in the paths.
+PR #29 works on today's routes. These replace them. The new version has one client and no older one to keep working, so there is no `v2` in the paths.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -1046,7 +1046,7 @@ PR #29 works on today's routes. These replace them. The new repo has one client 
 | PATCH | `/api/callers/behavior` | `{ callerIds, patch, settingsVersion, savedRules }`: one Caller or a group, all or none |
 | PUT | `/api/settings` | Existing. Gains `settingsVersion` and `savedRules` |
 | POST | `/api/accounts/alpaca` | `{ keyId, secret }`. Replaces `/api/alpaca/paper` |
-| PUT | `/api/accounts/:id/trading` | `{ isOn, isNotOnOldTrader }`; 409 with `TradingBlocker[]` when a [live check](#before-trading-live) fails |
+| PUT | `/api/accounts/:id/trading` | `{ isOn, isNotOnLiveTrader }`; 409 with `TradingBlocker[]` when a [live check](#before-trading-live) fails |
 | POST | `/api/positions/sell` | `SellRequest`: Close and Trim |
 | GET | `/api/settings/copy?from=&to=` | `SettingsComparison` |
 | POST | `/api/settings/copy` | `SettingsCopyRequest`; 409 `settings_changed` when either version moved |
@@ -1237,7 +1237,7 @@ interface SavedRulesChoice {
 }
 
 interface TradingBlocker {
-  code: 'deployment' | 'max_loss_required' | 'exits_not_mapped' | 'old_trader' | 'broker_not_tested' | 'needs_login'
+  code: 'deployment' | 'max_loss_required' | 'exits_not_mapped' | 'live_trader' | 'broker_not_tested' | 'needs_login'
   callerId: string | null
   /** The open purchases without a Max Loss. */
   tradeIds: string[]
@@ -1363,11 +1363,11 @@ None of this has been measured. The numbers in [Acceptance](#acceptance) are pro
 
 ## Build order
 
-UI and API first, brokers after, as the owner asked. The copy contains the broker code from its first commit, so "after" means that **no account is connected before step 7**. Until then nothing can trade, and a setting on screen cannot promise something the server does not do yet.
+UI and API first, brokers after, as the owner asked. The branch contains the broker code from its first commit, so "after" means that **no account is connected before step 7**. Until then nothing can trade, and a setting on screen cannot promise something the server does not do yet.
 
-1. **Copy.** PR #24's steps 1 and 2.
-2. **Dashboard.** PR #29, with its review fixes. It is not in the copy, which is taken from `main`, but its `client/` changes apply to the copy without conflicts. Apply them before removing Performance (PR #24's step 3), because both change `__root.tsx`. It runs on the sample data of `devServer.ts` until step 4.
-3. **Schema and ingest.** PR #24's steps 4 to 7: PR #23's tables with the [additions below](#what-the-schema-needs), the mapper (PR #21) and the worker (PR #31). The worker also writes `ingest_status`.
+1. **Branch.** Create `relaydesk` from `main` and land the open PRs.
+2. **Dashboard.** PR #29, after PR #34. Merge it before removing Performance, because both change `__root.tsx`. It runs on the sample data of `devServer.ts` until step 4.
+3. **Schema and ingest.** Then PR #23's tables with the [additions below](#what-the-schema-needs), the mapper (PR #21) and the worker (PR #31). The worker also writes `ingest_status`.
 4. **API.** Activity, attention, callers, following and trades, the pushed events and `FeedStatus`. From here Settings no longer writes Following, and loses its Callers section.
 5. **Per-Caller settings.** Storage and merge (change 7), then the settings drawer and group edit. Then Copy settings, with `settings_version`, `settings_copies`, `exit_rules` and the offers for [later edits](#later-edits).
 6. **Trading rules.** Changes 1 to 6, 8 to 10, 12, 13 and 16 to 18, "both", and Max Loss required with own exits, with the new unfollow text, the waiting late exits and the notices. The gate and open purchases are best written while step 3 ports the pipeline.
@@ -1375,7 +1375,7 @@ UI and API first, brokers after, as the owner asked. The copy contains the broke
 8. **Close settings**, one at a time, in [this order](#order-to-build-them) (change 15). The Close button can come with step 6.
 9. **Fixed-dollar and contract sizing.**
 
-**An account must never be connected to both traders.** Max Loss checks every position the broker reports, whoever bought it, so both would sell the same one. Disconnect the account in this repo's app first. Its open positions then have only Max Loss in the new one (change 6), so it is best to switch with nothing open.
+**An account must never be connected to both traders.** Max Loss checks every position the broker reports, whoever bought it, so both would sell the same one. Disconnect the account in the live trader first. Its open positions then have only Max Loss in the new one (change 6), so it is best to switch with nothing open.
 
 ### What the schema needs
 
@@ -1504,7 +1504,7 @@ A table check sees one row, so the two checks above cover the account's own sett
 - A limit that spans several brokers.
 - Tightening a trailing stop in steps, taking the next target early, and moving one trade's stop by hand, which RelayDesk offers.
 - More than one Robinhood account per login.
-- Moving users, trades or Following from this repo's database.
+- Moving users, trades or Following from the live trader's database.
 
 ## Not verified
 
