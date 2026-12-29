@@ -3,7 +3,7 @@
  * stay so: this repo is public. They are not evidence of RelayDesk's payload shape.
  */
 export const CALLER_NAME = 'Example Caller';
-export const CONTRACT_TEXT = 'XYZ 2027-01-15 100 CALL';
+export const CONTRACT_TEXT = 'XYZ 2030-03-15 100 CALL';
 export const NOW = new Date('2026-12-29T15:00:00.000Z');
 const MINUTE_MS = 60_000;
 
