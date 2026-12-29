@@ -124,11 +124,11 @@ payload's fields in
 - **Age is checked after mapping, and matters differently for each side.** An
   event is late once it is more than two minutes old.
   - A late buy is `missed` and never bought.
-  - A late trim or sell stays a `callout`. For each account still holding a
-    purchase from that Caller that copies exits, it becomes a sale waiting for
-    the user's approval, whatever their execution mode. It cannot be `missed`,
-    because a `missed` verdict stores no `parse`, so the contract to sell would
-    be lost.
+  - A late trim or sell always asks first (owner's decision, Dec 29, 2026). It
+    stays a `callout`. For each account still holding a purchase from that Caller
+    that copies exits, it becomes a sale waiting for the user's approval,
+    whatever their execution mode. It cannot be `missed`, because a `missed`
+    verdict stores no `parse`, so the contract to sell would be lost.
 - **Judging makes no broker calls.** Today's price check runs before fan-out
   and can hold up every later callout while a broker session stalls. It moves
   into each account's work.
@@ -220,10 +220,10 @@ payload's fields in
     timeout or an answer it can't read as unknown. If it resent by itself, a
     later refusal could hide a first order that arrived.
   - If none of this settles it, the user is told to check.
-- **Proposed: a buy that seems never to have arrived stays open as "not
-  found"**, until the broker shows it or the contract expires. It is never sent
-  again. If it turns up, it becomes an ordinary purchase with its exits. #18 has
-  the steps, under "A buy that arrives late".
+- **A buy that seems never to have arrived stays open as "not found"** (owner's
+  decision, Dec 29, 2026), until the broker shows it or the contract expires. It
+  is never sent again. If it turns up, it becomes an ordinary purchase with its
+  exits. #18 has the steps, under "A buy that arrives late".
 - **A sale that seems never to have arrived waits for approval as the same
   sale.** Its first order may still arrive, for example from a trader that froze
   before sending. So until the broker shows that order, or clearly refused it:
