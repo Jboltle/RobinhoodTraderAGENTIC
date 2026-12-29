@@ -270,6 +270,25 @@ Target: `CalloutSchema` in [`server/src/shared/types.ts`](../../server/src/share
 - **Closes can be posted twice,** as two cards seconds apart. The second must do nothing.
 - **Don't filter on `management` alone.** Another 190 trims and exits have other reason codes.
 
+**"Sold X of Y" is a running total.** X is everything the Caller has sold so far, not the size of the latest sale:
+
+- All 1,136 trim cards that say how many contracts are still running give exactly Y minus X.
+- Of 929 cards that follow another card for the same contract, 896 repeat Y with a higher X. None restarts from what was left.
+
+So selling X/Y of what is still held, on every card, sells too much from the second card on. Sell this share of what the User still holds instead, where the previous X is 0 on the first card:
+
+`(X - previous X) / (Y - previous X)`
+
+For example, a Caller and a User each hold 15 contracts:
+
+| Card | Caller has left | User sells X/Y each time | User sells the new part only |
+| --- | --- | --- | --- |
+| Sold 3 of 15 | 12 | 3, leaving 12 | 3, leaving 12 |
+| Sold 6 of 15 | 9 | 4, leaving 8 | 3, leaving 9 |
+| Sold 9 of 15 | 6 | 4, leaving 4 | 3, leaving 6 |
+
+The other 33 follow-up cards need care. On 15, X had not changed, so there is nothing to sell. On 12, Y had grown, probably because the Caller bought more; the formula handles that if X keeps counting (inferred). On 6, X or Y had dropped, so flag those for review.
+
 **The same call can arrive twice.** Some signals are near copies of another. Within 60 seconds, 50 pairs of entries from different signals had the same contract, usually at the same price and 7 to 20 seconds apart. Each copy has its own `id` and `alertId`, so de-duplicating by id does not catch them. Following both signals would trade the call twice.
 
 ## 6. Zod sketch
@@ -393,12 +412,11 @@ Do not use the tooling on PR #16 for this:
 
 ### Open questions
 
-1. In a message such as "Sold 3 of 15", is the first number a running total or only the latest sale? It decides how much a second trim should sell.
-2. Does an Average ever arrive as an entry? Nothing seen so far shows one, but some repeat entries are unexplained.
-3. What do the seven signals without contracts represent, and does any RelayDesk response say which contract to use?
-4. Which `signalId`s belong to one Caller? The names suggest the grouping, but no field confirms it.
-5. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
-6. Does every entry that reaches a running bot get a socket frame? The live run had one example.
-7. What does `/api/signals/{id}/history` return? The path itself is inferred, and no body has been recorded.
+1. Does an Average ever arrive as an entry? Nothing seen so far shows one, but some repeat entries are unexplained.
+2. What do the seven signals without contracts represent, and does any RelayDesk response say which contract to use?
+3. Which `signalId`s belong to one Caller? The names suggest the grouping, but no field confirms it.
+4. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
+5. Does every entry that reaches a running bot get a socket frame? The live run had one example.
+6. What does `/api/signals/{id}/history` return? The path itself is inferred, and no body has been recorded.
 
 Commit only fixtures with invented ids, names, prices and message text. For what RelayDesk permits, see the Terms of Service section of the feasibility note in [PR #25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25).
