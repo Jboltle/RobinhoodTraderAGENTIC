@@ -159,15 +159,20 @@ The client already runs **Vite + TanStack Start/Router + React Query + Table** (
 
 ### 6.1 Design direction (RelayDesk-inspired, product-owned)
 
+Grilling spec: [`docs/specs/0003-dashboard-relaydesk-ui.md`](../specs/0003-dashboard-relaydesk-ui.md).
+
 | RelayDesk idea | Our product |
 |----------------|-------------|
-| Activity inbox | **Activity** — global feed of entries (all signals we ingest); filter by Following |
-| Bots / signals list | **Callers** — follow/unfollow per account (no “install bot”) |
-| Trades table | **Decisions / trades** — per-account outcomes (keep [`TradesTable`](../../client/src/components/TradesTable.tsx) patterns, new shell) |
-| Bot settings | **Trade settings** per account — size, execution mode, max loss ([`settings` route](../../client/src/routes/settings.tsx)) |
-| Broker connection | **Connect** — Robinhood / SnapTrade (unchanged flows) |
+| Activity inbox | **Activity** — ledger, filters, reason badges, detail drawer; **followed-only** default (server + UI) |
+| Bots / signals list | **Caller profiles** — follow/unfollow; map `signalId` → caller; **no bots** |
+| Bot trade settings | **Per-caller behavior overrides** + account defaults + **group edit**; risk tiers Standard / High / Speculative (`settings_only` v1) |
+| Positions / risk KPIs | **Book** — open positions, estimated risk, concentration (when broker connected) |
+| Trades table | **Decisions** — RelayDesk-style status badges where applicable |
+| Broker connection | **Connect** — UI in this phase; Alpaca/Robinhood execution wired after API/UI ship |
 
-**Differentiator:** Single app for **copy people you follow** with your broker and rules—not configuring RelayDesk automation.
+**Differentiator:** Follow **people** with **per-caller sizing/stops** on a **platform-agnostic behavior layer**; brokers are adapters only.
+
+**RelayDesk gaps worth adopting** (bundle/UI inventory): activity detail drawer, reason-code copy, parse classification chips, trade state badges, signal history on caller profile, daily loss budget panel—see spec § inventory.
 
 ### 6.2 Route map (proposed)
 
@@ -231,8 +236,9 @@ Use **file-based routes** ([`src/routes/`](../../client/src/routes/)), `createFi
 | **2** | `mapToCallout` + ingest poller + pipeline entry | — | Stale-ingest alert |
 | **3** | `GET /api/v2/activity` + `/api/callouts` adapter | `api.ts` + types | — |
 | **4** | SSE ingest notifications | `/activity` route + shell | — |
-| **5** | Caller upsert from `signalName` | `/callers` Following UI | — |
-| **6** | Decommission listener + `messages` | Book/settings visual pass; home → Activity | Remove Discord secrets |
+| **5** | Caller upsert + `CallerBehaviorOverride` API | `/callers` + group edit + per-caller forms | — |
+| **6** | `resolveBehavior` → `SizedIntent` (no live broker yet) | Book + KPI stubs | — |
+| **7** | Decommission listener + `messages` | Polish; wire Alpaca/RH adapters to `SizedIntent` | Remove Discord secrets |
 
 ---
 
