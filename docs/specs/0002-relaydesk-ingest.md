@@ -380,13 +380,13 @@ These rules hold for all:
 7. **Own exits do not rest at the broker as stop orders.** Robinhood refused every cancel of one in production, which blocked every other exit of that contract. The trader watches the price instead.
 8. **The highest price since the fill is saved before a stop is worked out from it** (`trades.peak_price`), so a restart can't loosen a stop.
 
+Max Loss waits for none of this. It runs in a check of its own, and can take over from any other sale.
+
 #### Target names
 
-- **Two targets with the same gain are one target.** Today's settings allow them, and the second then never sells its share. Their shares are added up when settings are saved, and again when rules are read. So a gain names exactly one target of a purchase.
+- **Two targets with the same gain are one target.** Today's settings allow them, and the second can then lose its share, because sales are counted by gain. Their shares are added up when settings are saved, and again when rules are read. So a gain names exactly one target of a purchase.
 - The gain is compared as a number and written without extra zeros: 50 and 50.0 are both `target-50`, and 12.5 is `target-12.5`.
 - **A target that has sold stays sold on later days.** The key contains the day, so a new day alone would allow it again. Before a target sells, the trader looks at all sales of that purchase that cover it, whatever the day. It sells again only for contracts that such a sale left unsold when it ended.
-
-Max Loss waits for none of this. It runs in a check of its own, and can take over from any other sale.
 
 ### Max Loss
 
