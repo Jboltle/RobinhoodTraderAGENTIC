@@ -3,7 +3,7 @@
 Status: draft; to be built in this repo on the branch `relaydesk` (owner's decision, 2026-12-29); live orders are blocked on the [go-live gate](#go-live-gate)
 Produced by: grilling session, 2026-12-29, revised the same day after review (see `CONTEXT.md` for glossary — Callout, Caller, Disposition, Following)
 
-> **What is proven.** A signed-in capture on 2026-12-29 showed option **entries** arriving with contract, side and price in fixed fields. In all 7,790 captured items there is **no structured exit**: the 3,870 messages about open positions have text, but no symbol, contract or alert id. No field marks an Average. A 40-minute live run the same day read 15 new items, and its WebSocket frames carried no trade data. **That run is a small sample, so what rests on it alone, delay and WebSocket, is marked provisional.** Field names and evidence are in the signal shape reference ([#26](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/26)); what is still unanswered is in the feasibility checklist ([#25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25)).
+> **What is proven.** A signed-in capture on 2026-12-29 showed option **entries** arriving with contract, side and price in fixed fields. In all 7,790 captured items there is **no structured exit**: the 3,870 messages about open positions have text, but no symbol, contract or alert id. Most trims and exits do name the contract in that text. No field marks an Average. A 40-minute live run the same day read 15 new items, and its WebSocket frames carried no trade data. **That run is a small sample, so what rests on it alone, delay and WebSocket, is marked provisional.** Field names and evidence are in the signal shape reference ([#26](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/26)); what is still unanswered is in the feasibility checklist ([#25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25)).
 
 ## Problem Statement
 
@@ -11,7 +11,7 @@ The Discord user token behind the Listener has been invalidated, so no new Messa
 
 ## Solution
 
-Make RelayDesk the only source of callouts. A small worker signs in with a refreshed Firebase token, listens on RelayDesk's socket and reads its activity feed. Each alert is stored raw, once, as an **Ingest event**. A structured mapper turns it into a **Callout**, with no Jev or LLM call, or records why it can't. The trader then writes one work item per connected broker account and runs the accounts independently, so a crash or a slow broker affects only the account it happens to.
+Make RelayDesk the only source of callouts. A small worker signs in with a refreshed Firebase token, listens on RelayDesk's socket and reads its activity feed. Each alert is stored raw, once, as an **Ingest event**. A structured mapper turns it into a **Callout**, with no Jev or LLM call. Entries come from fixed fields only; trims and exits are read from the message text by fixed rules. What it can't read, it records with the reason. The trader then writes one work item per connected broker account and runs the accounts independently, so a crash or a slow broker affects only the account it happens to.
 
 **"Account" always means one connected broker account, never a login.** One login can connect several, and each has its own Following, per-Caller settings, sizing, exits, limits, no-price setting and slippage. One callout can be bought on one of a user's brokers and skipped on another.
 
@@ -27,7 +27,7 @@ All of this is built on the branch `relaydesk` and runs in the Railway environme
 | WebSocket signal frame | Tells the worker to read the activity feed now. Never stored, never a trade. |
 | Structured trade fields in the item | Input to the **structured mapper**. Not a Callout until validated. |
 | Mapped alert with Disposition `callout` | **Callout**: same meaning as today, an options trade instruction |
-| `signalId`, `signalName` | One **feed**, and its name. The nearest thing to a **Caller**: each feed gets its own Caller row with our own id. One person can post on up to three feeds; following whole Callers is an [open question](#further-notes). RelayDesk's list of items is always "the activity feed" here. |
+| `signalId`, `signalName` | One **feed**, and its name. A **Caller** can have several: see [Callers and their feeds](#callers-and-their-feeds). RelayDesk's list of items is always "the activity feed" here. |
 | A user's copy-trade selection | **Following**: whose entries this account buys |
 
 _Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
@@ -35,7 +35,7 @@ _Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
 ## User Stories
 
 1. As a trader, I want callouts sent to my broker within seconds of reaching our database, so that I get a price close to the Caller's.
-2. As a trader, I want callouts read from structured fields instead of interpreted from text, so that the ticker, strike, expiration and side are the ones that were called.
+2. As a trader, I want buys read from structured fields instead of interpreted from text, so that the ticker, strike, expiration and side are the ones that were called.
 3. As a trader, I want to follow Callers (people), so that I never have to configure a bot.
 4. As a trader, I want buys never placed from a Caller I don't follow, enforced on the server, so that it holds while my dashboard is closed.
 5. As a trader who copies exits, I want a Caller I unfollowed to still close what I bought from them, so that I am not left holding it.
@@ -53,6 +53,8 @@ _Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
 17. As the operator, I want ingest to run 24/5 on Railway and refresh its own Firebase token, so that it needs neither a headless browser nor an hourly login.
 18. As the operator, I want an alert when ingest stops, so that a silent failure doesn't cost a session.
 19. As the operator, I want the raw JSON kept long enough to diagnose and replay when RelayDesk changes its shape.
+20. As a trader who copies exits, I want to set how much each trim sells, so that a Caller's updates take profit at my pace.
+21. As a trader, I want following a Caller to cover every risk feed they post on, so that I miss neither their trades nor their exits.
 
 ## Implementation Decisions
 
@@ -76,13 +78,27 @@ _Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
 - **Auth is a token refresh loop** ([#20](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/20)). `RELAYDESK_FIREBASE_REFRESH_TOKEN` lives in Railway secrets; no email or password is stored anywhere. If the login is refused for good, the worker stays up, stops reading and reports unhealthy until it gets a new token.
 - **RelayDesk's URLs, sign-in and field names stay inside the worker and the mapper**, so a change to its API touches one place. The UI never talks to RelayDesk; it reads our Postgres through our API and SSE. Layout and components belong to spec 0003 ([#22](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/22)).
 
+### Callers and their feeds
+
+**Following covers the whole Caller**: every risk feed they have, and no test feeds (owner's decision, 2026-12-29). RelayDesk gives one Caller up to three feeds, such as "Riley Alerts" and "Riley Alerts — High Risk", but posts all their messages under one of them. For 47% of the exits that name a contract we know, the entry exists only under another feed.
+
+- **Exits are matched by Caller, never by `signalId`.** An exit reaches what was bought from any of that Caller's feeds.
+- **A new feed of a followed Caller is followed at once.** Whether its risky callouts are bought is up to the [risky settings](#risky-callouts).
+- **The feed still counts for two things**: the risk label, and [another entry in a contract still held](#the-same-contract-again).
+
+RelayDesk doesn't say which feeds belong together. **Proposed:**
+
+- **Feeds with the same name apart from the risk label are one Caller**, ignoring case, spaces and dashes. Every other feed starts as a Caller of its own.
+- **The operator is told about each new feed**, and can move it to another Caller or mark it as a test feed. Moving it changes the Caller on its events, trades, notices, follows and per-Caller settings in one transaction. If both Callers have settings on an account, the ones of the Caller it moves to stay.
+- **A feed with "test" or "testing" as a word in its name is a test feed.** Its items are stored and judged `not_callout`: they buy nothing, sell nothing and open no notice. It is not in the list of Callers.
+
 ### Data
 
 The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `26d0fea`.
 
-- **`ingest_events`**: `external_id`, `occurred_at`, `captured_at`, the Caller, `raw` jsonb. Never updated by the trader.
+- **`ingest_events`**: `external_id`, `occurred_at`, `captured_at`, the Caller, the feed, `raw` jsonb. Never updated by the trader.
 - **`ingest_verdicts`**: one per event, opened by a trigger on insert. Holds the claim, the Disposition, `parse` (present exactly when it is `callout`), `reason`, and a stable `code` when it is `failed`.
-- **`callers`**: keyed by our own uuid, with the RelayDesk id and the Discord id beside it as separate unique columns. A Caller who gains a Discord id later keeps their followers. No Discord id has been seen in a payload.
+- **`callers`**: keyed by our own uuid, with the Discord id beside it as a separate unique column. RelayDesk's ids sit in **`caller_feeds`**: one row per `signalId`, with its Caller, name, risk label and whether it is a test feed. A Caller who gains a Discord id later keeps their followers. No Discord id has been seen in a payload.
 - **`accounts`**: one per connected broker account, holding all of its own rules. `users.selected_account_id` only says which one the dashboard shows. The trader never reads it.
 - **`trades`** and **`exit_lots`**: one decision per account per event, and which purchases each sell closes.
 
@@ -98,7 +114,7 @@ For the rules in this spec it also has:
 - **Saved exit rules** (`trades.exit_rules`), **`settings_copies`** and `settings_version` on `accounts`, all defined in spec 0003. See [Which exit rules apply](#which-exit-rules-apply).
 - **`buy_unpriced_callouts` and `slippage_pct`** on `accounts`, and the checks that keep an unbounded buy out of the database. See [Entries with no price](#entries-with-no-price).
 
-Not in it yet: the feed (`signalId`) on each event, because `raw` can be cleared while a purchase is still held; an entry size with no default; and marks on `trades` for a sale that [seems never to have arrived](#a-sale-that-seems-never-to-have-arrived) and a buy that is [not found yet](#a-buy-that-arrives-late-proposal).
+Not in it yet: `caller_feeds`, and the feed on each event, because `raw` can be cleared while a purchase is still held; `caller_trim_pct` on `accounts` and `caller_settings`, with no default; one [trim record](#how-much-a-trim-sells) per message and purchase (`caller_trims`); an entry size with no default; and marks on `trades` for a sale that [seems never to have arrived](#a-sale-that-seems-never-to-have-arrived) and a buy that is [not found yet](#a-buy-that-arrives-late-proposal).
 
 **Retention (proposed).** `raw` holds Callers' own words. Keep it 90 days for events that no trade or open notice refers to, then delete those events. Events behind a trade stay, but their `raw` can be cleared, as when permission ends. List queries never select `raw`.
 
@@ -109,9 +125,11 @@ The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), 
 | Event | Disposition | Code |
 | --- | --- | --- |
 | No usable id, or wrong types | `failed` | `invalid_alert` |
-| Labelled `management`: about a position the Caller already holds | `failed` | `management_message` |
-| Commentary that names no symbol or contract | `not_callout` | |
-| Any other non-entry, including anything that looks like an exit | `failed` | `unsupported_event` |
+| Anything from a [test feed](#callers-and-their-feeds) | `not_callout` | |
+| Message that announces a full exit or a trim, [matched with certainty](#exits-from-messages) | `callout`, a Sell or a Trim | |
+| Message that may announce one, but is unclear or not matched | `failed` | `exit_unmatched` |
+| Any other message: an Average, a price update that suggests no sale, commentary | `not_callout` | |
+| Any other non-entry | `failed` | `unsupported_event` |
 | Entry not labelled the way observed entries are | `failed` | `unrecognized_entry` |
 | Entry that names a symbol but no option contract: stock, or an incomplete option | `failed` | `missing_contract`; #21 returns `invalid_alert` today |
 | Entry with any other missing, malformed or contradictory field, or an expired contract | `failed` | `invalid_alert` |
@@ -123,28 +141,92 @@ The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), 
 - **Age is the current time minus RelayDesk's `occurredAt`**, never capture time or "this row is new to us". The feed can return old alerts, so a row stored a second ago may be hours old. An event whose time can't be read, or lies more than a minute in the future, is `failed`: its age is unknown, so it never trades.
 - **If the verdict can't be saved, nothing trades.** Today the failed write is logged and the trade goes ahead, and the event is then picked up and traded again. Every `failed` or `missed` verdict carries a reason, and `failed` a code, because the database refuses it otherwise. An event whose verdict keeps failing alerts the operator and does not stop the events after it.
 - **Judging makes no broker calls.** Today's price check runs before any account starts and can hold up every later callout. It moves into each account's own work.
-- **Exits are not mapped yet**, because RelayDesk sends none with its contract in fixed fields. The rules below apply to exits as soon as one is, and to [messages that may be exits](#messages-that-may-be-exits) already.
+- **The mapper reads a message, and judging matches it.** Which of the Caller's trades are open is looked up in our database, in the same transaction as the verdict. The verdict then names the contract, so every account sells the same one. A trim carries no amount, only that each account's own % applies.
+- **#21 reads no messages yet.** It returns `management_message` for all of them.
 
-### Messages that may be exits
+### Exits from messages
 
-RelayDesk sends no structured exits. Trims, exits and some Averages come as `source_message` items with `reasonCode: management`. All 3,870 in the capture have text only: no symbol, contract or alert id. They are judged `failed` with `management_message`. Most messages that announce a trim or an exit do name a contract in their text. Whether to copy those is an [open question](#further-notes); until the owner decides, nothing here reads them.
+RelayDesk sends no structured exits. Trims and exits come as messages with text only. **They are copied from that text** (owner's decision, 2026-12-29), by fixed rules and without a model. Every message is read, whatever its `reasonCode`: most say `management`, but 190 captured trims and exits don't.
 
-- **Such a message never sells anything by itself**, on time or late. It buys nothing either, so an Average in one is not copied.
-- **A sale needs a certain match.** The item must name, in fixed fields, the Caller, the exact contract, and whether it is a Trim or a Sell. The account must also hold a recorded purchase of that contract from that Caller. The message's text, a ticker alone, its timing, or the fact that the account holds only one position from that Caller are never enough.
-- **What the user sees:**
-  - The message is in Activity, as an update on the Caller's own position.
-  - An account holding a purchase from that Caller that copies exits also gets one notice under Needs attention: "check if this was an exit". It lists the positions held from that Caller, and the user can close or trim them. Only that press sells.
-  - Where every such purchase uses own exits, there is no notice.
-- **Own exits and Max Loss work as always.** They watch the price at the broker and need nothing from RelayDesk.
-- **So no Caller's exit is copied automatically.** "Both" acts like own exits. A purchase on the Caller's exits alone closes only when the user closes it or its Max Loss, if set, is reached. The dashboard must say this next to the choice.
+**What a message says**
+
+| Message | Read as | What it sells, for purchases that copy exits |
+| --- | --- | --- |
+| "Fully out", "sold all", "position closed", "Sold 10 of 10" | Sell | Everything still open |
+| An automatic "Close or trim" price update, such as "+25%, close or trim" | Trim | The user's trim % |
+| The Caller's own trim, such as "Sold 2 of 10" or "trimming here" | Trim | The user's trim %. **Proposed:** we don't know yet whether "2 of 10" is that sale or the total so far, and copying a total again and again would sell too much. |
+| Conditional, negated or contradictory, or cut off by RelayDesk | Unclear | Nothing; flagged |
+
+A message that says both is a Sell. Prices and stops in the text are not used, such as "set SL to breakeven": the user's own close settings do that. The sale is a market order, as today.
+
+**Which trade it means**
+
+| The message names | Result |
+| --- | --- |
+| The full contract: ticker, strike, call or put, and expiration | Sells from purchases of that contract from that Caller |
+| A ticker in which the Caller has **exactly one open trade**, and nothing that contradicts it | The same, for that contract |
+| Anything else: several open trades in the ticker, no ticker, a contract that fits none of the Caller's entries | **Flagged** |
+
+**Proposed details:**
+
+- **An "open trade" is the Caller's, not the user's.** It is a contract that any of their feeds entered, that has not expired, and that no Sell matched since. If the user skipped one of two trades, a ticker alone could mean the other one.
+- **A ticker alone is also flagged when another trade may exist that we can't see**: a [gap](#source-and-capture) nobody acknowledged, an earlier event of that Caller without a verdict, or an entry in that ticker whose contract we couldn't read. The operator can clear that last one.
+- **Several open trades stay flagged even if a strike narrows them down.** The decision allows only a full contract or a ticker with one open trade.
+- **An exit never sells what was called after it.** It reaches only purchases whose entry was posted before it.
+
+**What flagged means:** nothing is sold. The message is in Activity. Each account that holds a purchase from that Caller that copies exits gets one notice under Needs attention: "check if this was an exit", with Close and Trim for each position it may mean. Only that press sells.
+
+Of the 1,925 captured trims and exits, 86% name a contract the Caller had entered, and about 4% more fit a single open trade. **It depends on the Caller:** bot-made cards nearly always name the contract, people writing in their own words rarely do. The dashboard should say so for a Caller whose exits are mostly flagged.
+
+**An account that asks before trading also asks for copied exits**, as today. "Automatically" applies to accounts set to immediate.
+
+### How much a trim sells
+
+**Every "Close or trim" update trims by the user's %, also when it repeats** (owner's decision, 2026-12-29). They are automatic price updates, up to 53 for one contract, and the owner chose this knowing that.
+
+- **The setting is `callerTrimPct`**, above 0 and up to 100, per broker account and, if the user wants, per Caller. **It has no default.** Without it an account can't use the Caller's exits or both: trading can't be turned on, and a buy is refused as `caller_trim_required`. If it is missing all the same when a trim comes, the trim is flagged. A Sell needs no %.
+- **Still open: % of what?** Of the contracts first bought, or of what is left. The owner has been asked, and nothing below depends on it. With 10 contracts and 25%:
+
+| The % is of | Contracts sold by each update | All sold after |
+| --- | --- | --- |
+| What was bought | 2, 3, 2, 3 | 4 updates |
+| What is left | 2, 2, 2, 1, 0, 1, 1, 0, 0, 0, 1 | 11 updates |
+
+"Bought" means what filled. "Left" leaves out contracts that another sale is already selling.
+
+**When the % is less than one contract (proposal):** nothing is sold yet, and the fraction is kept for that purchase's next trim. Whole contracts go out, and the rest carries over, as own targets do today. One contract at 25% is sold by the fourth update. Selling at least one each time would close a small position on the first update; dropping the fraction would never trim it. Activity says "Too small to trim: a quarter of a contract is kept for the next one."
+
+**The same message never trims twice:**
+
+- One item is stored once, by its `id`, and gives each account one work row and one trade.
+- **Each trim saves one record per message and purchase**, with its share, the contracts sold and the fraction kept. It is unique, and is saved in the same transaction as the sale, also when nothing is sold. A restart finds it and does nothing more.
+- An order with an unknown answer keeps its order id, by the [usual rules](#a-sale-that-seems-never-to-have-arrived).
+- **Proposed:** two items with different ids are one message when the Caller, the text and `occurredAt` are all the same. The second is `not_callout`. The same text at another time is a new update, and trims.
+
+**Beside the other exits.** The [rules for several exits](#when-several-exits-fire-at-once) apply. For trims that means:
+
+| Beside | What happens |
+| --- | --- |
+| Own targets, with "both" | Each sells its own share. An update at +25% and an own target at +25% can both sell at the same moment. A target still sells its share of what was bought, but never more than is left. **Proposed:** a copied trim doesn't count as a target, so it doesn't start breakeven or a trailing stop. |
+| Own stops, time stop and end-of-day close | They close whatever the trims left. |
+| Max Loss | Never waits for a trim. It takes over a trim's sale that got no answer, and leaves a market sale that is working to finish. |
+| A limit sale still waiting to fill, such as an own target | The trim never cancels it and sells only what is free. **Proposed:** what it couldn't get is not made up later. A Sell does take those contracts back. |
+| A sale waiting for approval that was never sent | It holds nothing, so the trim goes ahead. On approval the waiting sale is cut to what is left. |
+| A sale that may already have been sent | Its contracts stay taken. The trim sells from the rest. |
+| A buy that has not fully filled | The unfilled rest is [cancelled](#when-the-buy-has-to-be-cancelled), as for any copied exit. |
+| Another closing message seconds later | Nothing is left, so it does nothing. |
+
+- **Several purchases of one contract** from that Caller, from any feed, are each trimmed by their own % and keep their own fraction. They go out as one sale.
+- **If the broker refuses a trim,** it is over and the user is told. The next update trims its own share, not the refused one as well.
+- **Trims that wait for approval (proposal)** are late ones, those that come while the market is closed, and all of them on an account that asks first. Their share and fraction are worked out on approval; a rejected one changes nothing. After an outage there can be dozens, so the dashboard shows them as one group per position, with one button for all. A Sell for the same position ends them.
 
 ### If a stock alert arrives
 
 **"RelayDesk sends options only" is an assumption.** The capture analysis has not confirmed it. A stock alert must be safe either way:
 
 - **A stock entry is never bought.** It is `failed` with `missing_contract`. The code alerts the operator, because it may mean the assumption is wrong.
-- **A stock exit sells nothing by itself.** It is `failed` like any exit we can't map, and opens a "check if this was an exit" notice on accounts holding a purchase from that Caller that copies exits.
-- **An exit that names a ticker but no contract never sells options on that ticker.** Today such an exit is matched to one of the Caller's recent option entries. That is not carried over.
+- **A stock exit sells nothing by itself.** It is `failed` like any exit we can't match, and opens a "check if this was an exit" notice on accounts holding a purchase from that Caller that copies exits.
+- **An exit that names only a ticker can't close an option by mistake.** A stock entry in that ticker is an entry whose contract we couldn't read, so the exit is [flagged](#exits-from-messages). Today such an exit is matched to one of the Caller's recent option entries. That is not carried over.
 - **Planning refuses any RelayDesk callout that is not an option**, so a later mapper change can't start trading stock by accident.
 
 Supporting stock callouts would be a new decision for the owner.
@@ -158,7 +240,7 @@ Supporting stock callouts would be a new decision for the owner.
 | Unfollowed, holds nothing from them | nothing | nothing | nothing |
 
 - "Nothing" means no trade and no record. An Average is never copied. An entry that may be one [waits for approval](#the-same-contract-again).
-- **A copied exit sells only what was bought from that Caller**, and never more than the broker says the account holds. With no such purchase it sells nothing. A purchase whose fill is not known yet counts as held until the broker says otherwise. Today's fallback to the whole position is not carried over.
+- **A copied exit sells only what was bought from that Caller**, and never more than the broker says the account holds. With no such purchase it sells nothing. **A purchase whose order has not ended counts as held, even if our records show nothing open.** A buy of 3 can have 1 filled and sold while the other 2 still fill. So planning includes every account with such a purchase, followed or not. Today's fallback to the whole position is not carried over.
 - **Following defaults to nobody and is always an explicit list.** "Everyone, including future Callers" is gone.
 - **Each row of this table is decided per broker account.** Two accounts under one login are two accounts here: each has its own follows, purchases, daily limits and notices, and a purchase on one never sells on the other.
 - **Unfollowing a Caller, or turning the account's trading off, cancels their buys that wait for approval or have not filled**, by the [cancel table](#when-the-buy-has-to-be-cancelled). What has filled stays. With trading off (`trading_enabled`), a new buy is recorded as `trading_off` and not sent. Both are read again just before a buy is sent.
@@ -170,7 +252,7 @@ Supporting stock callouts would be a new decision for the owner.
 
 ### The same contract again
 
-Decided by the owner on 2026-12-29. What counts is the **feed** (`signalId`), not the Caller, so this holds however feeds are grouped into Callers later.
+Decided by the owner on 2026-12-29. What counts is the **feed** (`signalId`), not the Caller.
 
 | A new entry in a contract this account already has | What happens |
 | --- | --- |
@@ -180,18 +262,18 @@ Decided by the owner on 2026-12-29. What counts is the **feed** (`signalId`), no
 
 - **"Still holds"** means that a purchase from that feed in exactly that contract is open, or that a buy of it may still fill: sending, working, or [not found yet](#a-buy-that-arrives-late-proposal). It is decided per broker account.
 - **Why it waits:** no field says whether a second entry is an Average or a new trade. An Average is never copied, so the user decides. The waiting buy says so: "Riley called this again. You still hold 2."
-- **Two feeds give two purchases.** Each is sized by itself, so together they can cost twice the usual amount. Each has its own exits and Max Loss. The capture has 49 such pairs less than 20 seconds apart. Every other limit still applies to each buy, such as trades per day and the largest share for one contract.
+- **Two feeds give two purchases.** Each is sized by itself, so together they can cost twice the usual amount. If both feeds are one Caller's, an exit reaches both purchases, and they share a [Max Loss in dollars](#max-loss-in-dollars). This should be rare: all 49 captured pairs less than 20 seconds apart include a test feed, which no longer trades. Every other limit still applies to each buy, such as trades per day and the largest share for one contract.
 - **The ticker cooldown decides neither case.** By default it blocks a ticker for 5 minutes after a buy, so it would skip the second feed's buy, and also an entry that should wait. It still applies to other contracts of that ticker, and to a contract that is no longer held.
 
 ### Which exit rules apply
 
-The exit choice, the targets and Max Loss are looked up **for each purchase**, in this order:
+The exit choice, the trim %, the targets and Max Loss are looked up **for each purchase**, in this order:
 
 1. the purchase's own `trades.exit_rules`, if set;
 2. the Caller's `caller_settings`;
 3. the broker account's settings in `accounts`.
 
-- **`exit_rules` is a complete set.** It holds the exit choice, targets, Max Loss and all close settings: `exitMode`, `trimLevels`, `maxLossPct`, `maxLossUsd`, `breakevenAfterTarget`, `progressiveStop`, `trailingStopPct`, `trailingStart`, `timeStopMinutes`, `timeStopAtMinute` and `endOfDayCloseMinutes`. When it is set, everything comes from it. In it, both 0 and empty mean off, not "look further". It is empty unless a settings copy filled it.
+- **`exit_rules` is a complete set.** It holds the exit choice, targets, Max Loss and all close settings: `exitMode`, `callerTrimPct`, `trimLevels`, `maxLossPct`, `maxLossUsd`, `breakevenAfterTarget`, `progressiveStop`, `trailingStopPct`, `trailingStart`, `timeStopMinutes`, `timeStopAtMinute` and `endOfDayCloseMinutes`. When it is set, everything comes from it. In it, both 0 and empty mean off, not "look further". It is empty unless a settings copy filled it.
 - **This applies everywhere**: exits on time, late exits, notices, own exits and Max Loss. An account can hold two purchases from one Caller where only one copies exits. A Trim or Sell then closes only that one, and a notice needs at least one such purchase.
 - **An exit is planned for every account holding a purchase from the Caller.** The rules are looked up when the account's work runs. Notices are the exception: they are decided when the event is planned.
 - **The purchases, `accounts` and `caller_settings` are read in one database snapshot**, by the account's work and by the own-exit and Max Loss checks. A settings copy is then seen whole or not at all. Reading them separately could pair the new Max Loss with a purchase read before its old rules were saved, and sell it at once.
@@ -217,7 +299,14 @@ This is the default; the owner may still change it. Within one broker account, o
 - `exit_rules` on each open buy there that the change would affect, holding the rules that applied until then, so the copy can't sell it at once. This includes buys that are waiting, sending or not filled, and leaves rules saved by an earlier copy alone;
 - one `settings_copies` row.
 
-It moves no purchase, waiting sale, work row or notice. **Locks:** the copy locks the destination's `accounts` row with `for no key update`, never `for update`. Saving any trade checks that its account exists, and `for update` makes that check wait, so a Max Loss record would wait too.
+The `settings_copies` row is always part of that transaction: it is what makes the database refuse a copy to or from another user's account.
+
+It moves no purchase, waiting sale, work row or notice. **Locks, in this order:**
+
+1. **Both `accounts` rows, source and destination, in id order**, with `for no key update`. With only the destination locked, copying A to B and B to A at the same moment swaps their settings. In any other order the two copies deadlock.
+2. **The destination's open and unfilled buys, in id order**, before writing their `exit_rules`. Sales lock purchases in the same order, so the two can't deadlock.
+
+The lock on `accounts` is never `for update`. Saving any trade checks that its account exists, and `for update` makes that check wait, so a Max Loss record would wait too.
 
 `for no key update` does not hold up new buys either. **So every buy first locks its `accounts` row with `for share`**, in the transaction that saves it. A buy saved at the same moment is then either seen by the copy or made after it. Max Loss never takes that lock. A buy with no `trades` row yet counts as made after the copy.
 
@@ -231,11 +320,11 @@ Saved rules must not leave a position less protected than its owner thinks (deci
 
 **Only the account's own settings decide how much an entry buys.** A share count, contract count or dollar amount in an alert is ignored.
 
-- **There is no starting amount** (owner's decision, 2026-12-29). `optionsSmallPct` is empty on a new broker account, not today's 0.5%, and the user must set it before anything trades:
+- **There is no starting amount** (owner's decision, 2026-12-29). The setting is `entryPct`, one percentage of buying power in place of today's Small, Medium and Full (spec 0003). It is empty on a new broker account, and the user must set it before anything trades:
   - Trading can't be turned on for an account without it, on paper either.
   - A buy with no amount by the settings that apply to it is refused as `entry_size_required`. This is checked again on approval.
   - Exits and Max Loss never need it.
-- The mapper leaves `sizeHint` and `positionSize` null. No size word has been seen in RelayDesk's fields, so every option entry uses the Small percentage of buying power (`optionsSmallPct`), the Caller's own if one is set. The Full percentage and the single-contract cap still limit it.
+- The mapper leaves `sizeHint` and `positionSize` null. No size word has been seen in RelayDesk's fields, so every entry uses `entryPct`, the Caller's own if one is set. The single-contract cap still limits it.
 - Today's trader lets a count or dollar amount in the callout override the percentage. That code is removed for entries, so a later mapper cannot bring it back.
 - How much an exit sells is a separate question, answered under [Who trades](#who-trades).
 
@@ -358,7 +447,7 @@ A sale that waits because it was late or the market was closed was never sent. I
 
 ### When the fill is not recorded yet
 
-A copied exit sells what is still open of that Caller's purchases, and "open" starts from the filled quantity. Fills reach us late, up to 30 seconds after the order, and stock fills are never recorded today. **So "nothing open" is never concluded from our records alone.** The account's own step first reads each unsettled purchase from the broker, by order id:
+A copied exit sells what is still open of that Caller's purchases, and "open" starts from the filled quantity. Fills reach us late, up to 30 seconds after the order, and stock fills are never recorded today. **So "nothing open" is never concluded from our records alone.** The account's own step first reads each unsettled purchase from the broker, by order id. **Unsettled means that its order has not ended**: sending, working or partly filled, whatever our records show as open.
 
 | The purchase, as the broker reports it | The exit |
 | --- | --- |
@@ -394,9 +483,10 @@ A copied exit sells what is still open of that Caller's purchases, and "open" st
 
 A Caller's exit, the purchase's own exits, a Close or Trim button, an approved sale and Max Loss can all reach for the same contracts. Today approvals and own targets skip the per-account queue, and nothing reserves contracts.
 
-- **Every sale reserves its contracts first.** In one short transaction: lock the purchases in id order (`for no key update`), then *in a second statement* work out what is open, then save the trade and its `exit_lots`, and commit. The broker is called only after that, so no lock is ever held during a broker call.
+- **Every sale reserves its contracts first.** In one short transaction: lock the purchases in id order (`for no key update`), then *in a second statement* work out what is open **and which targets have already sold**, then save the trade and its `exit_lots`, and commit. The broker is called only after that, so no lock is ever held during a broker call.
+- **What is open is worked out from the saved sales, not read from a stored total.** A Max Loss sale can save its links without waiting for the lock, and then the total is still too high. An exit that trusted it would be refused again and again.
 - **What counts as sold**: every saved sale that is sending, working or filled, *including one with no broker order id yet*. Leaving those out is what lets two sales take the same contracts. A cancelled or failed sale counts only what it filled. A sale waiting for approval reserves nothing, and is sized again when approved. The exception is [one that may already have been sent](#a-sale-that-seems-never-to-have-arrived), which keeps its contracts, also after a rejection.
-- **The database checks it too.** At commit, the live sales linked to a purchase may not exceed what it filled. The check counts Max Loss sales but never refuses one. A purchase whose fill can't be read is checked against its ordered quantity.
+- **The database checks it too.** At commit, the live sales linked to a purchase may not exceed what it filled. The check counts Max Loss sales but never refuses one. A purchase whose fill can't be read is checked against its ordered quantity. The latest fill is therefore saved before the sale, or selling 3 is refused while only 1 is recorded.
 
 ### When several exits fire at once
 
@@ -407,7 +497,7 @@ Own exits are targets, breakeven, trailing, progressive and time stops, and the 
 These rules hold for all:
 
 1. **The first to reserve the contracts sells them.** Every exit uses the reservation above. One that comes second is sized from what is left. If nothing is left, it sends nothing and says the contracts are already being sold.
-2. **One check sends at most one sale per purchase.** A purchase's own exits are judged together, from one price. If several are due, the one that sells the most goes out. **Targets the price passed since the last check count as one exit**: one sale for all of them together, under the name of the highest. The sale records every target it covers, so none of those sells again. A target the user adds later is not among them, and can still sell.
+2. **One check sends at most one sale per purchase.** A purchase's own exits are judged together, from one price. If several are due, the one that sells the most goes out. **Targets the price passed since the last check count as one exit**: one sale for all of them together, under the name of the highest. The sale records every target it covers, so none of those sells again, except for [contracts it left unsold](#target-names). A target the user adds later is not among them, and can still sell.
 3. **One trigger gives one sale**, however long its condition stays true. Its `system_key` is `<exit>:<purchase id>:<trading day>:<number>`. **Each target is a trigger of its own, with its own name in the key**, taken from its gain, such as `target-25` and `target-50`. With one name for all, the second target could not sell while the first one's sale is still working. Numbering them would not do, because adding a lower target shifts the numbers. See [target names](#target-names). The next number is used only when the last sale has ended with contracts left. A button press has the key `manual:<request id>`, so a double click is one sale. For a position with no recorded purchase, a button sells what is free of it, worked out as for Max Loss.
 4. **An exit that closes the whole purchase takes contracts back from an unfilled limit sale.** Otherwise a target waiting at +50% would block a stop. This covers every stop, the end-of-day close, a Caller's Sell and the Close button. It cancels the limit sale and waits up to 10 seconds. It then sells what is free, by the same [cancel table](#max-loss) as Max Loss. Targets and trims never cancel another sale.
 5. **A market sale that is already working is left to finish**, because it is already getting out.
@@ -421,7 +511,7 @@ Max Loss waits for none of this. It runs in a check of its own, and can take ove
 
 - **Two targets with the same gain are one target.** Today's settings allow them, and the second can then lose its share, because sales are counted by gain. Their shares are added up when settings are saved, and again when rules are read. So a gain names exactly one target of a purchase.
 - The gain is compared as a number and written without extra zeros: 50 and 50.0 are both `target-50`, and 12.5 is `target-12.5`.
-- **A target that has sold stays sold on later days.** The key contains the day, so a new day alone would allow it again. Before a target sells, the trader looks at all sales of that purchase that cover it, whatever the day. It sells again only for contracts that such a sale left unsold when it ended.
+- **A target that has sold stays sold on later days.** The key contains the day, so a new day alone would allow it again. Before a target sells, the trader looks at all sales of that purchase that cover it, whatever the day. **It does so after locking the purchase.** Read earlier, two traders can both sell the same target. The database doesn't stop a sale on a new day, so this check has to. It sells again only for contracts that such a sale left unsold when it ended.
 
 ### Max Loss
 
@@ -512,7 +602,7 @@ Age is checked when the event is judged and again just before sending, so time s
 | Trim or Sell, and every purchase held from that Caller uses own exits | Nothing sold, the same as for an exit on time. A Sell still cancels a buy that has not filled. |
 | Trim or Sell to copy that arrives while the market is closed, late or not | The same waiting sale, because it can't fill now |
 | Trim or Sell, account holds nothing from that Caller | Nothing |
-| Possible exit we could not map (`management_message`, `unsupported_event`), on time or late, and the account holds a purchase from that Caller that copies exits | A notice: "check if this was an exit". One open notice per account and Caller, updated by later messages, because most of these will be ordinary updates. |
+| Possible exit we could not match (`exit_unmatched`, `unsupported_event`), on time or late, and the account holds a purchase from that Caller that copies exits | A notice: "check if this was an exit". One open notice per account and Caller, updated by later messages, because one position can get many. |
 
 - **A late exit is never sold automatically.** After an outage it can be hours old, and the price it was called at is gone. The user decides.
 - **Approving reads the position and the price again.** The quantity is cut to what is still open and held, and the late exit's old limit price is not reused.
@@ -548,9 +638,9 @@ This gate blocks **live orders**, not code. #25 tracks the evidence; each row ne
 | Entries | Each one maps fully or is refused with a reason. Any size in the alert is ignored. | Those callouts are skipped |
 | Options only | Every entry names an option contract | Stock entries stay refused. The owner decides whether to support them. |
 | Averages | A second entry from the same feed [waits for approval](#the-same-contract-again) while the contract is held, because no field marks an Average. | No-go: an Average would be bought |
-| Exits | Trims and Sells arrive in a form we can map. **Not met**: RelayDesk sends none. | Every live account and open purchase uses own exits or both, with a Max Loss and targets that add up to 100%. The Caller's exits alone would never close anything. |
-| Stability | One permanent id per event, and entries don't change after they appear | Build a compound id; decide how to treat edits |
-| Caller identity | One RelayDesk signal is one Caller | Map signals to Callers by hand |
+| Exits | A full session of messages, checked by hand: no sale of the wrong contract, and nothing that wasn't an exit read as one. | Exits aren't copied live. Every live account and open purchase uses own exits or both, with a Max Loss and targets that add up to 100%. |
+| Stability | One permanent id per event, also when a message is edited, and entries don't change after they appear | Build a compound id; decide how to treat edits |
+| Caller identity | The operator has checked which Caller each feed belongs to, and which are test feeds | Following would miss trades, and exits would miss positions |
 | Auth and rate limits | A full session of 5-second checks with unattended refresh and no `429` | Not suitable for 24/5 |
 | Permission | Covers automatic trading, other users' accounts and the community's callouts | No-go for whatever it does not cover |
 | Broker | The tests below pass for that broker and kind of asset. Robinhood's need the owner's approval first. | That asset stays off at that broker, or gets the slower Max Loss retry; see below |
@@ -618,7 +708,12 @@ Without test 6 they can cost at most $50.01.
 - **Trigger seam**: an entry that can be read only 2 seconds after its frame is stored by a retry, and there are never more than two retries. Several frames together cause one read. A reconnect causes one read. In market hours an item with no frame is stored by the next check, also with the socket down. Outside them it is stored within 4 minutes, and a quiet night raises no worker alert. A trigger during a `429` wait doesn't read early. A fake push in place of the check stores the same rows, with no change to fetching and saving.
 - **Mapper seam**: one test per row of the judging table. A priced entry gives the expected limit buy; an entry with a null or absent price gives a `callout` marked `unpriced` (`missing_price` until the switch), and an unreadable one gives `invalid_alert`; unknown extra fields are tolerated.
 - **Ingest seam**: the same item read twice gives one event. A signal frame causes a read at once and stores nothing itself. After an outage longer than 24 hours, either every event since the last one stored is read, or a gap row is saved, the operator is alerted and holders get a notice. A crash between the gap and the events after it loses neither. An alert that is hours old but new to us is never bought.
-- **Messages that may be exits**: a management message whose text names a ticker and says "sold all" sells nothing, also when the account holds exactly one position from that Caller, and on an `immediate` account. A holder that copies exits gets one notice. With RelayDesk silent, a target, a stop and Max Loss still sell.
+- **Exits from messages**: one test per row of both tables. A full contract sells across the Caller's feeds. A ticker sells only with one open trade of the Caller, also when the account holds one and the Caller has two. A gap, an event without a verdict, an unreadable entry in that ticker, a contradicting strike and a cut-off message are each flagged and sell nothing. An exit doesn't reach a purchase called after it.
+- **Trims**: 2 contracts at 25% sell 0, 1, 0, 1 if the % is of what was bought. Two updates with the same text at different times each trim. The same item read twice, a restart at any point, and a copy with another id trim once. A purchase that sold nothing still has its record. Without a %, trading can't be turned on and a trim is flagged, but a Sell still closes.
+- **Trims beside other exits**: one test per row of that table, and 53 updates with targets, a stop and Max Loss running. The account never sells more than it holds.
+- **Feeds**: following a Caller buys from each of their risk feeds, also a new one, and never from a test feed. Moving a feed changes the Caller everywhere, or nowhere.
+- **Partly filled buy**: 1 of 3 is filled and sold, and the user has unfollowed the Caller. A Sell still reaches the account, and what fills later is cancelled or sold.
+- **Two copies at once**, from A to B and from B to A: one wins, the other is refused, and neither waits forever. A copy also reaches a buy that waits for approval.
 - **Stock alerts**: a stock entry is `failed` with `missing_contract`, alerts the operator and buys nothing. A stock exit, and an exit with only a ticker, sell nothing while the account holds options on that ticker, and open a notice.
 - **Who trades**: one test per cell of the table, through the pipeline with a fake broker. Include an unfollowed account that holds a purchase, one whose position was closed in the broker's app, and two Callers in the same contract.
 - **Per broker account**: one login with two brokers and one callout. One follows the Caller and buys, the other doesn't and gets no trade. With both following, each uses its own size, limits and no-price setting. With one broker hung, the other still submits on time.
@@ -635,7 +730,7 @@ Without test 6 they can cost at most $50.01.
 - **Buys that must stop**: unfollow a Caller, turn trading off, and post a Caller's Sell, each with a buy waiting for approval, one being sent and one partly filled, under each exit choice. No new contracts are bought beyond what fills during the cancel, and what filled stays, or is sold where the purchase copies exits.
 - **One stop**: the highest rule fires under its own name. With its sale stuck and the price at the Max Loss level, Max Loss gets out.
 - **Risky**: an entry from a feed whose name ends in "High Risk" or "Speculative", in any case, or that has no name, is risky for everybody. One from a Caller the user marked is risky for that account only. It is never above the limit and never rounded up, on arrival and on approval.
-- **Targets**: a price that jumps past two targets between two checks gives one sale, for both shares, and neither sells again after a restart. Reached one after the other on the same day, each gives its own sale, also while the first is still working. After +50% has sold, a new +30% target can sell once, and +50% does not sell again that day or the next. Two targets at +50% sell their shares added up, in one sale.
+- **Targets**: a price that jumps past two targets between two checks gives one sale, for both shares, and neither sells again after a restart. Reached one after the other on the same day, each gives its own sale, also while the first is still working. Two traders that reach one target together sell it once. After +50% has sold, a new +30% target can sell once, and +50% does not sell again that day or the next. Two targets at +50% sell their shares added up, in one sale.
 - **Copying settings while trading**: with a copy's transaction held open, a Max Loss record saves without waiting, and a buy waits and then follows the new settings. A buy saved just before the copy keeps its old rules.
 - **Max Loss against the others**: with a target resting, a market sale working, and a stop's sale timed out, it always gets out. The timed-out sale is closed once, whether or not it had arrived.
 - **Max Loss seam**: with a lock held, with the links refused and with the database down, it still sells, logs the missing record and saves it later. With its own sale refusing to cancel, it sells the free contracts within 5 seconds and the rest once they are free.
@@ -667,16 +762,16 @@ Without test 6 they can cost at most $50.01.
 
 - **Should a slightly late exit sell by itself?** This spec always asks. The alternative is to sell automatically up to a set age, such as 15 minutes: fewer stranded positions while the user is away, at a price further from the Caller's.
 - **How does a user hear about a late exit with the dashboard closed?** Notifications outside the browser are out of scope in spec 0003, so as specified they would not. Max Loss, if set, is the only protection until one exists.
-- **Should exits be copied from message text?** Of the 1,925 messages that announce a trim or an exit, 86% name a contract that the Caller has an entry in. Until this is decided, none is copied.
-- **What should "Close or trim" updates do?** Another 1,707 messages are automatic price updates with those words. Until this is decided, they sell nothing.
-- **Can users follow a whole Caller?** One Caller can have up to three feeds, while all their messages arrive under one of them. Until this is decided, each feed is a Caller of its own, and an exit message may not reach an account that bought from another feed.
+- **Is the trim % of what was bought, or of what is left?** Asked on 2026-12-29. See [How much a trim sells](#how-much-a-trim-sells).
+- **Are the proposals for copied exits right?** The main ones: the Caller's own trims also sell the user's %, a fraction of a contract is kept for the next trim, and feeds are grouped by name.
 - **Is the rule for [a buy that arrives late](#a-buy-that-arrives-late-proposal) right?** It is a proposal.
 - **Is 90 days right for raw events, and what is deleted if permission ends?** Suggested: stop the worker, delete every `raw` payload, and keep our own trades and verdicts.
 
 **Known limits:**
 
 - **Edits are not seen.** The first version of an event wins. Whether RelayDesk changes an entry's contract or price after posting it must be answered before live trading.
-- **Exits are the user's own job for now.** RelayDesk sends none in a form we can act on, so only own exits, Max Loss and the user close a position.
+- **Not every exit is copied.** About one in ten is flagged, and more for Callers who write in their own words. A purchase on the Caller's exits alone, without a Max Loss, stays open until the user acts.
+- **In the first days we may not know a Caller's older trades.** A ticker alone can then match the only trade we know, although the Caller means one from before our first read.
 - **The risk label is only a word in the feed's name.** If RelayDesk renames a feed, its callouts are no longer marked. Almost half of the captured entries that name a contract come from a labeled feed, so an account that doesn't allow risky callouts skips about that many.
 - **RelayDesk is a single point of failure.** If it is down, nothing new arrives, exits included. A purchase's own exits and Max Loss don't depend on it.
 
