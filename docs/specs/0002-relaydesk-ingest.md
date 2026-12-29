@@ -86,9 +86,7 @@ _Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
 - **A new feed of a followed Caller is followed at once.** Whether its risky callouts are bought is up to the [risky settings](#risky-callouts).
 - **The feed still counts for two things**: the risk label, and [another entry in a contract still held](#the-same-contract-again).
 
-The alerts don't say which feeds belong together. **Proposed: group them by name.** RelayDesk's own feed list supports that. It links 39 of its 47 feeds to each other, and on the saved list of 2026-12-29 those links and the names give the same 14 groups. The risk labels agree on all 39. The other 8 feeds have no link, so for them there is only the name, and each has a name of its own.
-
-These rules are proposed too, except where marked:
+The alerts don't say which feeds belong together, so **we group them by name**. RelayDesk's own feed list supports that. It links 39 of its 47 feeds to each other, and on the saved list of 2026-12-29 those links and the names give the same 14 groups. The risk labels agree on all 39. The other 8 feeds have no link, so for them there is only the name, and each has a name of its own.
 
 - **Feeds with the same name apart from the risk label are one Caller**, ignoring case, spaces and dashes. Every other feed starts as a Caller of its own.
 - **The operator is told about each new feed**, and can move it to another Caller or mark it as a test feed. Moving it changes the Caller on its events, trades, notices, follows and per-Caller settings in one transaction. If both Callers have settings on an account, the ones of the Caller it moves to stay. **Moving a feed from one Caller to another opens no notices for exits already judged.** Only a feed's first Caller does. After a move the operator checks by hand whether the right Caller's holders missed an exit.
@@ -109,7 +107,7 @@ These rules are proposed too, except where marked:
 
 ### Data
 
-The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `7bb5d64`.
+The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `35b8c40`.
 
 - **`ingest_events`**: `external_id`, `occurred_at`, `captured_at`, the Caller, the feed (`signal_id`), `raw` jsonb. Never updated by the trader.
 - **`ingest_verdicts`**: one per event, opened by a trigger on insert. Holds the claim, the Disposition, `parse` (present exactly when it is `callout`), `reason`, and a stable `code` when it is `failed`. Three columns keep what is needed after `raw` is cleared: `ticker`, for an [entry the operator has to check](#entries-the-operator-has-to-check); `exit_contract`, the contract a [flagged exit](#which-trade-it-means) names, as far as it could be read; and `acknowledged_at`, when the operator acknowledged either an entry to check or an [exit from an unknown feed](#callers-and-their-feeds).
@@ -218,9 +216,15 @@ Of the other 33 follow-up cards, X was the same on 15, Y had grown on 12, and X 
 
 - **An "open trade" is the Caller's, not the user's**, counted across all their feeds. It is a contract that any of those feeds entered, that has not expired, and that no Sell matched since. If the user skipped one of two trades, a ticker alone could mean the other one. A close the Caller never posts leaves the trade open here. That can flag an exit, but never sell the wrong contract.
 
+**A ticker alone sells nothing while a trade may be missing from our records** (default; the owner was told on 2026-12-29 and hasn't objected). The exit is then flagged. That is so while there is:
+
+- an unfinished catch-up (`catch_up_from` is set, read in the verdict's transaction);
+- a [gap](#source-and-capture) nobody acknowledged;
+- an earlier event of that Caller without a verdict;
+- an [entry the operator still has to check](#entries-the-operator-has-to-check) that may be in that ticker.
+
 **Proposed details:**
 
-- **A ticker alone is also flagged when another trade may exist that we can't see**: an unfinished catch-up (`catch_up_from` is set, read in the verdict's transaction), a [gap](#source-and-capture) nobody acknowledged, an earlier event of that Caller without a verdict, an entry in that ticker whose contract we couldn't read, one that [doesn't name its feed](#callers-and-their-feeds), or one blocked because its feed was renamed to a test name. The last three count until [the operator acknowledges them](#entries-the-operator-has-to-check).
 - **Several open trades in the ticker stay flagged even if a strike narrows them down.** The decision allows only a full contract or a ticker with one open trade.
 - **An exit never sells what was called after it.** It reaches only purchases whose entry was posted before it. **So an update posted before its entry, or at the same moment, sells nothing from it, even if it is read later.** In the capture this happened 67 times within a minute, always with a "Close or trim" update. The trader doesn't wait for the entry or look again: that would trim a position seconds after buying it, for a gain the user never had. Later updates trim as usual.
 
@@ -244,7 +248,15 @@ Of the 1,925 captured trims and exits, 86% name a contract the Caller had entere
 
 #### Entries the operator has to check
 
-An entry whose contract we couldn't read, that doesn't name its feed, or whose feed was renamed to a test name may be a trade we don't know about. It alerts the operator, and later exits that name only its ticker are flagged.
+An entry that nobody could buy may still be a trade the Caller is in. It alerts the operator, and later exits that name only its ticker are flagged. These `failed` verdicts count:
+
+| Code | Counts |
+| --- | --- |
+| `missing_caller`, `missing_contract`, `unrecognized_entry`, `renamed_to_test` | Always. Without a readable ticker, it may be in any ticker. |
+| `invalid_alert`, `invalid_time`, `needs_correction` | Only if the verdict has a `ticker`. An ordinary message can get these codes too, and it has none. |
+
+An entry counts for its own Caller. One with `missing_caller` counts for every Caller, because it may be anyone's.
+
 
 - **The operator acknowledges it once they have checked that no later exit can mean it**, because it was no trade or is closed. That sets `acknowledged_at` on its `ingest_verdicts` row, and **ends both the alert and the flagging** of later exits. The entry still never trades, and exits already flagged stay flagged.
 - **Its ticker must stay readable after `raw` is cleared.** Such a verdict has no `parse`, so the ticker is saved in `ticker` on its `ingest_verdicts` row when the entry is judged. Otherwise the flagging would end without anyone having checked. `ticker` stays empty for an exit, or that exit would flag later ones as if it were an entry.
@@ -763,10 +775,11 @@ Age is checked when the event is judged and again just before sending, so time s
 - Waiting sales and notices stay until the user acts or the position closes. They show under Needs attention in spec 0003, whether or not the Caller is still followed.
 - The operator is alerted whenever a late exit is recorded, because it means ingest or trading was down or slow.
 
-**An exit that needs the user's answer is also sent as a text message** (owner's decision, 2026-12-29), so that it is seen with the dashboard closed. It uses the same SMS setup as the [outage alerts](#health), and **is built with that work at the end, not in this build**. Until then only the dashboard shows it. This spec fixes three things:
+**An exit that needs the user's answer is also sent as a text message** (owner's decision, 2026-12-29), so that it is seen with the dashboard closed. It uses the same SMS setup as the [outage alerts](#health), and **is built with that work at the end, not in this build**. Until then only the dashboard shows it. This spec fixes four things:
 
-- **What triggers it:** a sale for a Caller's exit starts waiting for the user, or a "check if this was an exit" notice opens. The sale can wait because the exit is late, because the market is closed, because the account asks before trading, or because it makes up for a Sell after [a late buy](#a-buy-that-arrives-late).
+- **What triggers it:** a sale for a Caller's exit starts waiting for the user, or a "check if this was an exit" notice opens. The sale can wait because the exit is late, because the market is closed, because the account asks before trading, because it makes up for a Sell after [a late buy](#a-buy-that-arrives-late), or because it [seems never to have arrived](#a-sale-that-seems-never-to-have-arrived).
 - **One text when the waiting sale or notice opens**, and none for later messages that only update it. A newer trim that [replaces a waiting one](#trims-that-wait-for-approval) is such an update.
+- **Two defaults, not the owner's decisions:** a sale that seems never to have arrived gets a text whatever it was for, the user's own exits included, because the position may still be open. A notice that opens only because of a [gap](#source-and-capture) gets none, because no exit is known.
 - **It contains no secrets:** no password, key, token, sign-in link or broker account number.
 
 **The SMS work must settle whose phone gets the text, and how much it says.** The outage alerts go to the operator, but an exit belongs to one user.
@@ -887,7 +900,7 @@ Without test 6 they can cost at most $50.01.
 - **Two copies at once**, from A to B and from B to A: one wins, the other is refused, and neither waits forever. A copy also reaches a buy that waits for approval.
 - **A feed renamed to a test name**: rename the feed that carries a Caller's exits. Its next entry is bought for nobody, a waiting buy from it can't be approved and gets the code `renamed_to_test`, as does a planned one, and the operator is alerted. Its exits still close purchases from every feed of that Caller, and buys from the other feeds go on. Renamed back, the next entry is bought, and the blocked one is not. A feed with a test name from the start gets no Caller.
 - **An exit from an unknown feed**: buy from one feed, then post an exit on another that has no entry yet. Nothing is sold and the operator is alerted. When the feed's first entry comes, each holder gets one notice and still nothing is sold. Repeat with a catch-up that stores the exit first, and with the verdict and the feed saved at the same moment. A purchase called after the exit gets no notice. With a date in the future as well, the exit is still `exit_unmatched`, and the notice still comes. It outlasts the 90-day cleanup until it is acknowledged or the feed is known. Moving the feed to another Caller later opens no notice.
-- **Entries to check**: after an entry without a feed name, with an unreadable contract, or blocked by a rename, a ticker-only exit in that ticker is flagged and the operator is alerted, also once `raw` is cleared. After `acknowledged_at` is set, the alert ends, and the next such exit sells if nothing else flags it.
+- **Entries to check**: after an entry with each of the [seven codes](#entries-the-operator-has-to-check), a ticker-only exit in that ticker is flagged and the operator is alerted, also once `raw` is cleared. Without a ticker, the first four codes flag such an exit in any ticker, and the last three flag nothing. After `acknowledged_at` is set, the alert ends, and the next such exit sells if nothing else flags it.
 - **Stock alerts**: a stock entry is `failed` with `missing_contract`, alerts the operator and buys nothing. A stock exit, and an exit with only a ticker, sell nothing while the account holds options on that ticker, and open a notice.
 - **Who trades**: one test per cell of the table, through the pipeline with a fake broker. Include an unfollowed account that holds a purchase, one whose position was closed in the broker's app, and two Callers in the same contract.
 - **Per broker account**: one login with two brokers and one callout. One follows the Caller and buys, the other doesn't and gets no trade. With both following, each uses its own size, limits and no-price setting. With one broker hung, the other still submits on time.
@@ -946,10 +959,10 @@ Without test 6 they can cost at most $50.01.
 - Raw events are [kept for 90 days](#data), and longer if a trade uses one.
 - An exit we can't match [asks only holders of the ticker it names](#which-trade-it-means), from that Caller and copying their exits. If no ticker can be read, it asks everyone who holds something from that Caller and copies their exits.
 - A feed that is [renamed to a test name](#callers-and-their-feeds) keeps its exits, while its buys are blocked.
+- An exit that names only a ticker [sells nothing while a trade may be missing](#which-trade-it-means) from our records.
 
-**Open questions for the owner:**
+**Open question for the owner:**
 
-- **Is grouping feeds by name right?** Feeds with the same name apart from the risk label count as [one Caller](#callers-and-their-feeds). On RelayDesk's saved feed list, its own links between feeds give the same groups for all 39 linked feeds. The other 8 have no link.
 - **What is deleted if permission ends?** Suggested: stop the worker, delete every `raw` payload, and keep our own trades and verdicts.
 
 **Known limits:**
