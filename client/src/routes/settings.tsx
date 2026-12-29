@@ -848,7 +848,6 @@ function TrimTargets({
             placeholder=""
             min={1}
             max={1000}
-            step={5}
           />
           <NumberField
             label="Portion of the lot (%)"
@@ -857,7 +856,6 @@ function TrimTargets({
             placeholder=""
             min={1}
             max={100}
-            step={5}
           />
         </div>
       ))}

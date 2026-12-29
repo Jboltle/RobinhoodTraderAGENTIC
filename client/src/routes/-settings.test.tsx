@@ -187,6 +187,20 @@ test('a disconnected Alpaca account offers the choice', async () => {
   expect(api.connectBroker).not.toHaveBeenCalled()
 })
 
+test('the default trim targets can be saved, and so can any whole percentage', async () => {
+  const trimLevels = [25, 50, 75, 100].map((gainPct) => ({ gainPct, portionPct: 25 }))
+  api.fetchSettings.mockResolvedValue({ ...SETTINGS, trimLevels })
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  const form = utils.getByRole('button', { name: 'Save settings' }).closest('form')!
+  const gain = utils.getByLabelText('Target 1 gain (%)') as HTMLInputElement
+  expect(gain.value).toBe('25')
+
+  expect(form.checkValidity()).toBe(true)
+
+  fireEvent.change(gain, { target: { value: '26' } })
+  expect(form.checkValidity()).toBe(true)
+})
+
 test('the same account, for a sign-in that may not add Alpaca paper: said, with nothing to press', async () => {
   const utils = await renderSettings({ canConnectAlpacaPaper: false, paper: DISCONNECTED })
   expect(utils.card.textContent).toContain('Not connected')
