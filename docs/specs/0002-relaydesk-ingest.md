@@ -126,7 +126,7 @@ Not in it yet: the note on a late buy that a [missed Sell is still to be made up
 
 ### Judging an event
 
-The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), read at `976e1bc`. It fails closed, and its first matching rule wins.
+The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), read at `b4d05ad`. It fails closed, and its first matching rule wins.
 
 | Event | Disposition | Code |
 | --- | --- | --- |
@@ -206,7 +206,7 @@ Of the other 33 follow-up cards, X was the same on 15, Y had grown on 12, and X 
 
 **Proposed details:**
 
-- **A ticker alone is also flagged when another trade may exist that we can't see**: an unfinished catch-up (`catch_up_from` is set, read in the verdict's transaction), a [gap](#source-and-capture) nobody acknowledged, an earlier event of that Caller without a verdict, or an entry in that ticker whose contract we couldn't read. The operator can clear that last one.
+- **A ticker alone is also flagged when another trade may exist that we can't see**: an unfinished catch-up (`catch_up_from` is set, read in the verdict's transaction), a [gap](#source-and-capture) nobody acknowledged, an earlier event of that Caller without a verdict, an entry in that ticker whose contract we couldn't read, or one that [doesn't name its feed](#callers-and-their-feeds). The operator can clear those last two.
 - **Several open trades in the ticker stay flagged even if a strike narrows them down.** The decision allows only a full contract or a ticker with one open trade.
 - **An exit never sells what was called after it.** It reaches only purchases whose entry was posted before it.
 
