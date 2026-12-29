@@ -96,7 +96,7 @@ The field names and formats below are from the capture. **The example contract, 
 | 2.2 | Strike, expiry, call or put | `contract`: `"ACME 2030-01-18 125 CALL"`; `direction`: `"call"` | Met | 633 of 1,740 entries have no contract. They come from seven signals that never send one, so reject them. | Settled |
 | 2.3 | Entry price | `alertPrice`: `"4.50"` (a string) | Met | Missing on 5 of the 1,107 entries with a contract. The values fit an option premium. What `alertPriceHigh` means is unknown. | Settled for `alertPrice` |
 | 2.4 | Side: Buy | `eventType`: `"entry"` | Met | See 2.9 for Averages | Settled |
-| 2.5 | Side: Trim or Sell, and how much | None: text messages only | Not met | "Close or trim" updates sell the user's fixed %, [as decided](#exits-from-text). For a Caller's own trim, such as "Sold X of Y", [PR #18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18) proposes the same %. Using X/Y instead would sell too much if X is a running total, which is unknown. | Owner's answer on a Caller's own trims |
+| 2.5 | Side: Trim or Sell, and how much | None: text messages only | Not met | **Decided:** every trim sells the user's fixed % of what is left, [whether it is the Caller's own or an automatic update](#how-much-a-trim-sells). "Sold X of Y" is a running total, so X and Y don't set the size. | Settled |
 | 2.6 | Size | None | Not met | Not a blocker: size comes from our own settings. Some signals carry a risk label in their name, and that is the only risk marker on an entry. | Settled |
 | 2.7 | Caller id | `signalId`, `signalName`: `"Example Alerts"` | Not met | One Caller can have up to three signals, with all of their messages under one of them. For 47% of matched exits, the entry was under a different `signalId`. **Decided:** Following covers the whole Caller, with every risk feed and no test feeds. | The signal grouping, which is being built separately |
 | 2.8 | Time posted | `occurredAt` | Unknown | Whether it is the Discord post time or RelayDesk's processing time | REST session, compared with the Discord post time |
@@ -132,12 +132,16 @@ Everything else is flagged and sells nothing.
 
 It depends heavily on the Caller: automated cards almost always name the contract, and people writing in their own words rarely do.
 
-**"Close or trim" price updates also sell** (owner's decision, Dec 29):
+#### How much a trim sells
 
-- Each one trims the user's fixed %, measured from what is left.
-- At least one contract stays until the Caller is "fully out" or the user's own exit closes it, Max Loss included.
+The owner decided on Dec 29 that these all trim the user's fixed %, measured from what is left:
 
-These updates are automatic. There are 1,707 in the capture, up to 53 for one contract, so repeated trims can bring a position down to one contract quickly. This replaces the limit of one trim per position suggested under E7 in the [October forensics report](../reports/2026-10-13-trading-forensics.md).
+- **A Caller's own trim**, such as "Sold X of Y". X and Y don't set the size. X is a running total: of 929 cards that follow another for the same contract, 896 repeat Y with a higher X. Selling X/Y each time would sell too much.
+- **An automatic "Close or trim" price update.**
+
+At least one contract stays until the Caller is "fully out" or the user's own exit closes it, Max Loss included.
+
+There are 1,707 "Close or trim" updates in the capture, up to 53 for one contract, so repeated trims can bring a position down to one contract quickly. This replaces the limit of one trim per position suggested under E7 in the [October forensics report](../reports/2026-10-13-trading-forensics.md).
 
 Copying exits also needs these rules:
 
@@ -237,9 +241,8 @@ If it misses entries or exits, the socket is only a prompt to read REST early, a
 
 1. Run the listening test and update 1.2, 1.4, 4.2 and 5.3.
 2. Finish the signal grouping and have someone check it, including which feeds are test feeds.
-3. Get the owner's answer on how much a Caller's own trim sells.
-4. Run a full REST session (14:30 to 21:00) with a list of every posted callout and its time.
-5. Run the worker for a full session, including a forced disconnect.
-6. Make the verdict final.
+3. Run a full REST session (14:30 to 21:00) with a list of every posted callout and its time.
+4. Run the worker for a full session, including a forced disconnect.
+5. Make the verdict final.
 
 Never commit the JSONL, a HAR or a token. They hold account data and other people's messages.
