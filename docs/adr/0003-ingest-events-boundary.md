@@ -41,10 +41,21 @@ payload's fields in
 
 ## Capture
 
-- **The activity feed is the only source of rows.** The worker reads
-  `GET /api/activity` every 30 seconds. A WebSocket frame only makes it read
-  sooner and is never stored, so there is one id per event: the activity
-  item's `id`, inserted with `ON CONFLICT (external_id) DO NOTHING`.
+- **The activity feed is the only source of rows.** Every row comes from
+  `GET /api/activity`. A WebSocket frame only tells the worker to fetch and is
+  never stored, so there is one id per event: the activity item's `id`, inserted
+  with `ON CONFLICT (external_id) DO NOTHING`.
+- **The worker listens, and checks as well** (owner's decision, Dec 29, 2026).
+  It fetches as soon as a signal frame arrives on RelayDesk's socket, after each
+  reconnect, and every 5 seconds in market hours.
+  - The check is there because the socket seems to announce only callouts that
+    one of the account's bots follows, and no Caller's exit was found on it.
+    **That pattern is likely, not proven**: it rests on 40 minutes and three
+    signal frames. A full-day listening test runs on Dec 30.
+  - The check is temporary. A push of every item from RelayDesk replaces it.
+- **What triggers a fetch is separate from fetching and saving.** A frame, a
+  reconnect, the check and a later push all start the same fetch, which knows
+  nothing about its cause. Replacing the check then changes only the trigger.
 - **After an outage the worker reads back to the last stored event**, however
   long ago that was. Only the very first run is limited to 24 hours. A stretch
   it cannot read is saved as a gap, before the events that came after it, so a
@@ -133,8 +144,8 @@ payload's fields in
   held, changes the row from waiting to sent, and only the request that made
   the change sends the order. A late sale also gets a new price, never the old
   exit's limit.
-- **An order with an unknown outcome is never sent again**, except by
-  [Max Loss](#max-loss-is-the-exception). After a crash or a timeout between
+- **The trader never resends an order with an unknown outcome by itself**, except
+  for [Max Loss](#max-loss-is-the-exception). After a crash or a timeout between
   steps 1 and 3, the row says sent but has no broker answer. It counts as a
   working order while the trader looks for it at the broker.
   - Alpaca can look an order up by our id. The Robinhood adapter cannot, so
@@ -146,6 +157,18 @@ payload's fields in
     timeout or an answer it can't read as unknown. If it resent by itself, a
     later refusal could hide a first order that arrived.
   - If none of this settles it, the user is told to check.
+- **A sale that seems never to have arrived waits for approval as the same
+  sale.** Its first order may still arrive, for example from a trader that froze
+  before sending. So until the broker shows that order, or clearly refused it:
+  - Approving sends it with the **same order id**, at a new price and never for
+    more than the first attempt. If the id was already used, the first order
+    arrived: the trader follows that one, with its quantity and price.
+  - Its contracts **stay taken**, unlike those of a sale that was never sent.
+    The row stays `sending`, so no other exit can sell them under another id.
+    Only Max Loss can take the sale over, with the same id.
+  - Rejecting it sends nothing, and does not free the contracts either.
+  - A new id is allowed only once the broker shows the first order ended with
+    contracts left, or clearly refused it.
 - **Every sale but Max Loss reserves its contracts first.** Copied exits, own
   exits, buttons and approved sales can reach for the same contracts. In step 1
   the trader locks the purchases, works out what is still open, then saves the
@@ -217,6 +240,8 @@ yet. Until one is, three cases can still sell twice:
 - a trader freezes after saving its record and before sending, for longer than
   another one waits. The other retries, then the first wakes up and sends too.
 
+An approved retry shares the first and third case.
+
 Every sale is marked as closing a position. That should keep a second sale
 within what the account holds, but it could take another purchase's contracts.
 
@@ -250,6 +275,17 @@ record.
 - **Store WebSocket signal frames too.** The 40 minutes captured on Dec 29 held
   three of them. None had a contract, price or Caller, so there was nothing to
   trade on, and none had the alert's id, so they could not be matched to it.
+- **Rely on the socket alone.** No repeated requests, but a callout no bot
+  follows would wait for the next frame or reconnect, and a silent socket looks
+  the same as a quiet market.
+- **Only check, every 30 seconds.** Simpler, and what #31 does today with an
+  early read on a frame. The owner prefers listening, and 30 seconds is slow for
+  whatever the socket does not announce.
+- **Give an approved retry a new order id.** If the first order then arrives,
+  the broker sees two different orders and sells twice, even if it refuses used
+  ids.
+- **Reuse the id, but free the contracts while the sale waits.** Another exit
+  could sell them under its own id, and then the first order arrives.
 
 ## Consequences
 
@@ -257,14 +293,21 @@ record.
   saved. We accept that over an unprotected position.
 - A crash between saving and sending loses that one order instead of risking
   two. The row shows it, and a lost exit comes back as a sale waiting for
-  approval.
+  approval, under the same order id.
 - Code that treats a trade without a broker order id as never sent, such as
   the lot and open-order reads, has to change.
 - Both broker adapters have to accept an order id we saved. Today Robinhood's
   makes a random one inside the call and resends by itself after most errors,
   and Alpaca's sends no id.
 - #23 has the tables and checks this needs, as of `26d0fea`.
-- With polling alone a callout can be 30 seconds old before we see it.
+- In market hours, a callout the socket doesn't announce waits up to 5 seconds
+  for the next check, plus the fetch. Outside them it waits for the next frame,
+  reconnect or market open.
+- #31 has to change: it checks every 30 seconds at any hour, and makes a frame
+  wait until 5 seconds after the last read.
+- #30's alert for 5 minutes without a read, at any hour, would go off every
+  evening once checks stop at the close. It needs a check outside market hours
+  too, or a rule of its own for that time.
 - After downtime, late buys land as `missed` and late exits wait for approval.
   Nothing late trades on its own, so an exit can sit until the user acts.
 - New events wait while the worker catches up, which can take ten minutes after
@@ -294,10 +337,13 @@ Capture has shown usable entries, and no exit. These need an answer first:
    been seen.
 6. **Delay.** Do callouts arrive well inside two minutes, and is
    `occurredAt` the time of the post?
+7. **Socket.** Does it announce every callout a bot follows, and does it ever
+   announce others, or a Caller's exits? The Dec 30 test should show.
 
 The brokers have to be tested too: whether each refuses a used id, also when two
-orders with it arrive at the same moment, how long a new order takes to show up,
-and whether it refuses to sell more than is held.
+orders with it arrive at the same moment, when the price differs, and on the
+next trading day, because an approval can come that late. Also how long a new
+order takes to show up, and whether it refuses to sell more than is held.
 #18 lists the tests. Robinhood's need real orders, so the owner approves them
 first.
 
