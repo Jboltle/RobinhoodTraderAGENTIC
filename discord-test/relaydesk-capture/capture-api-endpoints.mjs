@@ -18,6 +18,8 @@ import { existsSync, mkdirSync, appendFileSync, readFileSync, writeFileSync } fr
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { ensureAccessToken, getAccessToken, hasRefreshCredentials, refreshIdToken } from "./firebase-auth.mjs";
+
 function loadDotEnv(dir) {
   const path = join(dir, ".env");
   if (!existsSync(path)) return;
@@ -53,7 +55,6 @@ const REST_PATHS = [
   "/api/broker-connections",
 ];
 
-const token = process.env.RELAYDESK_BEARER?.trim();
 const wsUrl = process.env.RELAYDESK_WS_URL?.trim();
 const outDir = join(__dirname, "out");
 mkdirSync(outDir, { recursive: true });
@@ -65,6 +66,7 @@ function stamp() {
 async function fetchEndpoint(path) {
   const url = BASE + path;
   const headers = { accept: "application/json" };
+  const token = getAccessToken();
   if (token) headers.authorization = `Bearer ${token}`;
 
   const res = await fetch(url, { headers });
@@ -115,13 +117,14 @@ async function captureRest() {
   return {
     capturedAt,
     base: BASE,
-    authenticated: Boolean(token),
+    authenticated: Boolean(getAccessToken()),
     endpoints,
   };
 }
 
 async function captureWebSocket(seconds) {
   if (!wsUrl) return { skipped: true, reason: "RELAYDESK_WS_URL not set" };
+  const token = getAccessToken();
   if (!token) return { skipped: true, reason: "RELAYDESK_BEARER required for WS" };
 
   const { default: WebSocket } = await import("ws");
@@ -177,11 +180,22 @@ async function listenActivity(totalSeconds) {
   );
 
   while (Date.now() < end) {
-    const snap = await fetchEndpoint("/api/activity");
+    await ensureAccessToken();
+    let snap = await fetchEndpoint("/api/activity");
+    if (snap.status === 401 && hasRefreshCredentials()) {
+      try {
+        await refreshIdToken("401");
+        snap = await fetchEndpoint("/api/activity");
+      } catch (err) {
+        console.error("[firebase]", err.message);
+      }
+    }
     if (snap.status === 401) {
       consecutive401 += 1;
       if (consecutive401 >= 3) {
-        console.error("Stopping listen: 3 consecutive 401s — set a valid RELAYDESK_BEARER and restart.");
+        console.error(
+          "Stopping listen: 3 consecutive 401s — update RELAYDESK_BEARER or add Firebase refresh vars in .env",
+        );
         break;
       }
     } else {
@@ -210,7 +224,7 @@ async function listenActivity(totalSeconds) {
       }) + "\n",
     );
     if (snap.status === 401) {
-      console.warn("[activity_poll] 401 — refresh RELAYDESK_BEARER (token expires ~hourly)");
+      console.warn("[activity_poll] 401 — add RELAYDESK_FIREBASE_* refresh credentials or paste new accessToken");
     }
     await new Promise((r) => setTimeout(r, intervalSec * 1000));
   }
@@ -223,12 +237,17 @@ async function main() {
   const listenSec = listenIdx >= 0 ? Number(args[listenIdx + 1] || 60) : 0;
   const wsSec = Number(process.env.RELAYDESK_WS_SECONDS || 15);
 
-  if (!token) {
+  await ensureAccessToken();
+
+  if (!getAccessToken()) {
     console.warn(
-      "RELAYDESK_BEARER is not set — requests will return 401.\n" +
-        "  DevTools → Application → IndexedDB → firebaseLocalStorage → stsTokenManager.accessToken\n" +
-        "  export RELAYDESK_BEARER='eyJ...'\n",
+      "No access token — requests will return 401.\n" +
+        "  Option A: RELAYDESK_BEARER=accessToken in .env\n" +
+        "  Option B (long runs): RELAYDESK_FIREBASE_API_KEY + RELAYDESK_FIREBASE_REFRESH_TOKEN\n" +
+        "  IndexedDB → firebaseLocalStorage on app.relaydesk.io\n",
     );
+  } else if (hasRefreshCredentials()) {
+    console.log("[firebase] refresh credentials present — ID token will auto-refresh during --listen");
   }
 
   const rest = await captureRest();
@@ -245,10 +264,10 @@ async function main() {
   }
   console.log(`\nWrote ${outPath}`);
 
-  if (listenSec > 0 && token) {
+  if (listenSec > 0 && getAccessToken()) {
     const listen = await listenActivity(listenSec);
     console.log("Listen done:", listen);
-  } else if (listenSec > 0 && !token) {
+  } else if (listenSec > 0 && !getAccessToken()) {
     console.log("Skipped --listen (no bearer).");
   }
 }
