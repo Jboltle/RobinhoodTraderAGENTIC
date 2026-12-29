@@ -3,10 +3,9 @@
 Status: proposed. On Dec 29, 2026 the owner decided that the RelayDesk version
 is built in a new private repo, `callout-trader`, and this ADR applies there.
 The current trader, in `RobinhoodTraderAGENTIC`, is not changing:
-[ADR-0001](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/main/docs/adr/0001-database-as-integration-boundary.md)
-and [ADR-0002](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/main/docs/adr/0002-jev-decides-the-action.md)
-still govern it. "Today" below means that trader, whose code the new one starts
-from.
+[ADR-0001](0001-database-as-integration-boundary.md) and
+[ADR-0002](0002-jev-decides-the-action.md) still govern it. "Today" below means
+that trader, whose code the new one starts from.
 
 The Discord user token behind the Listener was invalidated, so nothing writes
 `messages` any more. The same room's callouts still reach us through
@@ -48,8 +47,8 @@ payload's fields in
 - **After an outage the worker reads back to the last stored event**, however
   long ago that was. Only the very first run is limited to 24 hours. A stretch
   it cannot read is saved as a gap, before the events that came after it, so a
-  crash cannot hide it. A gap alerts the operator, and accounts that copy exits
-  and hold a copied position are told that calls were not seen.
+  crash cannot hide it. A gap alerts the operator, and accounts holding a
+  purchase that copies exits are told that calls were not seen.
 - **The worker wakes the trader with `pg_notify`**, in the same transaction as
   the rows. The rows are the queue and the trader also polls, so a lost
   notification costs only time.
@@ -73,11 +72,11 @@ payload's fields in
 - **Age is checked after mapping, and matters differently for each side.** An
   event is late once it is more than two minutes old.
   - A late buy is `missed` and never bought.
-  - A late trim or sell stays a `callout`. For each account that copies exits
-    and still holds something bought from that Caller, it becomes a sale
-    waiting for the user's approval, whatever their execution mode. It cannot
-    be `missed`, because a `missed` verdict stores no `parse`, so the contract
-    to sell would be lost.
+  - A late trim or sell stays a `callout`. For each account still holding a
+    purchase from that Caller that copies exits, it becomes a sale waiting for
+    the user's approval, whatever their execution mode. It cannot be `missed`,
+    because a `missed` verdict stores no `parse`, so the contract to sell would
+    be lost.
 - **Judging makes no broker calls.** Today's price check runs before fan-out
   and can hold up every later callout while a broker session stalls. It moves
   into each account's work.
@@ -88,6 +87,11 @@ payload's fields in
 - **Following decides who buys, holding decides who sells.** A buy is in scope
   for accounts that follow the Caller. A trim or sell is also in scope for
   accounts that still hold something bought from them.
+- **Whether an exit is copied is decided per purchase**, when the account's work
+  runs. A purchase follows the Caller's exits, its own, or both, where whichever
+  comes first sells. The choice is looked up in `trades.exit_rules`, then
+  `caller_settings`, then `accounts`, all read in one database snapshot, so a
+  settings change is seen whole or not at all.
 
 ## Trading, per account
 
@@ -123,34 +127,76 @@ payload's fields in
   held, changes the row from waiting to sent, and only the request that made
   the change sends the order. A late sale also gets a new price, never the old
   exit's limit.
-- **An order with an unknown outcome is never sent again.** After a crash or a
-  timeout between steps 1 and 3, the row says sent but has no broker answer.
-  It counts as a working order while the trader looks it up at the broker by
-  our order id. If that does not settle it, the user is told to check.
+- **An order with an unknown outcome is never sent again**, except by
+  [Max Loss](#max-loss-is-the-exception). After a crash or a timeout between
+  steps 1 and 3, the row says sent but has no broker answer. It counts as a
+  working order while the trader looks for it at the broker.
+  - Alpaca can look an order up by our id. The Robinhood adapter cannot, so
+    there it is matched by contract, side, quantity and time.
+  - "Not found" counts only after two good reads, both at least 30 seconds after
+    sending, because an order can take time to show up.
+  - "This id was already used" means the order arrived, not that it failed.
+  - If none of this settles it, the user is told to check.
 - **Every sale but Max Loss reserves its contracts first.** Copied exits, own
-  targets and approved sales can reach for the same contracts. In step 1 the
-  trader locks the purchases, works out what is still open, then saves the sale
-  and commits. A sale that is sending, working or filled counts as sold, even
-  with no broker order id yet. No lock is held during a broker call.
+  exits, buttons and approved sales can reach for the same contracts. In step 1
+  the trader locks the purchases, works out what is still open, then saves the
+  sale and commits. A sale that is sending, working or filled counts as sold,
+  even with no broker order id yet. No lock is held during a broker call.
 - **"Nothing to sell" is never concluded from our records alone.** Fills reach
   us late. An exit first reads each unsettled purchase from the broker, and its
   work row stays open until every one is settled.
-- **Own-target sells follow the same rules**, keyed by `system_key` instead of
-  an event.
+- **A cancel is only a request.** The buy an exit wants to cancel may refuse, or
+  fill meanwhile. The result is read from the order itself. The exit sells what
+  has filled, and anything that fills later gets one more sale. #18 has the
+  table, under "When the buy has to be cancelled".
+- **When several exits fire at once, the first to reserve the contracts sells
+  them**, and the next is sized from what is left. An exit that closes the whole
+  purchase, such as a stop or a Caller's Sell, first cancels an unfilled limit
+  sale to take its contracts back. Targets and trims never do. #18 has the
+  rules, under "When several exits fire at once".
+- **A purchase's own exits follow the same rules**, keyed by `system_key`
+  instead of an event.
 
 ### Max Loss is the exception
 
 Max Loss protects the account, so nothing may block it, including our own
 database.
 
-- It does not wait in the account's queue, and it cancels the account's own
-  unfilled sales of that contract before it sells.
-- It tries to save its record first, waiting only briefly for a lock. If that
-  fails it saves without the purchase links. If that fails too, **it sells
-  anyway**, alerts the operator and saves the record as soon as it can.
-- What prevents a double sale here is the broker, not our row. Before every
-  sale, and after a restart, it reads the position and the open orders. It
-  sells again only if the position is still there and no sale is working.
+- **It waits for nobody.** It skips the account's queue and can take over from
+  any other sale. It works per purchase: it cancels that purchase's unfilled
+  limit sales, waits at most 5 seconds, then sells what is free whatever became
+  of the cancels.
+- **It sells only what is free**: never more than is still open of the purchase,
+  nor more than the broker's position less what working sales could still sell.
+  If the position can't be read it sells nothing, alerts and tries again.
+- **A missing record does not stop it.** It tries to save first, waiting only
+  briefly for a lock. If that fails it saves without the purchase links. If that
+  fails too, **it sells anyway**, alerts the operator and saves the record as
+  soon as it can.
+
+What prevents a double sale here is the order id, not our row. "The position is
+still there and no sale is working" is not enough, because an order that timed
+out can exist before the broker shows it.
+
+- **The id can be worked out again without the record.** It is made from the
+  account and the sale's `system_key`: purchase, trading day and a number that
+  starts at 1.
+- **After an unknown answer, a retry uses the same id** and never a larger
+  quantity. "Already used" means the first order arrived, so Max Loss follows
+  that one. This also covers another exit's sale whose outcome is unknown: Max
+  Loss retries it with that sale's id.
+- **The next number is used only when** the broker shows the last order ended
+  with contracts still held, or clearly refused the first attempt.
+- **How soon it retries depends on the broker.** One proven to refuse a used id
+  is retried at once. Until a test proves it, Max Loss waits 30 seconds and
+  needs two good reads that show no such order and an unchanged position. If
+  that broker can't list the orders either, there is no automatic retry and the
+  user is alerted.
+
+The id closes the gap only at a broker that refuses used ids, and none is proven
+yet. Until then, an order that first shows up after the retry can still sell a
+second time. Every sale is marked as closing a position, which should keep that
+within what the account holds, but it could take another purchase's contracts.
 
 ### Why saving first matters
 
@@ -190,6 +236,8 @@ record.
   approval.
 - Code that treats a trade without a broker order id as never sent, such as
   the lot and open-order reads, has to change.
+- Both broker adapters have to accept an order id we saved. Today Robinhood's
+  makes a random one inside the call, and Alpaca's sends none.
 - #23 does not have all of this yet. #18 lists what is missing, under "Data".
 - With polling alone a callout can be 30 seconds old before we see it.
 - After downtime, late buys land as `missed` and late exits wait for approval.
@@ -220,6 +268,11 @@ Capture has shown usable entries, and no exit. These need an answer first:
    been seen.
 6. **Delay.** Do callouts arrive well inside two minutes, and is
    `occurredAt` the time of the post?
+
+The brokers have to be tested too: whether each refuses a used id, how long a
+new order takes to show up, and whether it refuses to sell more than is held.
+#18 lists the tests. Robinhood's need real orders, so the owner approves them
+first.
 
 The owner also decides how long events are kept. Proposed: after 90 days,
 delete events that no trade or open notice refers to. #23 already refuses to
