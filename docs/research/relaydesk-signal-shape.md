@@ -4,38 +4,40 @@ Prepared 2026-12-29. Field reference for the RelayDesk ingest worker and its map
 
 ## 1. Bottom line
 
-1. **Entries are structured enough to map.** An activity item with `eventType: "entry"` carries `symbol`, `contract`, `direction`, `alertPrice` and a stable `id`.
-2. **Exits are not proven.** No exit or trim `eventType` has been seen. The one message about an existing position that we can inspect has `symbol: null`, `contract: null` and only a truncated text preview. A mapper built on this evidence can open positions but not close them.
-3. **`signalEvents` is not a frame or a field to look for in received data.** It is a flag the client sends when it authenticates the WebSocket. The frames it turns on are named `signal_received` and `signal_rejected`.
-4. **No signal frame has been captured.** The socket accepts our sign-in and sends other frames, but the payload of those two events is entirely TBD.
+1. **Most entries can be mapped, but not all.** Of 1,740 entries, 1,102 (63%) carry `symbol`, `contract`, `direction` and `alertPrice`. The other 638 have no price, and 633 of those have no contract either.
+2. **There are no structured exits.** No exit or trim `eventType` exists in the data. Messages about an existing position arrive as `source_message` items with `symbol`, `contract` and `alertId` all `null`, so the only trade detail is in the message text. A mapper built on the structured fields can open positions but not close them.
+3. **Nothing marks an Average.** One could arrive looking like an ordinary entry (section 5).
+4. **The WebSocket can't replace `/api/activity`.** Its signal frames have no contract, price, Caller or alert id.
+5. **`signalEvents` is a flag the client sends** when it authenticates the WebSocket. The frames it turns on are named `signal_received` and `signal_rejected`.
 
 ## 2. Evidence
 
 | Tag | Meaning |
 | --- | --- |
-| **live** | Received from RelayDesk on 2026-12-29: an authenticated `GET /api/activity` response (HTTP 200), or a WebSocket frame where section 4 says so |
+| **live** | Received from RelayDesk on 2026-12-29: an authenticated `GET /api/activity` response (HTTP 200), or a WebSocket frame |
 | **bundle** | Read from RelayDesk's public JavaScript; shows what the client expects, not what the server sends |
 | **inferred** | Our reading; no payload confirms it |
-| **TBD** | Unknown until the capture in section 7 |
+| **TBD** | Unknown |
 
-Sources:
+The counts come from scripts run over the original capture files. Those files hold paid-room content, so they are not in this repository.
 
-- Capture tooling and its README, on [PR #16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16): [`discord-test/relaydesk-capture/`](https://github.com/Jboltle/RobinhoodTraderAGENTIC/tree/fadc14228db895a72d2c60156659ba9b3aeaddf4/discord-test/relaydesk-capture).
-- The session that ran that tooling on 2026-12-29. Its output files are gitignored and exist only on the machine that ran it. The **live** rows here come from the items and counts printed during the session, not from the full files. Only a few items were printed in full.
-- The real-time section of the [app architecture reference](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/17de169540f55ad7c9f0f1689fb6fc4e5367ba1f/docs/reference/relaydesk/APP-ARCHITECTURE.md#6-real-time-layer) ([PR #15](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/15)).
-
-At about 19:26 UTC on 2026-12-29 the capture log held 5,300 activity rows. It has grown since, so the counts below are a snapshot. The listener was restarted several times and only de-duplicates within one run, so these are rows, not distinct events.
-
-| Rows with | Count |
+| Source | What it gave |
 | --- | --- |
-| `alertId` | 1,307 |
-| `symbol` or `contract` | 857 |
-| `contract` | 846 |
-| `counts.orderPlaced > 0` | 0 |
+| Activity capture, 2026-12-29 | 7,750 distinct items dated 2026-11-12 to 2026-12-29. The tool paged back through history, so this says nothing about delay |
+| Live run with the [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27) listener, 20:25 to 21:05 UTC the same day | 40 activity items, 15 of them new, and 3 signal frames |
+| [App architecture reference](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/17de169540f55ad7c9f0f1689fb6fc4e5367ba1f/docs/reference/relaydesk/APP-ARCHITECTURE.md#6-real-time-layer) ([PR #15](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/15)) | The bundle evidence |
 
-About 450 rows have an `alertId` but no `symbol` or `contract`. What they are is TBD.
+Together the captures hold 7,790 distinct items:
 
-Example values below are invented. Real rows contain paid-room content and must not be committed; this repository is public.
+| `kind` | `eventType` | Items |
+| --- | --- | --- |
+| `signal` | `entry` | 1,740 |
+| `signal` | `unknown` | 11 |
+| `source_observation` | `source_message` | 6,039, of which 3,870 have `reasonCode: management` |
+
+Counts marked "first capture" below cover its 7,750 items only.
+
+Example values are invented. Real rows must not be committed; this repository is public.
 
 ## 3. `GET /api/activity`
 
@@ -45,43 +47,49 @@ Example values below are invented. Real rows contain paid-room content and must 
 | --- | --- | --- | --- |
 | `activityEnabled` | boolean | live | `true` |
 | `items` | array | live | Two item kinds, below |
-| `nextCursor` | string | live | Opaque token of roughly 200 characters. Sent back as `?cursor=`. The end-of-list value and lifetime are TBD |
+| `nextCursor` | string | live | Opaque token of about 200 characters. Sent back as `?cursor=`. The end-of-list value and lifetime are TBD |
+
+Items come newest first, 25 to a page. A typical full weekday has about 236 items. The busiest 24 hours had 453 and the busiest 30 seconds had 35, so a poller must be ready to read more than one page.
 
 ### 3.2 Fields on both kinds
 
 | Field | Type | Evidence | Notes |
 | --- | --- | --- | --- |
-| `id` | string | live | `signal:<uuid>` or `source:production:source-message:<hash>`. The same ids came back on later polls. Use as `external_id` |
+| `id` | string | live | `signal:<uuid>` or `source:production:source-message:<hash>`. Stable: 350 ids were seen more than once in the first capture, with no field changed. Use as `external_id` |
 | `kind` | string | live | `signal` or `source_observation`. Discriminates the two shapes |
-| `eventType` | string | live | `entry`, `source_message`, `unknown`. Which `kind` carries `unknown` is TBD |
+| `eventType` | string | live | `entry`, `source_message`, `unknown` (see 3.3) |
 | `occurredAt` | string | live | ISO 8601, UTC, milliseconds. Whether it is the Discord post time or RelayDesk's receive time is TBD |
 | `signalId` | string | live | UUID of the RelayDesk signal, our nearest thing to a Caller id. No Discord author id was seen |
 | `signalName` | string | live | Display name |
 | `sourceId` | string or null | live | UUID on `source_observation`, `null` on `signal` |
-| `symbol` | string or null | live | Underlying ticker |
-| `contract` | string or null | live | See 3.5 |
-| `alertId` | string or null | live | `strat-…` on `signal`, `null` on `source_observation` |
+| `symbol` | string or null | live | Underlying ticker. `null` on 633 entries and every `source_observation` |
+| `contract` | string or null | live | `null` on the same items as `symbol`. See 3.5 |
+| `alertId` | string or null | live | `strat-…` on `signal`, `null` on `source_observation`. Unique per alert, not per strategy: no two items share one |
 | `state` | string | live | See 3.6 |
 | `title` | string | live | UI copy. Equals `signalName` on the entry inspected |
 | `summary` | string | live | UI copy, not the Caller's words |
-| `reasonCode` | string or null | live | `no_entry_recognized`, `management`, `null` |
-| `reasonCategory` | string or null | live | `parser`, `null` |
+| `reasonCode` | string or null | live | `null` on every entry, `wrong_shape` on `unknown`. Values on `source_message` are in 3.4 |
+| `reasonCategory` | string or null | live | `null` on entries, `input` on `unknown`, `parser` on `source_message` |
 | `counts` | object | live | See 3.6 |
-| `bots` | array | live | Always empty in the items inspected. Element shape TBD |
+| `bots` | array | live | Not always empty. Element shape TBD |
 | `signalHasHistoryPage` | boolean | live | `true` |
 
 ### 3.3 Only on `kind: "signal"`
 
 | Field | Type | Evidence | Notes |
 | --- | --- | --- | --- |
-| `recordScope` | string | live | `versioned` |
-| `direction` | string | live | `call` or `put`. The value for a non-option alert is TBD |
-| `alertPrice` | string | live | Decimal as a **string**, such as `"1.25"`. Read as the option premium (inferred) |
-| `alertPriceSource` | string | live | `stated_entry`. Other values TBD |
-| `alertPriceHigh` | TBD | live (`null` only) | Probably the top of a stated price range (inferred) |
-| `alertPriceMissingReason` | TBD | live (`null` only) | Probably set when `alertPrice` is absent (inferred) |
+| `recordScope` | string | live | `versioned`. Absent on `unknown` items |
+| `direction` | string or null | live | `call` or `put`, always matching `contract`. `null` when there is no contract |
+| `alertPrice` | string or null | live | Decimal as a **string**, such as `"1.25"`. Fits the option premium: 1,095 prices in the first capture run from 0.01 to 33.75, with a median of 0.62 and none above a quarter of the strike |
+| `alertPriceSource` | string or null | live | `stated_entry`, or `null` when there is no price |
+| `alertPriceHigh` | string or null | live | A string on 5 entries. Probably the top of a stated price range (inferred) |
+| `alertPriceMissingReason` | string or null | live | `not_in_alert` on all 638 entries without a price |
 
-These keys are absent, not `null`, on the `source_observation` items inspected.
+These keys are absent, not `null`, on `source_observation` items.
+
+**Entries without a contract.** On 633 entries `symbol`, `contract`, `direction` and `alertPrice` are all `null`. Why is TBD. Another 5 have a contract but no price.
+
+**`unknown` items.** All 11 have a symbol, a contract and an `alertId`, but no direction or price, with `state: "needs_correction"`. Don't trade them.
 
 ### 3.4 Only on `kind: "source_observation"`
 
@@ -89,19 +97,37 @@ These keys are absent, not `null`, on the `source_observation` items inspected.
 | --- | --- | --- | --- |
 | `suggestedAction` | TBD | live (`null` only) | |
 | `messagePreview` | string | live | **The Caller's message text.** Never log it or commit it |
-| `messagePreviewTruncated` | boolean | live | Both values seen. The length limit is TBD |
+| `messagePreviewTruncated` | boolean | live | Both values seen. `true` on 152 of 6,006 in the first capture. The length limit is TBD |
 
-These keys are absent on the `signal` items inspected, so an entry does not carry the original message.
+These keys are absent on `signal` items, so an entry does not carry the original message.
+
+`reasonCode` on these items, first capture:
+
+| Value | Items |
+| --- | --- |
+| `management` | 3,844 |
+| `no_entry_recognized` | 821 |
+| `market_commentary` | 630 |
+| `expiration_recap` | 391 |
+| `parser_unrecognized` | 299 |
+| `no_entry_pattern` | 17 |
+| `ambiguous`, `invalid_contract` | 2 each |
+
+Exit wording is not limited to `management`. A loose word search also found it in 285 items with other codes, 106 of them `parser_unrecognized`.
 
 ### 3.5 `contract`
 
-The form seen is `<SYMBOL> <YYYY-MM-DD> <strike> <CALL or PUT>`, for example `XYZ 2027-01-15 100 CALL`. Fractional strikes, multi-leg contracts and index symbols are TBD. Parse it strictly and mark the event `failed` on a mismatch rather than guessing.
+The form seen is `<SYMBOL> <YYYY-MM-DD> <strike> <CALL or PUT>`, for example `XYZ 2027-01-15 100 CALL`. All 1,107 contracts on entries have this form, including index symbols and strikes with one or two decimals. No multi-leg contract was seen. Parse it strictly and mark the event `failed` on a mismatch rather than guessing.
 
 ### 3.6 `state` and `counts`
 
-`state` values seen (from a listing capped at 15 that returned six): `source_message`, `no_bots_connected`, `decisions_complete`, `needs_attention`, `outcome_unavailable`, `needs_correction`.
+| `state` | Seen on |
+| --- | --- |
+| `decisions_complete`, `no_bots_connected`, `outcome_unavailable` | Entries |
+| `needs_correction` | `unknown` items |
+| `source_message`, `needs_attention` | `source_message` items |
 
-`state` and `counts` appear to describe what the account's **RelayDesk bots** did with the alert, not whether the alert is valid (inferred), so the mapper should not gate on them. `needs_correction` is the value most likely to contradict that reading, and what it means is TBD. `no_bots_connected` is the state seen on an entry when no bot was connected.
+On entries, `state` and `counts` appear to describe what the account's **RelayDesk bots** did with the alert, not whether the alert is valid (inferred), so the mapper should not gate on them. `no_bots_connected` means no bot was connected when the alert arrived.
 
 `counts` holds integers `expected`, `orderPlaced`, `queued`, `didNotTrade`, `couldNotPlace` and `outcomeUnavailable`, plus `byState` with these integer keys: `checking`, `did_not_trade`, `take_profit_skipped`, `could_not_place`, `confirming`, `order_placed`, `waiting_for_fill`, `partially_filled`, `filled`, `not_filled`, `order_rejected`, `trade_closed`, `outcome_unavailable`.
 
@@ -184,24 +210,29 @@ A message about a position the Caller already holds (`byState` is shortened in b
 
 ## 4. WebSocket and `signalEvents`
 
-Steps 1 to 3 worked **live** on 2026-12-29: the socket opened, accepted the sign-in message below and answered `authenticated`. It also sent `connected`, `market_indices`, `position_updates_batch` and `news_article` frames, which are not signals. Everything else here is **bundle** evidence; no signal frame has been seen.
+Steps 1 to 3 and the signal frames below are **live**. Step 4 is **bundle** evidence.
 
 1. The client opens one socket to `/ws` on `app.relaydesk.io`.
 2. It sends `{ "type": "auth", "token": "<Firebase ID token>", "signalEvents": true }`. Without the flag, the signal feed is not requested.
 3. The server answers `authenticated`, `auth_error` or `auth_required`.
 4. The client sends `{ "type": "ping" }` every 25 seconds and ignores `pong`.
 
-Signal events use the engine envelope, which also carries fills and exits for the account's own RelayDesk trades:
+Signal frames, from 2 `signal_received` and 1 `signal_rejected`:
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `v` | `1` | The client refetches everything on any other version |
-| `event` | string | `signal_received` and `signal_rejected` are the signal feed |
-| `trade_id` | TBD | Whether it is null or absent on signal events is TBD |
-| `ts` | TBD | Type and unit are TBD |
-| `data` | TBD | Whether it matches an activity item, or carries `id`, `alertId`, `contract` or `alertPrice`, is TBD |
+| `v` | `1` | The client refetches everything on any other version (bundle) |
+| `event` | string | `signal_received` or `signal_rejected` |
+| `ts` | string | ISO 8601 with nanoseconds. The send time, not the alert time |
+| `trace_id`, `user_id`, `bot_id`, `broker_connection_id` | string | Identify the account and its bot |
+| `data` on `signal_received` | object | `action`, `direction`, `symbol` |
+| `data` on `signal_rejected` | object | `reason`, `rule` |
 
-Until `data` is known, treat a signal frame as a prompt to fetch `/api/activity`, not as a trade. That also keeps one idempotency key, the activity `id`, for both transports.
+**A signal frame can't be traded or matched.** It has no contract, price, Caller or alert id, and no value in it equals an id from `/api/activity`. The `bot_id` suggests it reports what the account's own bot did with an alert (inferred from 3 frames). Most new activity items in the live run had no signal frame at all.
+
+So ingest from `/api/activity`. At most, use a signal frame as a prompt to poll early.
+
+The socket also sent `connected`, `market_indices`, `position_updates_batch` and `news_article`, plus `entry_filled`, `partial_exit`, `sl_triggered`, `exit_requested` and `closed`. Those last five carry `user_id` and `trade_id`, so they look like the account's own RelayDesk trades (inferred). Don't treat them as Caller exits.
 
 ## 5. Mapping to a Callout
 
@@ -209,15 +240,17 @@ Target: `CalloutSchema` in [`server/src/shared/types.ts`](../../server/src/share
 
 | Callout | From | Status |
 | --- | --- | --- |
-| `action: "buy"` | `eventType === "entry"` | Ready |
+| `action: "buy"` | `eventType === "entry"`, with kind `signal` and a `null` `reasonCode`, as on all 1,740 entries | Ready |
 | `ticker` | `symbol`, which must equal the symbol in `contract` | Ready |
 | `option` | `contract`; the type must agree with `direction` | Ready |
-| `limitPrice` | `alertPrice` as a number | Ready, if the premium reading holds. An entry without a usable price is stored and not traded: a `null` limit would become a market order |
+| `limitPrice` | `alertPrice` as a number | Ready. An entry without a usable price is stored and not traded: a `null` limit would become a market order |
 | Caller | `signalId` | Partial. That one signal is one Caller is not proven. Existing Following settings hold Discord author ids, so they need a mapping |
 | Staleness check | `occurredAt` | Ready, subject to its meaning (3.2) |
-| `isAddition` | No field seen | **Risk.** An Average must never be copied, and nothing seen separates one from a new entry |
-| `isLotto`, `positionSize`, `sizeHint` | No field seen | TBD. `allowLottoTrades` cannot be enforced without the label |
-| `action: "sell"`, `exitPortion` | No structured source seen | **Gap.** See section 1, point 2 |
+| `isAddition` | No such field | **Risk.** An Average must never be copied, and nothing separates one from a new entry. In the first capture, 48 of 1,052 signal and contract pairs had more than one entry, typically about 15 hours apart |
+| `isLotto`, `positionSize`, `sizeHint` | No such field confirmed | TBD. `allowLottoTrades` cannot be enforced without the label |
+| `action: "sell"`, `exitPortion` | No structured source | **Gap.** Only `messagePreview` could supply them. How often it names the trade and the amount is TBD |
+
+**The same call can arrive twice.** Some signals are near copies of another. Within 60 seconds, 50 pairs of entries from different signals had the same contract, usually at the same price and 7 to 20 seconds apart. Each copy has its own `id` and `alertId`, so de-duplicating by id does not catch them. Following both signals would trade the call twice.
 
 ## 6. Zod sketch
 
@@ -279,11 +312,11 @@ export const SignalItemSchema = z.looseObject({
   ...activityItemBase,
   kind: z.literal('signal'),
   recordScope: z.string().optional(),
-  direction: z.string().nullish(), // 'call' | 'put'; TBD: the non-option value
+  direction: z.string().nullish(), // 'call' | 'put'
   alertPrice: decimalString.nullish(), // zero passes here; the mapper rejects it
-  alertPriceSource: z.string().nullish(), // TBD: values other than 'stated_entry'
-  alertPriceHigh: tbd,
-  alertPriceMissingReason: tbd,
+  alertPriceSource: z.string().nullish(),
+  alertPriceHigh: z.string().nullish(),
+  alertPriceMissingReason: z.string().nullish(),
 });
 
 export const SourceObservationItemSchema = z.looseObject({
@@ -300,13 +333,27 @@ export const ActivityItemSchema = z.discriminatedUnion('kind', [
 ]);
 export type ActivityItem = z.infer<typeof ActivityItemSchema>;
 
-export const SignalFrameSchema = z.looseObject({
+const signalFrameBase = {
   v: z.literal(1),
-  event: z.enum(['signal_received', 'signal_rejected']),
-  trade_id: tbd,
-  ts: tbd,
-  data: tbd, // TBD: the whole signal payload
-});
+  ts: z.string(), // nanosecond precision
+  trace_id: z.string().optional(),
+  user_id: z.string().optional(),
+  bot_id: z.string().optional(),
+  broker_connection_id: z.string().optional(),
+};
+
+export const SignalFrameSchema = z.discriminatedUnion('event', [
+  z.looseObject({
+    ...signalFrameBase,
+    event: z.literal('signal_received'),
+    data: z.looseObject({ action: z.string(), direction: z.string(), symbol: z.string() }),
+  }),
+  z.looseObject({
+    ...signalFrameBase,
+    event: z.literal('signal_rejected'),
+    data: z.looseObject({ reason: z.string(), rule: z.string() }),
+  }),
+]);
 ```
 
 ## 7. Closing the TBDs
@@ -326,15 +373,12 @@ Do not use the tooling on PR #16 for this:
 
 ### Open questions
 
-One regular-hours session that includes an entry and a trim or exit should answer, in this order:
-
-1. How does an exit or trim appear: an `eventType`, a `management` observation, or only on the socket?
-2. How does an Average appear, and can it be told apart from an entry?
-3. What is in `data` on `signal_received`, and does it share an id with the activity item?
-4. What do `eventType: "unknown"` and the rows with an `alertId` but no contract represent?
-5. What do fractional strikes, price ranges, lottos and missing prices look like?
-6. Does an entry's contract, price or `reasonCode` ever change under the same `id`?
-7. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
-8. What do `/api/activity/summary`, `/api/trades` and `/api/signals/{id}/history` return? No body from any of them has been recorded, and the history path itself is inferred.
+1. How often does a message about an existing position name the trade and say how much to sell? This decides whether exits can be copied from text.
+2. Does an Average ever arrive as an entry?
+3. Why do 633 entries have no contract?
+4. Do entries or nearby messages state a trade size, or mark a lotto?
+5. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
+6. Do socket signal frames cover only alerts with a bot connected?
+7. What does `/api/signals/{id}/history` return? The path itself is inferred, and no body has been recorded.
 
 Commit only fixtures with invented ids, names, prices and message text. For what RelayDesk permits, see the Terms of Service section of the feasibility note in [PR #25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25).
