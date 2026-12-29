@@ -134,6 +134,7 @@ export function startMaxLossMonitor(deps: MaxLossDeps): () => void {
     );
   };
   tick();
+  log.info('max loss watching', { intervalMs: MAX_LOSS_INTERVAL_MS });
   const timer = setInterval(tick, MAX_LOSS_INTERVAL_MS);
   timer.unref();
   return () => clearInterval(timer);
