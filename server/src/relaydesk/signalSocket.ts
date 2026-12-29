@@ -21,6 +21,12 @@ export const PING_INTERVAL_MS = 25_000;
 export const SILENCE_TIMEOUT_MS = 60_000;
 export const RECONNECT_MIN_MS = 1_000;
 export const RECONNECT_MAX_MS = 60_000;
+/**
+ * Between new tokens fetched because this socket refused one. Polling may accept
+ * the tokens the socket refuses, so nothing else would replace them for most of
+ * an hour; asking on every reconnect would hammer Google.
+ */
+export const TOKEN_REFRESH_GAP_MS = 5 * 60_000;
 /** A session this long was healthy, so the next drop reconnects quickly again. */
 const STABLE_SESSION_MS = 60_000;
 
@@ -74,7 +80,7 @@ export class SignalSocket {
   /** Stay connected until `signal` aborts. Never rejects: polling covers for a dead socket. */
   async run(signal: AbortSignal): Promise<void> {
     let reconnectMs = RECONNECT_MIN_MS;
-    let isTokenSuspect = false;
+    let nextTokenRefreshAt = 0;
 
     while (!signal.aborted) {
       try {
@@ -84,10 +90,11 @@ export class SignalSocket {
         if (signal.aborted) return;
         if (wasStable) reconnectMs = RECONNECT_MIN_MS;
         log.warn('socket session ended', { reason, retryInMs: reconnectMs });
-        // Once per run of refusals: a second one is not about the token's age.
-        const wasTokenSuspect = isTokenSuspect;
-        isTokenSuspect = reason === 'auth_failed';
-        if (isTokenSuspect && !wasTokenSuspect) await this.deps.auth.refresh(token);
+        if (reason === 'auth_failed' && performance.now() >= nextTokenRefreshAt) {
+          await this.deps.auth.refresh(token);
+          // Only after success: a failed refresh is already spaced out by auth.
+          nextTokenRefreshAt = performance.now() + TOKEN_REFRESH_GAP_MS;
+        }
       } catch (err) {
         log.warn('socket could not connect', {
           error: err instanceof Error ? err.message : String(err),
