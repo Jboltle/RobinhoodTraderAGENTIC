@@ -119,6 +119,8 @@ payload's fields in
 - **Any other message that may be an exit sells nothing.** It is `failed` with
   `exit_unmatched`, and an account holding a purchase from that Caller that
   copies exits gets a notice to check it. Only the user's press then sells.
+  Proposed: if the message names a full contract the Caller never entered, only
+  accounts holding that ticker from them get the notice.
 - **Age is checked after mapping, and matters differently for each side.** An
   event is late once it is more than two minutes old.
   - A late buy is `missed` and never bought.
@@ -373,7 +375,8 @@ record.
   and Alpaca's sends no id.
 - #23 has the tables and checks this needs, as of `743561e`, except
   `acknowledged_at` on verdicts, the ticker of an entry the operator has to
-  check, and a feed that has a test name and a Caller.
+  check, the contract a flagged exit names, and a feed that has a test name and
+  a Caller.
 - #21 reads trims and exits from messages, as of `721758f`. On the captured
   messages, `b4d05ad` flagged 240 full-exit cards by mistake. The fix has not
   been checked on real cards yet, and nothing calls the mapper.
