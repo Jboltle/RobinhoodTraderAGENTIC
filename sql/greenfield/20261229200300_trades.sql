@@ -1,5 +1,7 @@
 -- trades: one decision per Callout per account, plus the exits we start ourselves.
 -- exit_lots: which purchases each sell closes.
+-- caller_positions: what a Caller's trims carry over, for each contract.
+-- caller_trims: what each of a Caller's trims did to each position.
 --
 -- MAX LOSS COMES FIRST. Nothing below may refuse or hold up a Max Loss sale:
 -- the checks on sells leave it out (sale_is_checked), a bad Max Loss link is
@@ -33,7 +35,8 @@ create table public.trades (
 
   -- DecisionKind in server/src/shared/types.ts, plus 'sending': saved, and the
   -- broker's answer not known yet. The order MAY exist, so it counts as working
-  -- and is looked up by client_order_id, never sent again.
+  -- and is looked up by client_order_id. It is sent again only under that same
+  -- id, by Max Loss or once the user approves (not_found_at).
   kind text not null check (kind in (
     'not_callout', 'parser_error', 'risk_rejected', 'pending_approval', 'rejected',
     'sending', 'submitted', 'execution_failed', 'missed', 'max_loss_exit'
@@ -44,6 +47,7 @@ create table public.trades (
   -- no usable live price, or no price step within the slippage), 'trading_off',
   -- 'risky_blocked', 'risky_over_limit' and 'max_loss_required'. A waiting buy
   -- ended for the user says why: 'unfollowed', 'caller_exited' or 'trading_off'.
+  -- 'replaced' is a waiting trim whose shares moved to a newer sale.
   code text,
   reason text not null,
   ticker text,
@@ -56,8 +60,23 @@ create table public.trades (
   -- one it can work out again without this database.
   client_order_id text default gen_random_uuid(),
   -- When it was FIRST sent. "The broker does not know it" proves nothing until
-  -- some time after this.
+  -- some time after the last send, which is resent_at once that is set.
   sent_at timestamptz,
+  -- Set when repeated lookups found no trace of a 'sending' order. It may still
+  -- arrive, so the row stays 'sending' and a sale keeps its contracts. On a
+  -- sale it means: ask the user whether to send it again, unless they declined.
+  -- Cleared by whoever sends it again, so only one request can. A buy is never
+  -- sent again: the trader keeps looking until the order turns up or the
+  -- contract has expired, and until then the buy is nothing to sell.
+  not_found_at timestamptz,
+  -- Buys only: broker order ids that could have been this buy, and that the user
+  -- said are not ours. They are not offered again.
+  orders_not_ours text[] not null default '{}',
+  -- When the same order was last sent again. While set, a refusal by the broker
+  -- frees nothing: it says nothing about the earlier send.
+  resent_at timestamptz,
+  -- When the user declined to send it again. The contracts stay taken.
+  resend_declined_at timestamptz,
   -- Set when the broker could not settle a 'sending' order: the user must check.
   needs_review_at timestamptz,
   -- Buys only, and set by trigger alone: what is still held of this purchase,
@@ -84,7 +103,11 @@ create table public.trades (
   constraint trades_account_owner_fkey
     foreign key (account_id, user_id) references public.accounts (id, user_id),
   constraint trades_event_caller_fkey
-    foreign key (ingest_event_id, caller_id) references public.ingest_events (id, caller_id),
+    foreign key (ingest_event_id, caller_id) references public.ingest_events (id, caller_id)
+    -- For moving a signal (caller_signals_move_events). Not ON UPDATE CASCADE:
+    -- that writes ingest_event_id too, a key column, and so locks purchases in a
+    -- way that a Max Loss sale has to wait for.
+    deferrable initially immediate,
   constraint trades_caller_iff_event
     check ((ingest_event_id is null) = (caller_id is null)),
   constraint trades_one_cause check (num_nonnulls(ingest_event_id, system_key) = 1),
@@ -99,7 +122,7 @@ create table public.trades (
     exit_rules is null or coalesce(
       action = 'buy' and jsonb_typeof(exit_rules) = 'object'
         and exit_rules ?& array[
-          'exitMode', 'trimLevels', 'maxLossPct', 'maxLossUsd',
+          'exitMode', 'closeOrTrimPct', 'trimLevels', 'maxLossPct', 'maxLossUsd',
           'breakevenAfterTarget', 'progressiveStop', 'trailingStopPct', 'trailingStart',
           'timeStopMinutes', 'timeStopAtMinute', 'endOfDayCloseMinutes'],
       false)
@@ -107,6 +130,10 @@ create table public.trades (
   constraint trades_peak_price_on_buys check (
     peak_price is null
       or coalesce(action = 'buy' and peak_price >= 0 and peak_price < 'Infinity', false)
+  ),
+  constraint trades_orders_not_ours_on_buys check (
+    orders_not_ours = '{}'
+      or coalesce(action = 'buy' and array_position(orders_not_ours, null) is null, false)
   ),
   -- Leaves Max Loss out, by the same test as sale_is_checked: a wrong label
   -- must not cost its record.
@@ -134,6 +161,12 @@ create table public.trades (
   )
 );
 
+-- One broker order is one row, or two purchases would both count its contracts.
+-- Max Loss is left out, as everywhere: its answer is saved whatever it says.
+create unique index trades_account_broker_order_uidx
+  on public.trades (account_id, (order_payload ->> 'orderId'))
+  where order_payload ->> 'orderId' <> ''
+    and kind <> 'max_loss_exit' and (system_key is null or system_key not like 'max-loss%');
 -- Newest-first history, and the daily trade count.
 create index trades_account_timestamp_idx
   on public.trades (account_id, "timestamp" desc);
@@ -151,6 +184,11 @@ create index trades_open_by_account_idx
 -- Purchases whose fill is unknown: they may be held, so an exit includes them.
 create index trades_unknown_fill_idx
   on public.trades (caller_id, account_id) where action = 'buy' and open_quantity is null;
+-- Purchases whose order may still fill, even if nothing of them is open now.
+create index trades_unsettled_idx
+  on public.trades (caller_id, account_id)
+  where action = 'buy' and kind in ('sending', 'submitted')
+    and lower(order_payload ->> 'status') is distinct from 'filled';
 -- Approvals waiting, for Needs attention.
 create index trades_waiting_approval_idx
   on public.trades (account_id, "timestamp" desc) where kind = 'pending_approval';
@@ -172,6 +210,57 @@ create table public.exit_lots (
 );
 
 create index exit_lots_entry_trade_idx on public.exit_lots (entry_trade_id);
+
+-- A position is everything an account bought of one contract from one Caller and
+-- that copies their exits. A trim sells its share of the whole position. The row
+-- is made by the first trim and then stays: a new position in the same contract
+-- starts at 0 again (trades_start_position). What is open is only in trades.
+create table public.caller_positions (
+  id uuid primary key default gen_random_uuid(),
+  account_id uuid not null references public.accounts (id) on delete cascade,
+  caller_id uuid not null references public.callers (id),
+  -- As in the purchases' order_payload. option is null for stock.
+  symbol text not null check (symbol <> ''),
+  option jsonb check (jsonb_typeof(option) = 'object'),
+  -- The part of a contract the last trim could not sell, added to the next one.
+  -- Without it, 25% of 3 contracts would never sell anything.
+  trim_fraction numeric not null default 0 check (trim_fraction >= 0 and trim_fraction < 1),
+  constraint caller_positions_contract_key unique nulls not distinct (account_id, caller_id, symbol, option),
+  -- Target of the foreign key that keeps a trim on its own account's position.
+  constraint caller_positions_id_account_key unique (id, account_id)
+);
+
+-- One row per message and account, saved with the sale, and also when the trim
+-- sold nothing. A message names one contract, so the primary key is what stops it
+-- from trimming a position twice. Which purchases a sale takes from is in
+-- exit_lots.
+create table public.caller_trims (
+  ingest_event_id uuid not null references public.ingest_events (id) on delete cascade,
+  account_id uuid not null,
+  position_id uuid not null,
+  -- close_or_trim_pct as it was then, a percentage of what was left.
+  share_pct numeric not null check (share_pct > 0 and share_pct <= 100),
+  -- Its part of the sale; 0 when it was too small or only one contract was left.
+  -- Null while the sale waits for approval, which works it out again, and after
+  -- the user rejected it.
+  quantity numeric check (quantity >= 0 and quantity < 'Infinity'),
+  -- What caller_positions.trim_fraction became, for showing. That column is what counts.
+  -- Null together with quantity.
+  fraction_kept numeric check (fraction_kept >= 0 and fraction_kept < 1),
+  -- Null when nothing was sold. Changes when a newer trim replaces a waiting
+  -- sale and takes over its trims.
+  sale_id uuid references public.trades (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (ingest_event_id, account_id),
+  constraint caller_trims_position_account_fkey
+    foreign key (position_id, account_id) references public.caller_positions (id, account_id) on delete cascade,
+  constraint caller_trims_worked_out_together check ((quantity is null) = (fraction_kept is null)),
+  constraint caller_trims_quantity_needs_sale
+    check (sale_id is not null or coalesce(quantity = 0, false))
+);
+
+create index caller_trims_position_idx on public.caller_trims (position_id);
+create index caller_trims_sale_idx on public.caller_trims (sale_id);
 
 -- What the records say ---------------------------------------------------------
 
@@ -198,6 +287,18 @@ as $$
   select trade.kind = 'execution_failed'
       or coalesce(lower(trade.order_payload ->> 'status')
            in ('cancelled', 'canceled', 'rejected', 'failed', 'expired'), false);
+$$;
+
+-- The order of a purchase has not ended, so more may be held than is recorded.
+create function public.purchase_may_still_fill(purchase public.trades)
+  returns boolean
+  language sql
+  immutable
+  set search_path = ''
+as $$
+  select purchase.kind in ('sending', 'submitted')
+     and lower(purchase.order_payload ->> 'status') is distinct from 'filled'
+     and not public.order_is_dead(purchase);
 $$;
 
 -- The sells the checks below apply to: all of them, except Max Loss. An exit
@@ -230,8 +331,10 @@ $$;
 
 -- What sells have taken from a purchase. Every saved sell counts, including one
 -- the broker has not answered: leaving those out is what lets two sells take
--- the same contracts. One waiting for approval takes nothing. A dead one counts
--- what it filled, given to its purchases oldest first.
+-- the same contracts. One waiting for approval takes nothing. One that ended
+-- counts what it filled, given to its purchases oldest first. That can be less
+-- than its links even when it filled completely: a sale sent again for fewer
+-- contracts keeps the links of its first attempt until it is known which filled.
 create function public.sold_from_purchase(purchase_id uuid)
   returns numeric
   language sql
@@ -240,6 +343,8 @@ create function public.sold_from_purchase(purchase_id uuid)
 as $$
   select coalesce(sum(
     case when public.order_is_dead(sale)
+           or (lower(sale.order_payload ->> 'status') = 'filled'
+               and public.order_number(sale.order_payload, 'filledQuantity') > 0)
       then least(link.quantity, greatest(
         coalesce(public.order_number(sale.order_payload, 'filledQuantity'), 0) - (
           select coalesce(sum(older_link.quantity), 0)
@@ -365,6 +470,45 @@ create trigger trades_recalculate_purchases
     or new.order_payload -> 'orderId' is distinct from old.order_payload -> 'orderId'))
   execute function public.trades_recalculate_purchases();
 
+-- A buy of a contract the account no longer holds from that Caller starts a new
+-- position, so what the last one carried over is dropped. Done here and not when
+-- the last contract is sold, because that sale can be Max Loss, which must not
+-- wait for this row, or can fail, which leaves the old position open after all.
+create function public.trades_start_position()
+  returns trigger
+  language plpgsql
+  set search_path = ''
+as $$
+begin
+  if tg_op = 'UPDATE' and old.kind in ('sending', 'submitted') then
+    return null;
+  end if;
+  update public.caller_positions closed set trim_fraction = 0
+   where closed.account_id = new.account_id and closed.caller_id = new.caller_id
+     and closed.symbol = new.order_payload ->> 'symbol'
+     and closed.option is not distinct from nullif(new.order_payload -> 'option', 'null')
+     and closed.trim_fraction > 0
+     and not exists (
+       select from public.trades held
+         join public.accounts account on account.id = held.account_id
+         left join public.caller_settings by_caller
+           on by_caller.account_id = held.account_id and by_caller.caller_id = held.caller_id
+        where held.account_id = new.account_id and held.caller_id = new.caller_id and held.id <> new.id
+          and held.action = 'buy' and held.not_found_at is null
+          and held.order_payload ->> 'symbol' = closed.symbol
+          and nullif(held.order_payload -> 'option', 'null') is not distinct from closed.option
+          and coalesce(held.exit_rules ->> 'exitMode', by_caller.exit_mode, account.exit_mode) <> 'ladder'
+          and (held.open_quantity > 0 or held.open_quantity is null or public.purchase_may_still_fill(held)));
+  return null;
+end;
+$$;
+
+create trigger trades_start_position
+  after insert or update of kind on public.trades
+  for each row
+  when (new.action = 'buy' and new.caller_id is not null and new.kind in ('sending', 'submitted'))
+  execute function public.trades_start_position();
+
 -- Checks on sells --------------------------------------------------------------
 
 -- A sell may only close purchases of its own account, and a copied sell only
@@ -423,7 +567,9 @@ create trigger exit_lots_check_link
 -- Two rules, both checked at commit, so a sell and its links go in one
 -- transaction. That transaction commits BEFORE the order is sent, so a refusal
 -- means nothing was sold.
---   Covered: a sell is sized from its linked purchases, never the position.
+--   Covered: a sell is sized from its linked purchases, never the position. A
+--     Close or Trim button may sell more than that: contracts whose purchase we
+--     do not know. They are linked later, if that purchase is found.
 --   Not oversold: live sells never take more from a purchase than it filled, or
 --   than it ordered while the fill is unknown.
 -- They judge a sale when it is inserted, waits for approval or is approved.
@@ -442,6 +588,7 @@ declare
   takes_more boolean := true;
   sale public.trades;
   linked numeric;
+  ordered numeric;
   purchase_id uuid;
   available numeric;
   sold numeric;
@@ -469,7 +616,9 @@ begin
 
   select coalesce(sum(quantity), 0) into linked
     from public.exit_lots where exit_trade_id = checked_id;
-  if (abs(linked - public.order_number(sale.order_payload, 'quantity')) <= quantity_tolerance) is not true then
+  ordered := public.order_number(sale.order_payload, 'quantity');
+  if (linked <= ordered + quantity_tolerance
+      and (linked >= ordered - quantity_tolerance or sale.system_key like 'manual:%')) is not true then
     raise exception 'sale % sells %, but its linked purchases cover %',
       checked_id, coalesce(sale.order_payload ->> 'quantity', 'an unknown quantity'), linked
       using errcode = 'check_violation', constraint = 'trades_sale_covered';
@@ -515,5 +664,35 @@ create constraint trigger exit_lots_check_sale
   deferrable initially deferred
   for each row execute function public.trades_check_sale();
 
+-- At most one waiting sale from copied trims per position, or one trade could
+-- ask the user dozens of times. A newer trim has to replace it.
+create function public.caller_trims_check_one_waiting()
+  returns trigger
+  language plpgsql
+  set search_path = ''
+as $$
+begin
+  -- Two statements, for the same reason as in trades_check_sale.
+  perform 1 from public.caller_positions where id = new.position_id for no key update;
+  if (select count(distinct sale.id) > 1
+        from public.caller_trims trim_record
+        join public.trades sale on sale.id = trim_record.sale_id
+       where trim_record.position_id = new.position_id
+         and sale.kind = 'pending_approval') then
+    raise exception 'position % already has a copied trim waiting for approval', new.position_id
+      using errcode = 'check_violation', constraint = 'caller_trims_one_waiting_sale';
+  end if;
+  return null;
+end;
+$$;
+
+create constraint trigger caller_trims_check_one_waiting
+  after insert or update of sale_id on public.caller_trims
+  deferrable initially deferred
+  for each row when (new.sale_id is not null)
+  execute function public.caller_trims_check_one_waiting();
+
+alter table public.caller_positions enable row level security;
+alter table public.caller_trims enable row level security;
 alter table public.trades enable row level security;
 alter table public.exit_lots enable row level security;

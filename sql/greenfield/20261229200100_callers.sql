@@ -1,26 +1,56 @@
 -- callers: the people whose Callouts can be followed.
+-- caller_signals: the RelayDesk signals each of them posts on.
 --
--- The key is ours, not Discord's or RelayDesk's. A Caller may first be seen
--- with only a RelayDesk id and gain a Discord id later; accounts store the
--- Callers they follow by callers.id, so that change must not alter the key or
--- every follower would silently stop copying them.
+-- One person can post on several signals, up to three seen: one with no label,
+-- one for High Risk and one for Speculative. Their messages, exits included,
+-- all arrive under one of these, whichever signal the entry came from. So
+-- Following, exits and settings go by Caller, never by signal.
+--
+-- RelayDesk does not say which signals belong together. We group them by name,
+-- which can be wrong, so the grouping is data: correct it by updating
+-- caller_signals.caller_id (README, "Callers and their signals").
 
 create table public.callers (
+  -- Ours, not Discord's or RelayDesk's. Accounts store who they follow by this
+  -- id, so nothing learned later about a Caller may change it.
   id uuid primary key default gen_random_uuid(),
-  -- Preferred identity when the payload carries it.
+  -- How a new signal finds its Caller: the signal's name without its risk label,
+  -- in lower case, without spaces and dashes. "Example Alerts — High Risk" gives
+  -- 'examplealerts'. Unique, so that two workers that see a new signal together
+  -- make one Caller.
+  name_key text unique check (name_key <> '' and name_key = lower(name_key)),
   discord_author_id text unique,
-  -- RelayDesk's stable id for the author. Which payload field holds it is
-  -- unconfirmed until a real capture is reviewed. A person with two of them is
-  -- two Callers, followed separately (README, "To confirm").
-  relaydesk_caller_id text unique,
+  -- The same name in its normal spelling.
   display_name text not null,
   avatar_url text,
-  last_seen_at timestamptz not null,
+  -- When any of their signals was last heard from.
+  last_seen_at timestamptz not null default now(),
   created_at timestamptz not null default now(),
 
-  -- A display name alone can change or collide, so it never identifies anyone.
   constraint callers_has_identity
-    check (discord_author_id is not null or relaydesk_caller_id is not null)
+    check (discord_author_id is not null or name_key is not null)
 );
 
+-- A signal gets its row, and its name, from its first ENTRY only: messages can
+-- carry another name for the same signal. Until then its events have no Caller,
+-- and a signal whose entries have no name never gets a row.
+create table public.caller_signals (
+  -- RelayDesk's signalId.
+  signal_id text primary key check (signal_id <> ''),
+  -- The full name, risk label included.
+  signal_name text not null,
+  -- The label in the name; null when it has none.
+  risk_label text check (risk_label in ('High Risk', 'Speculative')),
+  -- A test signal repeats real calls. It has no Caller, so nobody can follow it
+  -- and nothing from it trades.
+  is_test boolean not null default false,
+  caller_id uuid references public.callers (id),
+  last_seen_at timestamptz not null,
+
+  constraint caller_signals_caller_unless_test check (is_test = (caller_id is null))
+);
+
+create index caller_signals_caller_idx on public.caller_signals (caller_id);
+
 alter table public.callers enable row level security;
+alter table public.caller_signals enable row level security;

@@ -1,5 +1,6 @@
 -- account_work: what each brokerage account still has to do about an event.
--- missed_exit_notices: "this may have been an exit, check it".
+-- missed_exit_notices: "this may have been an exit, check it". An exit we cannot
+-- match to one trade is never sold by itself and never dropped: it lands here.
 
 -- One row per account in scope, saved with the verdict (README, "Flow"). Two
 -- accounts of one login are two rows. Accounts never wait for each other; one
@@ -49,7 +50,7 @@ create table public.missed_exit_notices (
   -- check below refuses that. A closed one lets old events go.
   constraint missed_exit_notices_event_caller_fkey
     foreign key (latest_event_id, caller_id) references public.ingest_events (id, caller_id)
-    on delete set null (latest_event_id),
+    on update cascade on delete set null (latest_event_id),
   constraint missed_exit_notices_open_has_cause
     check (closed_at is not null or num_nonnulls(latest_event_id, ingest_gap_id) > 0)
 );

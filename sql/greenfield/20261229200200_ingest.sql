@@ -3,7 +3,7 @@
 -- and the periods we never read.
 --
 -- The RelayDesk worker inserts events and writes status and gaps. The trader
--- only updates verdicts. Every event gets a pending verdict in the same
+-- updates verdicts, and an event's two "Sold X of Y" counts. Every event gets a pending verdict in the same
 -- transaction, and the pending verdicts are the trader's work queue. There is
 -- no messages table.
 
@@ -22,17 +22,30 @@ create table public.ingest_events (
   -- What Activity is ordered by: an event with no time of its own is listed by
   -- when we got it, not last, where nobody would see it.
   listed_at timestamptz not null generated always as (coalesce(occurred_at, captured_at)) stored,
-  -- Null when the payload named no Caller we could identify. Nobody can follow
-  -- a null, so such an event never trades.
+  -- RelayDesk's signalId, as sent. No foreign key: an event is stored even when
+  -- its signal has no caller_signals row. Kept here because raw can be cleared
+  -- while a purchase is still held, and "the same contract again" goes by signal.
+  signal_id text,
+  -- Filled in from caller_signals by trigger; a value sent with the event is
+  -- ignored. Null for a test signal, or one we have no row for. Nobody can
+  -- follow a null, so such an event never trades.
   caller_id uuid references public.callers (id),
-  -- The author's name as sent, for the feed. Display only.
+  -- The signal's name as sent, risk label included. It identifies no one.
   caller_label text,
   -- The whole payload, untouched. The other RelayDesk fields get columns once
   -- a real capture confirms their names; they can be backfilled from here.
   -- Always set on insert. Nullable so that the payload behind a trade, whose
   -- event cannot be deleted, can still be cleared later.
   raw jsonb check (jsonb_typeof(raw) = 'object'),
+  -- X and Y of a "Sold X of Y" card, null for anything else. X is the Caller's
+  -- running total, so whether they sold more is only known by comparing it with
+  -- their earlier cards, and raw may be cleared before the next one. The trader
+  -- saves them with the verdict. X above Y is kept: it is flagged, not refused.
+  sold_count numeric check (sold_count >= 0 and sold_count < 'Infinity'),
+  position_count numeric check (position_count >= 0 and position_count < 'Infinity'),
 
+  constraint ingest_events_counts_together
+    check ((sold_count is null) = (position_count is null)),
   -- Target of the foreign keys that keep a row's Caller the event's Caller.
   constraint ingest_events_id_caller_key unique (id, caller_id)
 );
@@ -44,6 +57,9 @@ create index ingest_events_occurred_at_idx
 -- that paging never skips or repeats a row.
 create index ingest_events_listed_at_idx on public.ingest_events (listed_at, id);
 create index ingest_events_caller_listed_at_idx on public.ingest_events (caller_id, listed_at, id);
+-- For moving a signal to another Caller.
+create index ingest_events_signal_idx
+  on public.ingest_events (signal_id) where signal_id is not null;
 -- The stale-ingest alert reads the newest capture once a minute. It cannot use
 -- occurred_at: an event with no readable time still proves ingest is alive.
 create index ingest_events_captured_at_idx
@@ -116,25 +132,100 @@ create trigger ingest_events_open_verdict
   after insert on public.ingest_events
   for each row execute function public.ingest_events_open_verdict();
 
+create function public.ingest_events_set_caller()
+  returns trigger
+  language plpgsql
+  set search_path = ''
+as $$
+begin
+  new.caller_id := (select caller_id from public.caller_signals where signal_id = new.signal_id);
+  return new;
+end;
+$$;
+
+create trigger ingest_events_set_caller
+  before insert on public.ingest_events
+  for each row execute function public.ingest_events_set_caller();
+
+-- Correcting which Caller a signal belongs to is one update of caller_signals.
+-- Its stored events follow, and their trades and notices with them, or an exit posted from now on would miss what was bought before.
+-- The same happens when a signal gets its row after its first events. No trade
+-- starts from this: verdicts stay as they are, and an event still waiting for
+-- one is judged by its age like any other (README, "Callers and their signals").
+create function public.caller_signals_move_events()
+  returns trigger
+  language plpgsql
+  set search_path = ''
+as $$
+begin
+  -- Waits for events being stored right now, which may have read the old Caller,
+  -- and holds back new ones until this commits.
+  lock table public.ingest_events in share row exclusive mode;
+  -- In id order and before the events, as sales do, so the two cannot deadlock.
+  perform 1 from public.trades
+    where ingest_event_id in (select id from public.ingest_events where signal_id = new.signal_id)
+    order by id for no key update;
+  set constraints public.trades_event_caller_fkey deferred;
+  update public.ingest_events set caller_id = new.caller_id
+   where signal_id = new.signal_id and caller_id is distinct from new.caller_id;
+  update public.trades set caller_id = new.caller_id
+   where ingest_event_id in (select id from public.ingest_events where signal_id = new.signal_id)
+     and caller_id is distinct from new.caller_id;
+  set constraints public.trades_event_caller_fkey immediate;
+  return null;
+end;
+$$;
+
+create trigger caller_signals_new_row
+  after insert on public.caller_signals
+  for each row when (new.caller_id is not null)
+  execute function public.caller_signals_move_events();
+-- Not when a signal becomes a test signal: what was bought from it keeps its
+-- Caller, so that their exits still close it.
+create trigger caller_signals_moved
+  after update of caller_id on public.caller_signals
+  for each row when (new.caller_id is not null and new.caller_id is distinct from old.caller_id)
+  execute function public.caller_signals_move_events();
+
 -- Exactly one row, which the worker updates.
 create table public.ingest_status (
   only_row boolean primary key default true check (only_row),
   -- The last successful READ of RelayDesk's activity; null before the first. A
-  -- connected socket does not count: only reads store events.
+  -- connected socket does not count: only reads store events. Never goes back,
+  -- and is never later than now, which would hide a dead worker.
   last_checked_at timestamptz,
   -- While catching up after an outage: the time being read back to, and how far
   -- back the reading has got. Both null otherwise.
   catch_up_from timestamptz,
   catch_up_reached timestamptz
 );
+
+create function public.ingest_status_keep_newest_check()
+  returns trigger
+  language plpgsql
+  set search_path = ''
+as $$
+begin
+  new.last_checked_at := greatest(
+    old.last_checked_at,
+    case when new.last_checked_at is not null then least(new.last_checked_at, now()) end);
+  return new;
+end;
+$$;
+
+create trigger ingest_status_keep_newest_check
+  before insert or update on public.ingest_status
+  for each row execute function public.ingest_status_keep_newest_check();
+
 insert into public.ingest_status default values;
 
 -- A period whose events were never read, exits included. The worker saves the
 -- gap BEFORE the events that follow it: a restart resumes from the newest
--- stored event, so in the other order a crash would hide the gap.
+-- stored event, so in the other order a crash would hide the gap. A restart
+-- saves the same gap again, so it upserts on started_at (README, "Flow").
 create table public.ingest_gaps (
   id uuid primary key default gen_random_uuid(),
-  started_at timestamptz not null,
+  started_at timestamptz not null unique,
   ended_at timestamptz not null,
   reason text not null check (reason in ('limit_reached', 'history_ended')),
   created_at timestamptz not null default now(),

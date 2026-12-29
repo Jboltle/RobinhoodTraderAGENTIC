@@ -7,18 +7,19 @@ The starting schema for RelayDesk ingest, for an empty database. Nothing in this
 | File | Tables |
 | --- | --- |
 | `20261229200000_accounts.sql` | `users`, `accounts` |
-| `20261229200100_callers.sql` | `callers` |
+| `20261229200100_callers.sql` | `callers`, `caller_signals` |
 | `20261229200200_ingest.sql` | `ingest_events`, `ingest_verdicts`, `ingest_status`, `ingest_gaps` |
-| `20261229200300_trades.sql` | `trades`, `exit_lots` |
+| `20261229200300_trades.sql` | `trades`, `exit_lots`, `caller_positions`, `caller_trims` |
 | `20261229200400_account_work.sql` | `account_work`, `missed_exit_notices` |
 | `20261229200500_settings.sql` | `caller_settings`, `settings_copies` |
+| `20261229200600_broker_connect.sql` | `broker_connect_attempts` |
 | `20261229200900_access.sql` | none; takes table rights from Supabase's API roles. Keep it last |
 
 Requires PostgreSQL 15 or later and no extensions. It works on plain Postgres and on Supabase.
 
 An **account** is one connected brokerage account, never a login. One login can have several, at the same broker or different ones, and every rule belongs to the account. A second account at a broker needs its `external_account_id`, or the database cannot tell it from the first.
 
-Users connect their own Robinhood or Alpaca login, stored encrypted in `credentials`. Set `is_paper` from what the broker answers, never from what the user says. A new account starts with `trading_enabled` off, which stops buys only.
+Users connect their own Robinhood or Alpaca login, stored encrypted in `credentials`. Set `is_paper` from what the broker answers, never from what the user says. A new account starts with `trading_enabled` off, which stops buys only. Turning it on needs `entry_pct`, `close_or_trim_pct` if a Caller's exits are copied, and on a live account a Max Loss.
 
 ## Max Loss comes first
 
@@ -30,15 +31,23 @@ Nothing in the schema refuses or holds up a Max Loss sale. The trader has to kee
 
 A bad link on a Max Loss sale is dropped with a warning. A Max Loss sale is counted like any other, so later sales see it, but it is never checked itself. `open_quantity` can be too high for a moment if its purchase was locked; saving the broker's answer corrects it.
 
-When Max Loss takes over another exit's unanswered sale, it **updates that row** and reuses its order id. A second row for the same order is refused, and would count the contracts twice.
+When Max Loss takes over another exit's unanswered sale, it **updates that row** and reuses its order id. A second row for the same order is refused, and would count the contracts twice. The takeover clears `not_found_at` and sets `resent_at`, whether or not the user was asked about that sale or declined. Use a short `lock_timeout` here too, and leave `kind` and `exit_reason` alone until the broker has answered: changing `kind` waits for locked purchases, and a misspelled reason is refused.
 
 Never let Max Loss wait for `peak_price` either. Save the peak in a statement of its own with a short `lock_timeout`, and judge Max Loss even if that fails.
 
-Never lock a `trades` or `accounts` row with `for update`. Every new trade checks that its account and purchases exist, and waits for that lock. `for no key update` does not have this effect.
+Never lock a `trades` or `accounts` row with `for update`. Every new trade checks that its account and purchases exist, and waits for that lock. `for no key update` does not have this effect. **An `update` can take that same strong lock:** never put `id`, `account_id`, `ingest_event_id`, `system_key` or `client_order_id` in the `set` list of an update to `trades`, even with the same value.
 
 ## Flow
 
-1. The RelayDesk worker upserts the Caller, then inserts into `ingest_events` with `on conflict (external_id) do nothing`. A trigger opens the pending `ingest_verdicts` row in the same transaction, and the worker wakes the trader there too, with `pg_notify` on `ingest_events_captured`. After every successful read it updates `ingest_status.last_checked_at`. It saves an `ingest_gaps` row *before* the events that follow the gap.
+1. The RelayDesk worker saves [new signals](#callers-and-their-signals), then inserts into `ingest_events` with `on conflict (external_id) do nothing`. It sends `signal_id`; a trigger fills in `caller_id`. A trigger opens the pending `ingest_verdicts` row in the same transaction, and the worker wakes the trader there too, with `pg_notify` on `ingest_events_captured`. After every successful read it updates `ingest_status.last_checked_at`. It saves an `ingest_gaps` row *before* the events that follow the gap. A gap can be saved twice, by a restart or by two workers during a deploy, so this is an upsert. If the gap grew, the operator is alerted again:
+
+```sql
+insert into ingest_gaps (started_at, ended_at, reason) values ($from, $to, $reason)
+on conflict (started_at) do update
+   set ended_at = greatest(ingest_gaps.ended_at, excluded.ended_at),
+       acknowledged_at = case when excluded.ended_at <= ingest_gaps.ended_at then ingest_gaps.acknowledged_at end;
+```
+
 2. The trader takes pending verdicts, oldest `occurred_at` first, and claims each one:
 
 ```sql
@@ -57,6 +66,19 @@ returning 1;
 
 A buy with no stated price is a `callout` with no code, marked `unpriced` in `parse`. Each account then decides, by `buy_unpriced_callouts` and `slippage_pct`. An account with `trading_enabled` off still gets a work row, and records the buy as `trading_off`.
 
+**An exit we cannot match to one trade sells nothing and is never dropped.** Its verdict is `failed` with code `exit_unmatched` and a `reason`. In the same transaction, every account that holds something from that Caller gets a notice, or its open one is updated:
+
+```sql
+insert into missed_exit_notices (account_id, caller_id, latest_event_id, message_count)
+values ($account, $caller, $event, 1)
+on conflict (account_id, caller_id) where closed_at is null do update
+   set latest_event_id = excluded.latest_event_id, message_count = missed_exit_notices.message_count + 1;
+```
+
+A possible exit from a signal that has no Caller has no holders to tell, so tell the operator.
+
+**"Sold X of Y"** goes into `sold_count` and `position_count` on the event, in the verdict's transaction. X is the Caller's running total, so a later card is compared with the highest ones since their trade opened.
+
 ### Each account's work
 
 An account's rows run one at a time, in event order. Accounts never wait for each other, including two of one login. Take the account's oldest `waiting` row and claim it:
@@ -70,13 +92,49 @@ update account_work
 returning 1;
 ```
 
-`account_work_one_claim_uidx` refuses a second claim in the same account. Look for an existing `trades` row before doing anything: if there is one, an earlier run already saved this decision.
+`account_work_one_claim_uidx` refuses a second claim in the same account with an error. Treat it as "not mine". Look for an existing `trades` row before doing anything: if there is one, an earlier run already saved this decision.
 
 - **No `trades` row:** no order can exist. Run it from the start.
-- **`sending`:** the order may exist. Look it up at the broker by `client_order_id`, and never send it again. Only Max Loss may, with the same order id and never a larger quantity. If the broker cannot settle it, set `needs_review_at` and tell the user. It keeps counting as a working order.
+- **`sending`:** the order may exist. Look it up at the broker by `client_order_id`, and never send it again by itself. Only Max Loss may, or [the user](#a-sale-that-seems-never-to-have-arrived), with the same order id and never for more than the first attempt. If the broker cannot settle it, set `needs_review_at` and tell the user. It keeps counting as a working order.
 - **Anything else:** finished.
 
-To retry, clear the claim and set `next_attempt_at`. An exit sets the row of a buy it overtook to `cancelled`.
+To retry, clear the claim and set `next_attempt_at`. An exit sets the row of a buy it overtook to `cancelled`. Never retry a sale by changing `execution_failed` back to `sending`: its contracts may be sold by now, and the database does not check that change.
+
+A broker order belongs to one row. If saving an answer fails on `trades_account_broker_order_uidx`, another row has that order: leave this one `sending`, and set `needs_review_at`.
+
+### A sale that seems never to have arrived
+
+When two good lookups, both at least 30 seconds after sending, find no trace of a sale, set `not_found_at` and ask the user. The order may still arrive, so the row stays `sending` and its contracts stay taken. Approving sends **the same order** again, at a new price. Only the request that gets a row back sends it, so a double click sends once:
+
+```sql
+update trades
+   set not_found_at = null, needs_review_at = null, approved_at = now(), resent_at = now(),
+       order_payload = order_payload || $new_price_and_quantity
+ where id = $sale and account_id = $account and action = 'sell' and kind = 'sending'
+   and not_found_at is not null and resend_declined_at is null
+   and $quantity <= greatest((order_payload ->> 'quantity')::numeric,
+                             (select sum(quantity) from exit_lots where exit_trade_id = $sale))
+returning client_order_id;
+```
+
+- **The links stay as they are**, also when less is sent, because the first order may be the one that fills. Once the broker says what filled, the rest is open again.
+- **Declining** sets `resend_declined_at` under the same conditions. It sends nothing and frees nothing. Only Max Loss can still sell those contracts.
+- **After a second send, a refusal proves nothing about the first.** While `resent_at` is set, do not save `execution_failed` for it. The wait before "not found" counts from the last send.
+- **A new order id is allowed only once** the broker shows that the first order ended, or clearly refused it and no attempt went unanswered.
+
+### A buy that seems never to have arrived
+
+It gets `not_found_at` too, but nobody can send it again. The trader keeps looking until the order turns up or the contract has expired. Until then it stays `sending`, and an exit treats it as nothing to sell.
+
+**Read the broker's orders first, and our rows second.** The other way round, an order that is recorded in between looks like nobody's. Match by our order id. Without one, ask the user "Is this ours?"; a No goes into `orders_not_ours`, and that order is not offered again.
+
+Once the order is found, one transaction makes the row an ordinary purchase. Lock it, and stop if `not_found_at` is already null. Then:
+
+1. Save the broker's order id, fill and price, and clear `not_found_at`.
+2. Link the sales that may have sold its contracts, as below.
+3. If the Caller posted a sell since, and the purchase copies exits, save one sale for what is left as `pending_approval`, with the key `exit-rest:<event id>:<purchase id>`. A trim is not made up for.
+
+**Whenever a fill is saved for any buy**, link every sale of that contract saved since the buy's row that has contracts without a link: oldest first, up to what the buy filled, in the same transaction. Max Loss or a Close button can sell contracts before we know whose they are. This is why a `manual:` sale may have links for only part of its quantity. Link every purchase that is known when saving one.
 
 ## Who trades
 
@@ -101,8 +159,15 @@ select a.id from accounts a
                 where t.account_id = a.id and t.caller_id = $caller and t.open_quantity > 0)
     or exists (select from trades t
                 where t.account_id = a.id and t.caller_id = $caller
-                  and t.action = 'buy' and t.open_quantity is null);
+                  and t.action = 'buy' and t.open_quantity is null)
+    or exists (select from trades t
+                where t.account_id = a.id and t.caller_id = $caller
+                  and t.action = 'buy' and t.kind in ('sending', 'submitted')
+                  and lower(t.order_payload ->> 'status') is distinct from 'filled'
+                  and not order_is_dead(t));
 ```
+
+The last part finds a buy that filled in part, had that part sold, and may still fill. Its `open_quantity` is 0, and without this the exit would skip the account.
 
 The database cannot enforce that entries are for followers only, because Following changes over time. That check belongs to this query.
 
@@ -110,9 +175,37 @@ The database cannot enforce that entries are for followers only, because Followi
 
 `trades.open_quantity` is kept by triggers, in the same transaction as the fill or the sale. Writing to it has no effect.
 
-- **Null means the fill is not known yet, never zero.** Before deciding there is nothing to sell, read every such purchase from the broker. If the broker cannot say, the row stays `waiting`. Stock fills must be recorded too; today's fill monitor skips them.
+- **Null means the fill is not known yet, never zero.** A number can also be too low while the order has not ended. Before sizing a sale, or deciding there is nothing to sell, read every purchase from the broker that is null or matches the last part of the query above. If the broker cannot say, the row stays `waiting`. Stock fills must be recorded too; today's fill monitor skips them.
 - An expired contract still shows its quantity. Leave out purchases whose `expiration` has passed in New York.
 - When the broker holds less than our records say, because the user sold in the broker's app, record that sale as a `submitted`, filled sell with its own `system_key` and links. Otherwise the purchase stays open here.
+
+## Callers and their signals
+
+RelayDesk splits one Caller into up to three signals, one per risk label, and posts all their messages under one of them. So Following, exits and settings go by **Caller**, and "the same contract again" goes by **signal**.
+
+- **`name_key` groups them:** the signal's name without its risk label, in lower case, without spaces and dashes. "Example Alerts — High Risk" gives `examplealerts`.
+- **Only an entry names a signal**, because messages can carry other names. From the first one, the worker saves `callers`, then `caller_signals`, then the events. Until then, and always for a signal without a name, there is no `caller_signals` row. Its events have no Caller, so nobody can follow or trade them.
+- **A test signal has `is_test` and no Caller.** What was bought from it before it was marked keeps its Caller, whose exits still close it.
+- **The worker never changes the Caller of a signal that has a row**, or it would undo a correction.
+
+### Correcting the grouping
+
+Names can mislead, so the grouping is data. One update moves a signal, and its stored events, trades and notices follow:
+
+```sql
+update caller_signals set caller_id = $right_caller where signal_id = $signal;
+```
+
+The same happens to the earlier events of a signal that gets its row late. **Neither starts a trade.** An event that was judged is not judged or planned again, so an exit it held is not replayed either. One still waiting for its verdict is judged by its age, like any other.
+
+A Caller's settings do not move by themselves. In the same transaction, before that update:
+
+1. Lock the accounts that hold something from the signal, in `id` order, with `for no key update`.
+2. If the two Callers have different settings on an account, save the rules that apply now as `exit_rules` on its open and unfilled purchases from the signal. Otherwise the move can sell them at once.
+3. If the old Caller has no other signal, replace them in `followed_caller_ids` and move their `caller_settings`. Where the account already has settings for the right Caller, those stay.
+4. Where an account has an open notice for both Callers, close one. The move is refused otherwise.
+
+What a trim carried over does not move. At most, one later trim is a contract smaller.
 
 ## Which rules apply
 
@@ -128,7 +221,7 @@ select caller_id, order_payload ->> 'symbol' as symbol, order_payload -> 'option
  group by 1, 2, 3, 4;
 ```
 
-**Own exits and `both` need a Max Loss, and risky callouts need a limit.** The database checks that on `accounts` alone. On every save and copy, the server checks a Caller's settings merged with the account's, and each `exit_rules` it writes, in the same transaction and after locking the account row with `for no key update`. Otherwise one save can turn off the account's Max Loss while another gives a Caller own exits.
+**Own exits, `both` and live accounts need a Max Loss, and risky callouts need a limit.** The database checks that on `accounts` alone. The same goes for a live account's Max Loss, and for `close_or_trim_pct` where exits are copied. On every save and copy, the server checks a Caller's settings merged with the account's, and each `exit_rules` it writes, in the same transaction and after locking the account row with `for no key update`. Otherwise one save can turn off the account's Max Loss while another gives a Caller own exits.
 
 **There is one stop per purchase:** the highest of Max Loss, breakeven, progressive and trailing, worked out from the entry price, the rules and `trades.peak_price`. No level is stored. Save the peak first, and only ever upward:
 
@@ -139,24 +232,71 @@ update trades set peak_price = $price
 
 Record the peak for every open purchase, whatever is turned on, so a stop turned on later knows the past. `order_payload.filledAt` starts the time stop. Today's fill monitor sets it only once a buy has filled completely, so a buy that filled in part and then ended needs it too.
 
-`accounts.settings_version` goes up with every change to a rule, `caller_settings` included, and not when a broker login is refreshed or trading is switched on or off. "Copy settings" compares both accounts' versions with the ones the user saw, applies the ticked changes, fills `exit_rules` on the open purchases they would affect, and adds one `settings_copies` row, all in one transaction.
+`accounts.settings_version` goes up with every change to a rule, `caller_settings` included, and not when a broker login is refreshed or trading is switched on or off.
+
+**"Copy settings"** is one transaction:
+
+1. Lock both accounts with `for no key update`, **in `id` order**. With only the destination locked, copying A to B and B to A at once swaps their settings.
+2. Compare both versions with the ones the user saw. If one moved, stop.
+3. Lock the destination's purchases that are open, waiting for approval or not filled yet, in `id` order. A waiting buy has an `open_quantity` of 0, so do not filter on that alone.
+4. Write the current rules to `exit_rules` on each of them that the copy would affect and that has none yet.
+5. Apply the ticked changes, and **always** add the `settings_copies` row. That row is what refuses a copy to or from another user's account.
 
 ## Selling
 
 A copied exit, an own exit, an approved sale, a button and Max Loss can all want the same contracts. For every one but Max Loss:
 
 1. Begin, and lock the purchases: `select id from trades where id = any ($purchases) order by id for no key update`. Always in `id` order, or two sales can deadlock.
-2. **In a second statement**, read `open_quantity`. Locking and reading in one statement misses a sale that committed while it waited.
-3. Size the sale from those purchases only, and never above what the broker says is held. With nothing open, send nothing. The current code falls back to the whole position; do not port that.
-4. Save the `trades` row as `sending`, with `exit_lots`, and commit. No lock is ever held during a broker call.
-5. Send only if your own insert created the row, passing `client_order_id`. Set `sent_at`.
-6. Save the broker's answer. A timeout is not a failure: the row stays `sending`.
+2. **In a second statement**, run `update trades set open_quantity = open_quantity where id = any ($purchases)`, then read it. Locking and reading in one statement misses a sale that committed while it waited. The update counts a Max Loss sale that was saved while the purchase was locked; without it, this sale is refused until Max Loss has its answer.
+3. For a target, **now** read which gains `exit_lots.gain_pcts` lists for the purchase, over all its sales and all days. Read before the lock, two traders both sell the target. A listed gain has sold, except for contracts its sale left unsold when it ended: those may be sold again. The database refuses a repeat only on the same day.
+4. Size the sale from those purchases only, and never above what the broker says is held. With nothing open, send nothing. The current code falls back to the whole position; do not port that.
+5. Save the `trades` row as `sending`, with `exit_lots`, and commit. No lock is ever held during a broker call.
+6. Send only if your own insert created the row, passing `client_order_id`. Set `sent_at`.
+7. Save the broker's answer. A timeout is not a failure: the row stays `sending`.
 
-A buy follows steps 4 to 6 as well, and first locks its `accounts` row with `for share`, so that a settings copy at the same moment either sees the buy or finishes first. Max Loss never takes that lock. An approval saves by changing `pending_approval` to `sending`, and only the request that made that change sends the order.
+A buy follows steps 5 to 7 as well, and first locks its `accounts` row with `for share`, so that a settings copy at the same moment either sees the buy or finishes first. Max Loss never takes that lock. An approval saves by changing `pending_approval` to `sending`, and only the request that made that change sends the order.
 
-At commit the database refuses a sale whose quantity differs from its links, or that takes more than a purchase has left. If the fill is unknown it compares with the quantity ordered. Nothing has been sent at that point. It judges new sales only: what the broker did afterwards can always be saved. A cancelled or refused sale counts only what it filled. A sale waiting for approval reserves nothing, and may have no order at all.
+At commit the database refuses a sale whose quantity differs from its links (a `manual:` sale may be larger), or that takes more than a purchase has left. If the fill is unknown it compares with the quantity ordered. Nothing has been sent at that point. It judges new sales only: what the broker did afterwards can always be saved. A cancelled or refused sale counts only what it filled. A sale waiting for approval reserves nothing, and may have no order at all.
 
 These rules need the default `read committed` isolation.
+
+### Trims
+
+[PR #18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18) has the full rules. A **position** is every purchase of one contract from one Caller in one account that copies that Caller's exits. Each trim, their own or a "Close or trim" update, sells the same percentage of what is left of it. One contract stays.
+
+1. Lock and refresh the purchases as above. Then get the position's row, which also locks it:
+
+```sql
+insert into caller_positions (account_id, caller_id, symbol, option)
+values ($account, $caller, $symbol, $option)
+on conflict (account_id, caller_id, symbol, option) do update set trim_fraction = caller_positions.trim_fraction
+returning id, trim_fraction;
+```
+
+2. Take the percentage from the newest of those purchases that is still open, by its own rules. The share is that percentage of what is open in all of them, plus `trim_fraction`.
+3. Sell the whole contracts in it, but never the last one. Take them from the oldest purchase first, with a link to each.
+4. Save what is left of the share as `trim_fraction`, or 0 when only one contract is left. A new position in the same contract starts at 0 by trigger.
+5. Save one `caller_trims` row, also when nothing was sold. Its key refuses a second trim by the same message.
+
+10 contracts at 25% sell 2, 2, 2, 1, 0, 1 and 1.
+
+**When the sale has to wait for approval**, the `caller_trims` row has no numbers yet and `trim_fraction` stays as it is. A position has at most one such sale. A newer trim replaces it, in one transaction: the old row becomes `rejected` with code `replaced`, and its `caller_trims` rows get the new `sale_id`. Approving works every one of them out again, in order, and never sells more than the user saw. Rejecting changes no number.
+
+## Connecting a broker
+
+A login in progress is a `broker_connect_attempts` row, never an account. The callback claims it once. No row back means expired, used already, or not this session's:
+
+```sql
+update broker_connect_attempts
+   set status = 'finishing', used_at = now()
+ where state_hash = $state_hash and session_hash = $session_hash and user_id = $user
+   and status = 'waiting' and expires_at > now()
+returning id, account_id, broker, environment, secrets;
+```
+
+- **Write `accounts.credentials` only once the login has worked**, together with `credentials_key_version`, and set the attempt to `connected` in the same transaction. A failed reconnect then leaves the working login alone.
+- **The account id and paper or live come from the broker.** For a reconnect, refuse an answer that names another account, or another broker than the row has. The database does not check this.
+- **Clear `secrets` when the attempt ends**, whatever the outcome.
 
 ## What changes when porting the trader
 
@@ -167,12 +307,14 @@ These rules need the default `read committed` isolation.
 | `trades.message_id` | `trades.ingest_event_id`, or `trades.system_key`; key formats are in the migration |
 | the Caller of a trade, joined from `messages.author_id` | `trades.caller_id` |
 | `order_payload.lots` (`lotId`, `quantity`, `gainPct`) | `exit_lots` rows; `lots` leaves the payload |
-| contracts sold at each target, matched by its exact gain (`soldAtGain`) | `exit_lots.gain_pcts` lists every target a sale covers, and those never sell again, on later days either; a target added later still can |
+| contracts sold at each target, matched by its exact gain (`soldAtGain`) | `exit_lots.gain_pcts` lists every target a sale covers, and those do not sell again, on later days either, except for contracts a sale left unsold; a target added later still can |
+| the six `equity_` and `options_` sizes for small, medium and full | `entry_pct`, with no default |
+| a trim sells the share the Caller states, or half | `close_or_trim_pct` of what is left of the whole position, with no default |
 | `allow_lotto_trades`, `options_lotto_pct` | `allow_risky_trades`, `risky_max_pct`, `risky_max_usd`, and `always_risky` per Caller |
 | the deployment's own Alpaca key | each user's own, in `accounts.credentials` |
 | order sent, then recorded as `submitted` | recorded as `sending`, then sent |
 | `openOptionLots`, which ignores sells with no broker order id | `trades.open_quantity`, which counts them |
-| `callers.author_id` (Discord id) | `callers.id` (ours), with `discord_author_id` and `relaydesk_caller_id` beside it |
+| `callers.author_id` (Discord id) | `callers.id` (ours), with `name_key` and `discord_author_id` beside it; RelayDesk's signals are in `caller_signals` |
 | `accounts.followed_caller_ids text[]`, null = everyone | `uuid[]` of `callers.id`, never null; empty = nobody |
 | one Robinhood account per user, found by `user_id` | any number, unique by `(user_id, adapter, external_account_id)` |
 | adapter `snaptrade` | removed |
@@ -182,11 +324,9 @@ These rules need the default `read committed` isolation.
 ## To confirm with a real RelayDesk capture
 
 - **Event id.** `external_id` must be unique per event. If RelayDesk reuses one alert id for the entry and its later trims or exits, the worker has to build a compound id. Otherwise the exits are dropped as duplicates.
-- **Caller id.** Which payload field is stable enough for `relaydesk_caller_id`. **A person with two RelayDesk signals is two Callers here:** each is followed separately, and an exit posted under one does not sell what was bought under the other. If that turns out to happen, merge them with one statement that updates `caller_id` in every table that has it; one table at a time is refused.
-- **Exits.** No capture shows one yet, or whether it says how much to trim.
-- **Other fields.** Event type, symbol, contract and price stay in `raw` until their names are known.
+- **Which signals belong together.** RelayDesk does not say, and names can mislead. Check the grouping by hand, and [correct it](#correcting-the-grouping).
 
-`raw` is always set on insert. It can be cleared later on events that trades keep from being deleted.
+`raw` is always set on insert. It can be cleared later on events that trades keep from being deleted. Keep an event while its account work is waiting, and one with a `sold_count` while the Caller's trade is open.
 
 Not included: sign-in (`sessions`, `allowed_emails`), recaps and the tracked-callout book.
 

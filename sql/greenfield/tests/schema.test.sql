@@ -39,8 +39,9 @@ insert into public.accounts (id, user_id, adapter, institution, external_account
   ('00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000a1', 'robinhood', 'robinhood', null, 'Robinhood'),
   ('00000000-0000-0000-0000-0000000000b2', '00000000-0000-0000-0000-0000000000a1', 'alpaca', 'alpaca-paper', 'ext-1', 'Paper'),
   ('00000000-0000-0000-0000-0000000000b3', '00000000-0000-0000-0000-0000000000a2', 'robinhood', 'robinhood', null, 'Robinhood');
-insert into public.callers (id, relaydesk_caller_id, display_name, last_seen_at) values
-  ('00000000-0000-0000-0000-0000000000c1', 'rd-1', 'Demon', now());
+insert into public.callers (id, name_key, display_name) values (pg_temp.id('c1'), 'demon', 'Demon');
+insert into public.caller_signals (signal_id, signal_name, caller_id, last_seen_at) values
+  ('signal-c1', 'Demon', pg_temp.id('c1'), now());
 
 -- No messages table.
 select pg_temp.assert(to_regclass('public.messages') is null, 'there is no messages table');
@@ -51,8 +52,6 @@ select pg_temp.assert(
   (select followed_caller_ids = '{}' and execution_mode = 'approval'
      from public.accounts where id = '00000000-0000-0000-0000-0000000000b1'),
   'a new account follows nobody and needs approval');
-select pg_temp.assert_refused(
-  $$update public.accounts set options_full_pct = 101$$, 'accounts_options_full_pct_check');
 select pg_temp.assert(
   (select not buy_unpriced_callouts and slippage_pct = 5 from public.accounts where id = pg_temp.id('b1')),
   'a new account skips callouts with no price');
@@ -75,6 +74,7 @@ select pg_temp.assert(
           and trailing_start = 'entry'
           and num_nonnulls(max_loss_pct, max_loss_usd, risky_max_pct, risky_max_usd, breakeven_after_target,
                            trailing_stop_pct, time_stop_minutes, time_stop_at_minute, end_of_day_close_minutes) = 0
+          and num_nonnulls(entry_pct, close_or_trim_pct) = 0
      from public.accounts where id = pg_temp.id('b1')),
   'a new account does not trade, skips risky callouts and has every close setting off');
 select pg_temp.assert_refused(
@@ -91,6 +91,40 @@ select pg_temp.assert_refused(
   $$update public.accounts set allow_risky_trades = true$$, 'accounts_risky_needs_limit');
 update public.accounts set allow_risky_trades = true, risky_max_usd = 250 where id = pg_temp.id('b2');
 
+-- Trading needs an entry amount, and a trim size where a Caller's exits are copied.
+select pg_temp.assert_refused(
+  $$update public.accounts set trading_enabled = true, max_loss_pct = 30, close_or_trim_pct = 25$$, 'accounts_trading_needs_entry');
+select pg_temp.assert_refused(
+  format('update public.accounts set trading_enabled = true, entry_pct = 1, max_loss_pct = 30, exit_mode = %L', mode),
+  'accounts_trading_needs_close_or_trim')
+  from unnest(array['caller', 'both']) mode;
+update public.accounts set trading_enabled = true, entry_pct = 1 where id = pg_temp.id('b2');
+-- Real money needs a Max Loss, also when it only copies a Caller's exits. Paper does not.
+create temporary table live_account as select id from public.accounts where not is_paper and id <> pg_temp.id('b2') limit 1;
+select pg_temp.assert_refused(
+  format('update public.accounts set trading_enabled = true, entry_pct = 1, close_or_trim_pct = 25,
+            max_loss_pct = %s, max_loss_usd = %s where id = (select id from live_account)', pct, usd),
+  'accounts_live_needs_max_loss')
+  from (values ('null', 'null'), ('0', '0')) off (pct, usd);
+update public.accounts set trading_enabled = true, entry_pct = 1, close_or_trim_pct = 25, is_paper = true
+ where id = (select id from live_account);
+select pg_temp.assert_refused(
+  $$update public.accounts set is_paper = false where id = (select id from live_account)$$, 'accounts_live_needs_max_loss');
+update public.accounts set is_paper = false, max_loss_usd = 100 where id = (select id from live_account);
+update public.accounts set trading_enabled = false, entry_pct = null, close_or_trim_pct = null, max_loss_usd = null
+ where id = (select id from live_account);
+select pg_temp.assert_refused(
+  $$update public.accounts set exit_mode = 'caller' where id = pg_temp.id('b2')$$,
+  'accounts_trading_needs_close_or_trim');
+update public.accounts set exit_mode = 'caller', close_or_trim_pct = 25 where id = pg_temp.id('b2');
+select pg_temp.assert_refused(
+  format('update public.accounts set %I = null where id = pg_temp.id(''b2'')', setting), refused_by)
+  from (values ('entry_pct', 'accounts_trading_needs_entry'),
+               ('close_or_trim_pct', 'accounts_trading_needs_close_or_trim')) needed (setting, refused_by);
+select pg_temp.assert_refused(
+  $$update public.accounts set credentials = 'ciphertext'$$, 'accounts_credentials_have_key_version');
+update public.accounts set credentials = 'ciphertext', credentials_key_version = 1 where id = pg_temp.id('b2');
+
 -- The same bounds on an account and on its settings for one Caller.
 create function pg_temp.assert_bounds(target text) returns void
   language plpgsql as $$
@@ -100,6 +134,8 @@ declare
 begin
   for setting in
     select * from (values
+      ('entry_pct', '{0.5,100}', '{0,101,NaN}'),
+      ('close_or_trim_pct', '{0.5,100}', '{0,101,NaN}'),
       ('breakeven_after_target', '{0,1,8}', '{-1,9}'),
       ('trailing_stop_pct', '{0,99.9}', '{-1,100,NaN}'),
       ('trailing_start', '{entry,last_target}', '{peak}'),
@@ -120,19 +156,20 @@ begin
     execute format('update public.%I set %I = default', target, setting.name);
   end loop;
 end $$;
-update public.accounts set allow_risky_trades = false;
+update public.accounts set allow_risky_trades = false, trading_enabled = false;
 select pg_temp.assert_bounds('accounts');
 select pg_temp.assert_refused(
   $$update public.accounts set risky_max_pct = 0$$, 'accounts_risky_max_pct_check');
 select pg_temp.assert_refused(
   $$update public.accounts set risky_max_usd = 0$$, 'accounts_risky_max_usd_check');
+update public.accounts set entry_pct = 1 where id = pg_temp.id('b2');
 
 -- One login, several accounts at either broker, each with its own rules.
-insert into public.accounts (id, user_id, adapter, institution, external_account_id, label, buy_unpriced_callouts, options_small_pct) values
+insert into public.accounts (id, user_id, adapter, institution, external_account_id, label, buy_unpriced_callouts, entry_pct) values
   (pg_temp.id('b4'), pg_temp.id('a1'), 'robinhood', 'robinhood', 'rh-2', 'Second Robinhood', true, 3),
-  (pg_temp.id('b5'), pg_temp.id('a1'), 'alpaca', 'alpaca', 'ext-2', 'Alpaca live', false, 1);
+  (pg_temp.id('b5'), pg_temp.id('a1'), 'alpaca', 'alpaca', 'ext-2', 'Alpaca live', false, 2);
 select pg_temp.assert(
-  (select count(*) = 4 and count(distinct options_small_pct) = 3 from public.accounts where user_id = pg_temp.id('a1')),
+  (select count(*) = 4 and count(distinct entry_pct) = 3 from public.accounts where user_id = pg_temp.id('a1')),
   'one login holds several accounts with different rules');
 select pg_temp.assert_refused(
   $$insert into public.accounts (user_id, adapter, institution, label)
@@ -159,23 +196,40 @@ select pg_temp.assert(
 -- Callers ---------------------------------------------------------------------
 
 select pg_temp.assert_refused(
-  $$insert into public.callers (display_name, last_seen_at) values ('Nameless', now())$$,
-  'callers_has_identity');
+  $$insert into public.callers (display_name) values ('Nameless')$$, 'callers_has_identity');
 select pg_temp.assert_refused(
-  $$insert into public.callers (relaydesk_caller_id, display_name, last_seen_at) values ('rd-1', 'Twin', now())$$,
-  'callers_relaydesk_caller_id_key');
-update public.callers set discord_author_id = '123' where relaydesk_caller_id = 'rd-1';
+  $$insert into public.callers (name_key, display_name) values ('demon', 'Twin')$$, 'callers_name_key_key');
 select pg_temp.assert_refused(
-  $$insert into public.callers (discord_author_id, display_name, last_seen_at) values ('123', 'Twin', now())$$,
+  $$insert into public.callers (name_key, display_name) values ('Demon', 'Same name, other key')$$, 'callers_name_key_check');
+update public.callers set discord_author_id = '123' where name_key = 'demon';
+select pg_temp.assert_refused(
+  $$insert into public.callers (discord_author_id, display_name) values ('123', 'Twin')$$,
   'callers_discord_author_id_key');
+insert into public.caller_signals (signal_id, signal_name, risk_label, caller_id, last_seen_at) values
+  ('signal-risky', 'Demon — High Risk', 'High Risk', pg_temp.id('c1'), now()),
+  ('signal-spec', 'Demon — Speculative', 'Speculative', pg_temp.id('c1'), now());
+insert into public.callers (name_key, display_name) values ('examplealerts', 'Example Alerts');
+select pg_temp.assert(
+  (select last_seen_at is not null from public.callers where name_key = 'examplealerts'),
+  'a Caller needs no more than a name');
+insert into public.caller_signals (signal_id, signal_name, is_test, last_seen_at) values
+  ('signal-test', 'Demon (Testing)', true, now());
+select pg_temp.assert_refused(
+  $$insert into public.caller_signals (signal_id, signal_name, last_seen_at) values ('signal-x', 'X', now())$$,
+  'caller_signals_caller_unless_test');
+select pg_temp.assert_refused(
+  $$update public.caller_signals set caller_id = pg_temp.id('c1') where signal_id = 'signal-test'$$,
+  'caller_signals_caller_unless_test');
+select pg_temp.assert_refused(
+  $$update public.caller_signals set risk_label = 'high risk'$$, 'caller_signals_risk_label_check');
 select pg_temp.assert(
   (select id = '00000000-0000-0000-0000-0000000000c1' from public.callers where discord_author_id = '123'),
   'a Caller keeps its id when its Discord id becomes known');
 
 -- Ingest ----------------------------------------------------------------------
 
-insert into public.ingest_events (id, external_id, occurred_at, caller_id, caller_label, raw) values
-  ('00000000-0000-0000-0000-0000000000e1', 'evt-1', now(), '00000000-0000-0000-0000-0000000000c1', 'Demon', '{"n":1}');
+insert into public.ingest_events (id, external_id, occurred_at, signal_id, caller_label, raw) values
+  ('00000000-0000-0000-0000-0000000000e1', 'evt-1', now(), 'signal-c1', 'Demon', '{"n":1}');
 insert into public.ingest_events (external_id, occurred_at, raw) values ('evt-1', now(), '{"n":2}')
   on conflict (external_id) do nothing;
 select pg_temp.assert(
@@ -190,6 +244,27 @@ insert into public.ingest_events (id, external_id, raw) values
 select pg_temp.assert(
   (select occurred_at is null and listed_at = captured_at from public.ingest_events where external_id = 'evt-2'),
   'an event with no readable time or Caller is kept, and listed by when we got it');
+
+-- "Sold X of Y" outlives the message it came from.
+select pg_temp.assert_refused(
+  format('update public.ingest_events set sold_count = %s, position_count = %s', sold, bought), refused_by)
+  from (values ('2', 'null', 'ingest_events_counts_together'), ('null', '10', 'ingest_events_counts_together'),
+               ('-1', '10', 'ingest_events_sold_count_check'),
+               ('2', '''NaN''', 'ingest_events_position_count_check')) counts (sold, bought, refused_by);
+update public.ingest_events set sold_count = 12, position_count = 10, raw = null where external_id = 'evt-1';
+select pg_temp.assert(
+  (select sold_count > position_count from public.ingest_events where external_id = 'evt-1'),
+  'a card that makes no sense is still stored, for judging to flag');
+
+-- The Caller comes from the signal, whatever the worker sends.
+insert into public.ingest_events (external_id, signal_id, caller_id, raw) values
+  ('evt-risky', 'signal-risky', null, '{}'), ('evt-test', 'signal-test', pg_temp.id('c1'), '{}'),
+  ('evt-new', 'signal-new', pg_temp.id('c1'), '{}');
+select pg_temp.assert(
+  (select array_agg(caller_id order by external_id) = array[null, pg_temp.id('c1'), null]
+     from public.ingest_events where external_id in ('evt-new', 'evt-risky', 'evt-test')),
+  'every signal of a Caller leads to them, and a test or unknown signal to nobody');
+delete from public.ingest_events where external_id in ('evt-new', 'evt-risky', 'evt-test');
 
 select pg_temp.assert_refused(
   $$insert into public.ingest_events (external_id, raw) values ('bad', '"text"')$$, 'ingest_events_raw_check');
@@ -277,6 +352,31 @@ select pg_temp.assert_refused(
   $$insert into public.ingest_status (only_row) values (false)$$, 'ingest_status_only_row_check');
 insert into public.ingest_gaps (id, started_at, ended_at, reason) values
   (pg_temp.id('91'), now() - interval '2 days', now() - interval '1 day', 'limit_reached');
+update public.ingest_status set last_checked_at = now() - interval '1 minute';
+update public.ingest_status set last_checked_at = checked_at
+  from unnest(array[now() - interval '1 hour', '-infinity', null]) checked_at;
+select pg_temp.assert(
+  (select last_checked_at = now() - interval '1 minute' from public.ingest_status), 'the last check never goes back');
+update public.ingest_status set last_checked_at = 'infinity';
+select pg_temp.assert(
+  (select last_checked_at = now() from public.ingest_status), 'the last check is never in the future');
+-- README, "Flow": the same gap again, after a restart, then a longer one.
+update public.ingest_gaps set acknowledged_at = now();
+create function pg_temp.save_gap(gap_start timestamptz, gap_end timestamptz) returns void
+  language sql as $$
+  insert into public.ingest_gaps (started_at, ended_at, reason) values (gap_start, gap_end, 'limit_reached')
+  on conflict (started_at) do update
+    set ended_at = greatest(ingest_gaps.ended_at, excluded.ended_at),
+        acknowledged_at = case when excluded.ended_at <= ingest_gaps.ended_at then ingest_gaps.acknowledged_at end;
+$$;
+select pg_temp.save_gap(now() - interval '2 days', now() - interval '1 day');
+select pg_temp.assert(
+  (select count(*) = 1 and bool_and(acknowledged_at is not null) from public.ingest_gaps),
+  'the same gap saved twice is one gap, and stays acknowledged');
+select pg_temp.save_gap(now() - interval '2 days', now() - interval '20 hours');
+select pg_temp.assert(
+  (select count(*) = 1 and bool_and(acknowledged_at is null and ended_at = now() - interval '20 hours') from public.ingest_gaps),
+  'a gap that grew alerts again');
 select pg_temp.assert_refused(
   $$insert into public.ingest_gaps (started_at, ended_at, reason) values (now(), now(), 'tired')$$,
   'ingest_gaps_reason_check');
@@ -289,8 +389,8 @@ select pg_temp.assert_refused(
 -- Fixtures. b1 belongs to a1, b3 to a2; c1 is Demon.
 create function pg_temp.add_event(event text, caller text) returns void
   language sql as $$
-  insert into public.ingest_events (id, external_id, occurred_at, caller_id, raw)
-  values (pg_temp.id(event), 'evt-' || event, now(), pg_temp.id(caller), '{}');
+  insert into public.ingest_events (id, external_id, occurred_at, signal_id, raw)
+  values (pg_temp.id(event), 'evt-' || event, now(), 'signal-' || caller, '{}');
 $$;
 create function pg_temp.add_buy(
   trade text, event text, caller text, payload jsonb, kind text default 'submitted', account text default 'b1')
@@ -401,25 +501,40 @@ select pg_temp.assert(
 -- b1 bought 3 from Demon (d1), and now also 5 from Bishop (d3). It follows
 -- nobody: followed_caller_ids is still empty.
 
-insert into public.callers (id, relaydesk_caller_id, display_name, last_seen_at) values
-  (pg_temp.id('c2'), 'rd-2', 'Bishop', now());
+insert into public.callers (id, name_key, display_name) values (pg_temp.id('c2'), 'bishop', 'Bishop');
+insert into public.caller_signals (signal_id, signal_name, caller_id, last_seen_at) values
+  ('signal-c2', 'Bishop', pg_temp.id('c2'), now());
 select pg_temp.add_event('e3', 'c2');
 select pg_temp.add_event('e4', 'c1');
 select pg_temp.add_buy('d3', 'e3', 'c2', '{"quantity":5,"filledQuantity":5,"status":"filled"}');
 
 -- README, "Who trades". b4 only had a buy refused; b5 has one with no answer yet.
+-- b6 had 1 of 3 filled and sold it: nothing is open, and 2 may still fill.
+insert into public.accounts (id, user_id, adapter, institution, external_account_id, label) values
+  (pg_temp.id('b6'), pg_temp.id('a1'), 'alpaca', 'alpaca', 'ext-6', 'Part filled');
 select pg_temp.add_buy('f3', '13', 'c1', '{"quantity":1}', 'execution_failed', 'b4');
 select pg_temp.add_buy('f4', '13', 'c1', '{"quantity":1}', 'sending', 'b5');
+select pg_temp.add_buy('fa', '13', 'c1', '{"quantity":3,"filledQuantity":1,"status":"partially_filled"}', 'submitted', 'b6');
+insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload) values
+  (pg_temp.id('fb'), pg_temp.id('a1'), pg_temp.id('b6'), 'target-25:fa', 'sending', 'sale', 'sell', '{"quantity":1}');
+select pg_temp.link('fb', 'fa', 1);
+select pg_temp.check_now();
+select pg_temp.assert(pg_temp.open_quantity('fa') = 0, 'what filled of a working buy can be sold');
 select pg_temp.assert(
-  (select array_agg(id order by id) = array[pg_temp.id('b1'), pg_temp.id('b3'), pg_temp.id('b5')]
+  (select array_agg(id order by id) = array[pg_temp.id('b1'), pg_temp.id('b3'), pg_temp.id('b5'), pg_temp.id('b6')]
      from public.accounts a
     where pg_temp.id('c1') = any (a.followed_caller_ids)
        or exists (select from public.trades t
                    where t.account_id = a.id and t.caller_id = pg_temp.id('c1') and t.open_quantity > 0)
        or exists (select from public.trades t
                    where t.account_id = a.id and t.caller_id = pg_temp.id('c1')
-                     and t.action = 'buy' and t.open_quantity is null)),
-  'an exit reaches unfollowed holders and unknown fills, not accounts that never bought');
+                     and t.action = 'buy' and t.open_quantity is null)
+       or exists (select from public.trades t
+                   where t.account_id = a.id and t.caller_id = pg_temp.id('c1')
+                     and t.action = 'buy' and t.kind in ('sending', 'submitted')
+                     and lower(t.order_payload ->> 'status') is distinct from 'filled'
+                     and not public.order_is_dead(t))),
+  'an exit reaches unfollowed holders and buys that may still fill, not accounts that never bought');
 
 -- The whole position (8) instead of what came from Demon (3), or no link at all.
 select pg_temp.assert_refused(
@@ -524,7 +639,7 @@ select pg_temp.assert_refused(
   'trades_exit_rules_on_buys_complete');
 create function pg_temp.exit_rules(changes jsonb default '{}') returns jsonb
   language sql as $$
-  select '{"exitMode":"caller","trimLevels":[],"maxLossPct":0,"maxLossUsd":0,"breakevenAfterTarget":0,
+  select '{"exitMode":"caller","closeOrTrimPct":25,"trimLevels":[],"maxLossPct":0,"maxLossUsd":0,"breakevenAfterTarget":0,
            "progressiveStop":false,"trailingStopPct":0,"trailingStart":"entry","timeStopMinutes":0,
            "timeStopAtMinute":0,"endOfDayCloseMinutes":0}'::jsonb || changes $$;
 select pg_temp.assert_refused(
@@ -602,6 +717,268 @@ update public.trades set order_payload = '{"quantity":1,"orderId":"s","status":"
 update public.trades set kind = 'submitted', needs_review_at = now() where id = pg_temp.id('d5');
 select pg_temp.check_now();
 
+-- A sale the broker has no trace of ---------------------------------------------
+-- d6 has 5 open. Its sale of 4 was sent, and lookups found nothing.
+
+select pg_temp.add_event(event, 'c2') from unnest(array['61', '62', '63', '64']) event;
+select pg_temp.add_buy('d6', '61', 'c2', '{"quantity":5,"filledQuantity":5,"status":"filled"}');
+select pg_temp.add_sale('d7', '62', 'c2', 'sending', '{"quantity":4,"limitPrice":2}');
+select pg_temp.link('d7', 'd6', 4);
+select pg_temp.check_now();
+update public.trades set sent_at = now(), not_found_at = now() where id = pg_temp.id('d7');
+select pg_temp.assert(
+  (select kind = 'sending' from public.trades where id = pg_temp.id('d7')) and pg_temp.open_quantity('d6') = 1,
+  'a sale the broker does not know keeps its contracts while it waits for the user');
+
+-- README, "A sale that seems never to have arrived".
+create function pg_temp.send_again(sale text, asked numeric) returns bigint
+  language sql as $$
+  with claimed as (
+    update public.trades
+       set not_found_at = null, needs_review_at = null, approved_at = now(), resent_at = now(),
+           order_payload = order_payload || jsonb_build_object('quantity', asked, 'limitPrice', 1.8)
+     where id = pg_temp.id(sale) and action = 'sell' and kind = 'sending'
+       and not_found_at is not null and resend_declined_at is null
+       and asked <= greatest((order_payload ->> 'quantity')::numeric,
+                             (select sum(quantity) from public.exit_lots where exit_trade_id = pg_temp.id(sale)))
+    returning 1
+  ) select count(*) from claimed $$;
+create function pg_temp.order_id(trade text) returns text
+  language sql as $$ select client_order_id from public.trades where id = pg_temp.id(trade) $$;
+create temporary table first_order_id as select pg_temp.order_id('d7') as id;
+select pg_temp.assert(pg_temp.send_again('d7', 5) = 0, 'a sale is never sent again for more than the first time');
+select pg_temp.assert(pg_temp.send_again('d7', 3) = 1, 'the user can send it again for less');
+select pg_temp.assert(pg_temp.send_again('d7', 3) = 0, 'a second click sends nothing');
+select pg_temp.check_now();
+select pg_temp.assert(
+  pg_temp.order_id('d7') = (select id from first_order_id) and pg_temp.open_quantity('d6') = 1,
+  'it keeps its order id, and all contracts of the first attempt');
+select pg_temp.assert_refused(
+  $$select pg_temp.add_sale('d8', '63', 'c2', 'sending', '{"quantity":2}'); select pg_temp.link('d8', 'd6', 2);
+    select pg_temp.check_now()$$,
+  'trades_sale_not_oversold');
+update public.trades set not_found_at = now(), resend_declined_at = now() where id = pg_temp.id('d7');
+select pg_temp.assert(
+  pg_temp.send_again('d7', 3) = 0 and pg_temp.open_quantity('d6') = 1, 'declining sends nothing and frees nothing');
+-- Max Loss takes it over all the same. Then the order for 3 turns out to have filled.
+update public.trades
+   set not_found_at = null, resent_at = now(), order_payload = order_payload || '{"orderType":"market"}'
+ where id = pg_temp.id('d7');
+update public.trades
+   set kind = 'submitted', order_payload = order_payload || '{"orderId":"r","status":"filled","filledQuantity":3}'
+ where id = pg_temp.id('d7');
+select pg_temp.check_now();
+select pg_temp.assert(pg_temp.open_quantity('d6') = 2, 'once it is known what filled, the rest is open again');
+-- A buy that is not found stays as it is, and its order may turn up any day.
+select pg_temp.add_buy('d9', '64', 'c2', '{"quantity":1}', 'sending');
+update public.trades set not_found_at = now() where id = pg_temp.id('d9');
+select pg_temp.assert(
+  pg_temp.open_quantity('d9') is null, 'a buy that is not found may still fill');
+update public.trades set orders_not_ours = '{someone-elses}' where id = pg_temp.id('d9');
+select pg_temp.assert_refused(
+  $$update public.trades set orders_not_ours = '{x}' where id = pg_temp.id('d7')$$, 'trades_orders_not_ours_on_buys');
+select pg_temp.assert_refused(
+  $$update public.trades set orders_not_ours = '{null}' where id = pg_temp.id('d9')$$, 'trades_orders_not_ours_on_buys');
+-- Meanwhile Max Loss and a Close button each sell one of its contracts.
+insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload)
+select pg_temp.id(sale), pg_temp.id('a1'), pg_temp.id('b1'), cause, 'submitted', 'sale', 'sell',
+       jsonb_build_object('quantity', 1, 'orderId', sale, 'status', 'filled', 'filledQuantity', 1)
+  from (values ('da', 'max-loss:unknown'), ('db', 'manual:1')) sales (sale, cause);
+select pg_temp.check_now();
+select pg_temp.assert_refused(
+  $$insert into public.trades (user_id, account_id, system_key, kind, reason, action, order_payload)
+    values (pg_temp.id('a1'), pg_temp.id('b1'), 'stop:d9', 'sending', 'stop', 'sell', '{"quantity":1}');
+    select pg_temp.check_now()$$, 'trades_sale_covered');
+update public.trades
+   set kind = 'submitted', not_found_at = null,
+       order_payload = order_payload || '{"quantity":3,"orderId":"late","status":"filled","filledQuantity":3}'
+ where id = pg_temp.id('d9');
+select pg_temp.link('da', 'd9', 1);
+select pg_temp.link('db', 'd9', 1);
+select pg_temp.check_now();
+select pg_temp.assert(
+  pg_temp.open_quantity('d9') = 1, 'a buy found late can still be linked to the sales that took its contracts');
+select pg_temp.assert_refused(
+  $$update public.exit_lots set quantity = 2 where exit_trade_id = pg_temp.id('db'); select pg_temp.check_now()$$,
+  'trades_sale_covered');
+
+-- One broker order is one row in an account -------------------------------------
+
+select pg_temp.add_event(event, 'c2') from unnest(array['71', '72', '73']) event;
+select pg_temp.add_buy('91', '71', 'c2', '{"quantity":1,"orderId":"same","status":"filled","filledQuantity":1}');
+select pg_temp.add_buy('92', '72', 'c2', '{"quantity":1}', 'sending');
+select pg_temp.assert_refused(
+  $$update public.trades set kind = 'submitted', order_payload = order_payload || '{"orderId":"same"}'
+     where id = pg_temp.id('92')$$, 'trades_account_broker_order_uidx');
+select pg_temp.assert_refused(
+  $$select pg_temp.add_sale('93', '73', 'c2', 'submitted', '{"quantity":1,"orderId":"same"}')$$,
+  'trades_account_broker_order_uidx');
+select pg_temp.assert(pg_temp.open_quantity('92') is null, 'a purchase that claimed a taken order stays unknown');
+select pg_temp.add_buy('94', '71', 'c2', '{"quantity":1,"orderId":"same"}', 'submitted', 'b5');
+insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload)
+select pg_temp.id(sale), user_id, account_id, 'max-loss:' || sale, sale_kind, 'stop', 'sell', '{"quantity":1,"orderId":"same"}'
+  from public.trades, (values ('95', 'submitted'), ('96', 'max_loss_exit')) sales (sale, sale_kind)
+ where id = pg_temp.id('91');
+select pg_temp.assert(
+  (select count(*) = 2 from public.trades where id in (pg_temp.id('95'), pg_temp.id('96'))),
+  'an order id already taken never costs a Max Loss its record');
+update public.trades set kind = 'execution_failed' where id in (pg_temp.id('92'), pg_temp.id('94'));
+
+-- Trims -------------------------------------------------------------------------
+-- README, "Trims". Works out one trim of a position the way the trader has to.
+
+create function pg_temp.position_id(ticker text) returns uuid
+  language sql as $$
+  select id from public.caller_positions where symbol = ticker and caller_id = pg_temp.id('c2') $$;
+create function pg_temp.carried(ticker text) returns numeric
+  language sql as $$ select trim_fraction from public.caller_positions where id = pg_temp.position_id(ticker) $$;
+create function pg_temp.buy_call(trade text, event text, contracts integer, ticker text default 'SPY') returns void
+  language sql as $$
+  select pg_temp.add_event(event, 'c2');
+  select pg_temp.add_buy(trade, event, 'c2', jsonb_build_object('symbol', ticker, 'quantity', contracts,
+    'filledQuantity', contracts, 'status', 'filled',
+    'option', '{"optionType":"call","strike":500,"expiration":"2027-01-15"}'::jsonb));
+$$;
+create function pg_temp.trim(event text, traded text, pct numeric) returns numeric
+  language plpgsql as $$
+declare
+  held public.caller_positions;
+  bought public.trades;
+  share numeric;
+  sold numeric;
+  still_open numeric;
+  to_link numeric;
+  sale uuid;
+  kept numeric;
+begin
+  perform pg_temp.add_event(event, 'c2');
+  perform 1 from public.trades where order_payload ->> 'symbol' = traded and open_quantity > 0 order by id for no key update;
+  insert into public.caller_positions (account_id, caller_id, symbol, option)
+  select distinct account_id, caller_id, traded, order_payload -> 'option'
+    from public.trades where order_payload ->> 'symbol' = traded and action = 'buy'
+  on conflict (account_id, caller_id, symbol, option) do update set trim_fraction = caller_positions.trim_fraction
+  returning * into held;
+  select sum(open_quantity) into still_open from public.trades where order_payload ->> 'symbol' = traded;
+  share := still_open * pct / 100 + held.trim_fraction;
+  sold := greatest(least(floor(share), still_open - 1), 0);
+  kept := case when still_open - sold <= 1 then 0 else share - sold end;
+  if sold > 0 then
+    sale := gen_random_uuid();
+    insert into public.trades (id, user_id, account_id, ingest_event_id, caller_id, kind, reason, action, order_payload)
+    values (sale, pg_temp.id('a1'), held.account_id, pg_temp.id(event), held.caller_id, 'sending', 'trim', 'sell',
+            jsonb_build_object('quantity', sold));
+    to_link := sold;
+    for bought in
+      select * from public.trades where order_payload ->> 'symbol' = traded and open_quantity > 0 order by "timestamp", id
+    loop
+      exit when to_link = 0;
+      insert into public.exit_lots (exit_trade_id, entry_trade_id, quantity)
+      values (sale, bought.id, least(to_link, bought.open_quantity));
+      to_link := to_link - least(to_link, bought.open_quantity);
+    end loop;
+  end if;
+  insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, quantity, fraction_kept, sale_id)
+  values (pg_temp.id(event), held.account_id, held.id, pct, sold, kept, sale);
+  update public.caller_positions set trim_fraction = kept where id = held.id;
+  return sold;
+end $$;
+
+select pg_temp.buy_call('ba', 'a0', 10);
+select pg_temp.assert(
+  (select array_agg(pg_temp.trim(event, 'SPY', 25) order by event) = array[2, 2, 2, 1, 0, 1, 1, 0]::numeric[]
+     from (select unnest(array['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8']) as event order by 1) events),
+  'trims take their share of what is left, carry the fraction and leave one contract');
+select pg_temp.check_now();
+select pg_temp.assert(pg_temp.open_quantity('ba') = 1, 'the last contract stays');
+select pg_temp.assert(
+  (select count(*) = 1 from public.caller_trims where quantity = 0 and sale_id is null and ingest_event_id = pg_temp.id('a5')),
+  'a trim that sold nothing is recorded too');
+
+-- Two buys of 1 are one position of 2: 25% of it is half a contract each time.
+select pg_temp.buy_call('a9', 'a9', 1, 'QQQ');
+select pg_temp.buy_call('aa', 'aa', 1, 'QQQ');
+select pg_temp.assert(pg_temp.trim('ab', 'QQQ', 25) = 0 and pg_temp.carried('QQQ') = 0.5, 'two buys share one fraction');
+-- A message sold nothing the first time, so no sale stops it: only its record does.
+select pg_temp.assert_refused(
+  $$insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, quantity, fraction_kept)
+    values (pg_temp.id('ab'), pg_temp.id('b1'), pg_temp.position_id('QQQ'), 25, 0, 0)$$, 'caller_trims_pkey');
+select pg_temp.buy_call('ac', 'ac', 1, 'QQQ');
+select pg_temp.assert(pg_temp.carried('QQQ') = 0.5, 'adding to a position keeps what it carries');
+select pg_temp.assert(pg_temp.trim('ad', 'QQQ', 25) = 1 and pg_temp.carried('QQQ') = 0.25, 'the fraction counts for all buys');
+select pg_temp.check_now();
+select pg_temp.assert(
+  (select count(*) = 1 and sum(quantity) = 1 from public.exit_lots
+    where exit_trade_id = (select sale_id from public.caller_trims where ingest_event_id = pg_temp.id('ad'))),
+  'the sale links the purchase it sells from');
+select pg_temp.assert(
+  (select count(*) = 2 from public.caller_positions), 'each contract is a position of its own');
+
+-- The position closes, and nothing touches its row. The next buy starts over.
+insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload) values
+  (pg_temp.id('ae'), pg_temp.id('a1'), pg_temp.id('b1'), 'max-loss:QQQ', 'sending', 'stop', 'sell', '{"quantity":2}');
+insert into public.exit_lots (exit_trade_id, entry_trade_id, quantity)
+select pg_temp.id('ae'), id, open_quantity from public.trades where order_payload ->> 'symbol' = 'QQQ' and open_quantity > 0;
+select pg_temp.assert(pg_temp.carried('QQQ') = 0.25, 'a Max Loss sale leaves the position''s row alone');
+select pg_temp.add_event('af', 'c2');
+select pg_temp.add_buy('af', 'af', 'c2',
+  '{"symbol":"QQQ","quantity":4,"option":{"strike":500.0,"expiration":"2027-01-15","optionType":"call"}}', 'pending_approval');
+select pg_temp.assert(pg_temp.carried('QQQ') = 0.25, 'a buy nobody approved starts nothing');
+update public.trades set kind = 'sending' where id = pg_temp.id('af');
+select pg_temp.assert(pg_temp.carried('QQQ') = 0, 'a new position in the same contract carries nothing over');
+-- While that buy may fill, a second one adds to its position.
+update public.caller_positions set trim_fraction = 0.75 where id = pg_temp.position_id('QQQ');
+select pg_temp.buy_call('b4', 'b4', 1, 'QQQ');
+select pg_temp.assert(pg_temp.carried('QQQ') = 0.75, 'a buy still on its way counts as held');
+-- A purchase on own exits, or one the broker has no trace of, is no part of it.
+update public.trades set not_found_at = now() where id = pg_temp.id('af');
+update public.trades set exit_rules = pg_temp.exit_rules('{"exitMode":"ladder"}') where id = pg_temp.id('b4');
+select pg_temp.buy_call('b5', 'b5', 1, 'QQQ');
+select pg_temp.assert(pg_temp.carried('QQQ') = 0, 'only purchases that copy the Caller''s exits keep a position open');
+update public.trades set kind = 'execution_failed' where id = pg_temp.id('af');
+
+select pg_temp.assert_refused(
+  format($$insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, quantity, fraction_kept)
+    values (pg_temp.id('a0'), pg_temp.id(%L), pg_temp.position_id('SPY'), 25, %s, %s)$$, account, sold, kept), refused_by)
+  from (values ('b1', '1', '0', 'caller_trims_quantity_needs_sale'),
+               ('b1', 'null', 'null', 'caller_trims_quantity_needs_sale'),
+               ('b1', '0', 'null', 'caller_trims_worked_out_together'),
+               ('b5', '0', '0', 'caller_trims_position_account_fkey')) trims (account, sold, kept, refused_by);
+select pg_temp.assert_refused(
+  format('update public.caller_trims set %I = %s where quantity > 0', col, bad), 'caller_trims_' || col || '_check')
+  from (values ('share_pct', '0'), ('share_pct', '101'), ('quantity', '-1'),
+               ('fraction_kept', '1'), ('fraction_kept', '-0.1')) bounds (col, bad);
+select pg_temp.assert_refused(
+  format('update public.caller_positions set trim_fraction = %L', fraction), 'caller_positions_trim_fraction_check')
+  from unnest(array['1', '-0.1', 'NaN']) fraction;
+insert into public.caller_positions (account_id, caller_id, symbol) values (pg_temp.id('b1'), pg_temp.id('c2'), 'AMD');
+select pg_temp.assert_refused(
+  $$insert into public.caller_positions (account_id, caller_id, symbol) values (pg_temp.id('b1'), pg_temp.id('c2'), 'AMD')$$,
+  'caller_positions_contract_key');
+
+-- One waiting sale from copied trims per position; a newer trim replaces it.
+select pg_temp.buy_call('bb', 'b0', 10, 'IWM');
+insert into public.caller_positions (account_id, caller_id, symbol, option)
+select account_id, caller_id, 'IWM', order_payload -> 'option' from public.trades where id = pg_temp.id('bb');
+create function pg_temp.wait(sale text, asked numeric) returns void
+  language sql as $$
+  select pg_temp.add_event(sale, 'c2');
+  select pg_temp.add_sale(sale, sale, 'c2', 'pending_approval', jsonb_build_object('quantity', asked));
+  select pg_temp.link(sale, 'bb', asked);
+  insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, sale_id)
+  values (pg_temp.id(sale), pg_temp.id('b1'), pg_temp.position_id('IWM'), 25, pg_temp.id(sale));
+$$;
+select pg_temp.wait('b1', 2);
+select pg_temp.assert_refused(
+  $$select pg_temp.wait('b2', 4); select pg_temp.check_now()$$, 'caller_trims_one_waiting_sale');
+select pg_temp.wait('b2', 4);
+update public.caller_trims set sale_id = pg_temp.id('b2') where sale_id = pg_temp.id('b1');
+update public.trades set kind = 'rejected', code = 'replaced' where id = pg_temp.id('b1');
+select pg_temp.check_now();
+select pg_temp.assert(
+  (select count(*) = 2 and count(quantity) = 0 from public.caller_trims where sale_id = pg_temp.id('b2')) and pg_temp.open_quantity('bb') = 10,
+  'a waiting sale takes over the trims of the one it replaces, and holds nothing');
+update public.trades set kind = 'rejected' where id = pg_temp.id('b2');
+
 -- Account work and notices ----------------------------------------------------
 
 insert into public.account_work (ingest_event_id, account_id) values
@@ -649,26 +1026,98 @@ select pg_temp.assert(
   (select count(*) = 2 from public.missed_exit_notices where closed_at is not null and latest_event_id is null),
   'a closed notice lets its old event be deleted');
 
+-- An exit that matched no single trade: the verdict says so, and every holder is told.
+select pg_temp.add_event(event, 'c1') from unnest(array['32', '33']) event;
+update public.missed_exit_notices set closed_at = now() where closed_at is null;
+create function pg_temp.flag_exit(event text) returns void
+  language sql as $$
+  update public.ingest_verdicts
+     set disposition = 'failed', code = 'exit_unmatched', reason = 'Demon has 2 open SPY trades', processed_at = now()
+   where ingest_event_id = pg_temp.id(event);
+  insert into public.missed_exit_notices (account_id, caller_id, latest_event_id, message_count)
+  values (pg_temp.id('b1'), pg_temp.id('c1'), pg_temp.id(event), 1)
+  on conflict (account_id, caller_id) where closed_at is null do update
+    set latest_event_id = excluded.latest_event_id, message_count = missed_exit_notices.message_count + 1;
+$$;
+select pg_temp.flag_exit('32');
+select pg_temp.flag_exit('33');
+select pg_temp.assert(
+  (select count(*) = 1 and bool_and(message_count = 2 and latest_event_id = pg_temp.id('33'))
+     from public.missed_exit_notices where closed_at is null),
+  'exits that match no single trade share one open notice');
+
+-- Moving a signal to another Caller ---------------------------------------------
+-- 'signal-late' has events before it has a row; it then turns out to be Bishop's.
+
+insert into public.ingest_events (id, external_id, occurred_at, signal_id, raw) values
+  (pg_temp.id('e8'), 'evt-e8', now() - interval '1 day', 'signal-late', '{}'),
+  (pg_temp.id('e9'), 'evt-e9', now() - interval '1 day', 'signal-late', '{}');
+update public.ingest_verdicts
+   set disposition = 'callout', parse = '{"action":"buy","limitPrice":1}', processed_at = now()
+ where ingest_event_id = pg_temp.id('e8');
+create temporary table trades_before as select count(*) as total from public.trades;
+insert into public.callers (id, name_key, display_name) values (pg_temp.id('c3'), 'late', 'Late');
+insert into public.caller_signals (signal_id, signal_name, caller_id, last_seen_at) values
+  ('signal-late', 'Late', pg_temp.id('c3'), now());
+select pg_temp.assert(
+  (select count(*) = 2 from public.ingest_events where signal_id = 'signal-late' and caller_id = pg_temp.id('c3')),
+  'a signal''s earlier events get its Caller when it gets its row');
+select pg_temp.assert(
+  (select count(*) = 1 from public.ingest_verdicts
+    where ingest_event_id in (pg_temp.id('e8'), pg_temp.id('e9')) and processed_at is null)
+  and (select total from trades_before) = (select count(*) from public.trades)
+  and not exists (select from public.account_work where ingest_event_id in (pg_temp.id('e8'), pg_temp.id('e9'))),
+  'getting a Caller late plans nothing and does not judge an event again');
+
+select pg_temp.add_buy('8a', 'e9', 'c3', '{"quantity":2,"filledQuantity":2,"status":"filled"}');
+insert into public.missed_exit_notices (account_id, caller_id, latest_event_id, message_count) values
+  (pg_temp.id('b1'), pg_temp.id('c3'), pg_temp.id('e9'), 1);
+insert into public.ingest_events (id, external_id, occurred_at, signal_id, raw) values
+  (pg_temp.id('ea'), 'evt-ea', now(), 'signal-c2', '{}');
+update public.caller_signals set caller_id = pg_temp.id('c2') where signal_id = 'signal-late';
+select pg_temp.assert(
+  (select caller_id = pg_temp.id('c2') and open_quantity = 2 from public.trades where id = pg_temp.id('8a'))
+  and (select caller_id = pg_temp.id('c2') from public.missed_exit_notices where latest_event_id = pg_temp.id('e9')),
+  'moving a signal takes its events, purchases and notices along');
+-- One session cannot wait for itself, so this looks at the rule. ON UPDATE CASCADE
+-- would write a key column of the purchase, and a Max Loss link would wait for it.
+select pg_temp.assert(
+  (select confupdtype = 'a' from pg_constraint where conname = 'trades_event_caller_fkey'),
+  'moving a signal takes no lock that a Max Loss sale waits for');
+select pg_temp.add_sale('8b', 'ea', 'c2', 'sending', '{"quantity":2}');
+select pg_temp.link('8b', '8a', 2);
+select pg_temp.check_now();
+select pg_temp.assert(
+  pg_temp.open_quantity('8a') = 0, 'an exit on one signal of a Caller closes what was bought from another');
+update public.caller_signals set is_test = true, caller_id = null where signal_id = 'signal-late';
+select pg_temp.assert(
+  (select caller_id = pg_temp.id('c2') from public.trades where id = pg_temp.id('8a')),
+  'marking a signal as a test signal leaves what was bought from it with its Caller');
+
 -- Settings per account --------------------------------------------------------
 
 create function pg_temp.version(account text) returns integer
   language sql as $$ select settings_version from public.accounts where id = pg_temp.id(account) $$;
 select pg_temp.assert(pg_temp.version('b4') = 1 and pg_temp.version('b5') = 1, 'settings start at version 1');
 update public.accounts
-   set credentials = 'refreshed', adapter_data = '{"a":1}', needs_reconnect = true, disconnected_at = now(), label = 'New name',
+   set entry_pct = 3, close_or_trim_pct = 25, max_loss_usd = 100
+ where id = pg_temp.id('b4');
+select pg_temp.assert(pg_temp.version('b4') = 2, 'the entry amount and the trim size are settings');
+update public.accounts
+   set credentials = 'refreshed', credentials_key_version = 2, adapter_data = '{"a":1}', needs_reconnect = true, disconnected_at = now(), label = 'New name',
        trading_enabled = true
  where id = pg_temp.id('b4');
-select pg_temp.assert(pg_temp.version('b4') = 1, 'a login refresh or the trading switch does not change the version');
+select pg_temp.assert(pg_temp.version('b4') = 2, 'a login refresh or the trading switch does not change the version');
 update public.accounts set followed_caller_ids = array[pg_temp.id('c1')] where id = pg_temp.id('b4');
-select pg_temp.assert(pg_temp.version('b4') = 2, 'Following is a setting');
+select pg_temp.assert(pg_temp.version('b4') = 3, 'Following is a setting');
 update public.accounts set slippage_pct = 3, max_loss_pct = 20 where id = pg_temp.id('b4');
-select pg_temp.assert(pg_temp.version('b4') = 3, 'one save is one version');
+select pg_temp.assert(pg_temp.version('b4') = 4, 'one save is one version');
 update public.accounts set settings_version = 1 where id = pg_temp.id('b4');
-select pg_temp.assert(pg_temp.version('b4') = 4, 'a version never goes back');
+select pg_temp.assert(pg_temp.version('b4') = 5, 'a version never goes back');
 insert into public.caller_settings (account_id, caller_id) values (pg_temp.id('b4'), pg_temp.id('c1'));
 update public.caller_settings set max_loss_pct = 0 where account_id = pg_temp.id('b4');
 select pg_temp.assert(
-  (select num_nonnulls(options_small_pct, options_medium_pct, options_full_pct, max_single_contract_pct, cooldown_seconds,
+  (select num_nonnulls(entry_pct, close_or_trim_pct, max_single_contract_pct, cooldown_seconds,
                        exit_mode, trim_levels, max_loss_usd, breakeven_after_target, progressive_stop,
                        trailing_stop_pct, trailing_start, time_stop_minutes, time_stop_at_minute,
                        end_of_day_close_minutes, allow_risky_trades, risky_max_pct, risky_max_usd) = 0
@@ -676,7 +1125,7 @@ select pg_temp.assert(
      from public.caller_settings),
   'a Caller''s settings are inherited until set');
 delete from public.caller_settings where account_id = pg_temp.id('b4');
-select pg_temp.assert(pg_temp.version('b4') = 7, 'adding, changing and removing a Caller''s settings each count');
+select pg_temp.assert(pg_temp.version('b4') = 8, 'adding, changing and removing a Caller''s settings each count');
 select pg_temp.assert(pg_temp.version('b5') = 1, 'another account of the same login is untouched');
 insert into public.caller_settings (account_id, caller_id, exit_mode) values (pg_temp.id('b4'), pg_temp.id('c1'), 'both');
 select pg_temp.assert_bounds('caller_settings');
@@ -704,14 +1153,48 @@ select pg_temp.assert_refused(
     values (pg_temp.id('a1'), pg_temp.id('b4'), pg_temp.id('b4'), 1, 1, '[]')$$,
   'settings_copies_two_accounts');
 
+-- Broker logins in progress -------------------------------------------------------
+
+insert into public.broker_connect_attempts (id, user_id, session_hash, broker, environment, state_hash, secrets) values
+  (pg_temp.id('5a'), pg_temp.id('a1'), 'session-1', 'alpaca', 'paper', 'state-1', 'ciphertext');
+select pg_temp.assert(
+  (select status = 'waiting' and account_id is null and expires_at = created_at + interval '10 minutes'
+     from public.broker_connect_attempts), 'a login in progress waits ten minutes and is not an account');
+-- README, "Connecting a broker": what the callback runs.
+create function pg_temp.use_attempt(state text, session text) returns bigint
+  language sql as $$
+  with used as (
+    update public.broker_connect_attempts set status = 'finishing', used_at = now()
+     where state_hash = state and session_hash = session and status = 'waiting' and expires_at > now()
+    returning 1
+  ) select count(*) from used $$;
+select pg_temp.assert(pg_temp.use_attempt('state-1', 'session-2') = 0, 'another session cannot finish a login');
+update public.broker_connect_attempts set expires_at = now();
+select pg_temp.assert(pg_temp.use_attempt('state-1', 'session-1') = 0, 'an expired login cannot be finished');
+update public.broker_connect_attempts set expires_at = now() + interval '1 minute';
+select pg_temp.assert(pg_temp.use_attempt('state-1', 'session-1') = 1, 'its own session can finish it');
+select pg_temp.assert(pg_temp.use_attempt('state-1', 'session-1') = 0, 'a login is used once');
+select pg_temp.assert_refused(
+  $$update public.broker_connect_attempts set status = 'connected'$$, 'broker_connect_attempts_connected_has_account');
+select pg_temp.assert_refused(
+  $$update public.broker_connect_attempts set status = 'failed'$$, 'broker_connect_attempts_failed_has_code');
+select pg_temp.assert_refused(
+  $$update public.broker_connect_attempts set used_at = null$$, 'broker_connect_attempts_finishing_is_used');
+select pg_temp.assert_refused(
+  $$update public.broker_connect_attempts set account_id = pg_temp.id('b3')$$, 'broker_connect_attempts_account_owner_fkey');
+select pg_temp.assert_refused(
+  $$insert into public.broker_connect_attempts (user_id, session_hash, broker, environment, state_hash)
+    values (pg_temp.id('a2'), 'session-3', 'robinhood', 'live', 'state-1')$$, 'broker_connect_attempts_state_hash_key');
+update public.broker_connect_attempts set status = 'connected', account_id = pg_temp.id('b5'), secrets = null;
+
 -- Deletes ---------------------------------------------------------------------
 
 select pg_temp.assert_refused(
   $$delete from public.accounts where id = '00000000-0000-0000-0000-0000000000b1'$$, 'trades_account_owner_fkey');
 select pg_temp.assert_refused(
-  $$delete from public.ingest_events where external_id = 'evt-1'$$, 'trades_event_caller_fkey');
+  $$delete from public.ingest_events where external_id = 'evt-1'; select pg_temp.check_now()$$, 'trades_event_caller_fkey');
 select pg_temp.assert_refused(
-  $$delete from public.callers$$, 'ingest_events_caller_id_fkey');
+  $$delete from public.callers where id = pg_temp.id('c1')$$, 'caller_signals_caller_id_fkey');
 update public.ingest_events set raw = null where external_id = 'evt-1';
 
 update public.users set selected_account_id = '00000000-0000-0000-0000-0000000000b1'
@@ -719,7 +1202,9 @@ update public.users set selected_account_id = '00000000-0000-0000-0000-000000000
 delete from public.users where id = '00000000-0000-0000-0000-0000000000a1';
 select pg_temp.assert(
   (select count(*) = 1 from public.accounts) and (select count(*) = 1 from public.trades)
-  and not exists (select from public.exit_lots) and not exists (select from public.account_work),
+  and not exists (select from public.exit_lots) and not exists (select from public.account_work)
+  and not exists (select from public.caller_trims) and not exists (select from public.caller_positions)
+  and not exists (select from public.broker_connect_attempts),
   'deleting a user removes their accounts, trades and exit lots, and no one else''s');
 set constraints all immediate;
 set constraints all deferred;
@@ -742,7 +1227,9 @@ select pg_temp.assert(
   and not exists (select from public.exit_lots) and not exists (select from public.account_work)
   and not exists (select from public.missed_exit_notices) and not exists (select from public.ingest_status)
   and not exists (select from public.ingest_gaps) and not exists (select from public.caller_settings)
-  and not exists (select from public.settings_copies),
+  and not exists (select from public.settings_copies) and not exists (select from public.caller_signals)
+  and not exists (select from public.caller_positions)
+  and not exists (select from public.caller_trims) and not exists (select from public.broker_connect_attempts),
   'a role that is not the owner reads no rows');
 reset role;
 

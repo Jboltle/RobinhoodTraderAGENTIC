@@ -50,9 +50,13 @@ create table public.accounts (
   needs_reconnect boolean not null default false,
   -- When the connection was removed; the row, its settings and trades stay.
   disconnected_at timestamptz,
-  -- Ciphertext only (AES-256-GCM under RH_TOKENS_VAULT_KEY): the user's own
-  -- Robinhood login, or their own Alpaca key and secret.
+  -- Ciphertext only (AES-256-GCM): this account's own broker login, at
+  -- Robinhood and Alpaca alike. The account's id and adapter are bound into the
+  -- encryption, so a value copied to another row does not decrypt. Null until
+  -- the login succeeds; one in progress lives in broker_connect_attempts.
   credentials text,
+  -- Which key encrypted it, so that the key can be replaced.
+  credentials_key_version smallint check (credentials_key_version > 0),
   -- Shape depends on adapter; validated on read.
   adapter_data jsonb not null default '{}'::jsonb,
 
@@ -64,18 +68,9 @@ create table public.accounts (
   -- server/src/shared/types.ts; percentages are of buying power.
   execution_mode text not null default 'approval'
     check (execution_mode in ('immediate', 'approval')),
-  equity_small_pct numeric not null default 1.25
-    check (equity_small_pct > 0 and equity_small_pct <= 100),
-  equity_medium_pct numeric not null default 2.5
-    check (equity_medium_pct > 0 and equity_medium_pct <= 100),
-  equity_full_pct numeric not null default 5
-    check (equity_full_pct > 0 and equity_full_pct <= 100),
-  options_small_pct numeric not null default 0.5
-    check (options_small_pct > 0 and options_small_pct <= 100),
-  options_medium_pct numeric not null default 1
-    check (options_medium_pct > 0 and options_medium_pct <= 100),
-  options_full_pct numeric not null default 2
-    check (options_full_pct > 0 and options_full_pct <= 100),
+  -- What one trade may use. No default on purpose: null means not set, and the
+  -- user has to choose before anything is bought.
+  entry_pct numeric check (entry_pct > 0 and entry_pct <= 100),
   max_single_contract_pct numeric not null default 5
     check (max_single_contract_pct > 0 and max_single_contract_pct <= 100),
   max_trades_per_day integer not null default 10 check (max_trades_per_day >= 0),
@@ -117,6 +112,10 @@ create table public.accounts (
   trim_levels jsonb not null default
     '[{"gainPct":25,"portionPct":25},{"gainPct":50,"portionPct":25},{"gainPct":75,"portionPct":25},{"gainPct":100,"portionPct":25}]'
     check (jsonb_typeof(trim_levels) = 'array'),
+  -- For 'caller' and 'both': how much of what is LEFT of the position each trim
+  -- sells, a Caller's own and an automatic "Close or trim" update alike. No
+  -- default on purpose, like entry_pct.
+  close_or_trim_pct numeric check (close_or_trim_pct > 0 and close_or_trim_pct <= 100),
 
   -- Close settings, for 'ladder' and 'both'. Null or 0 = off.
   -- The target, counted from 1, after which the stop moves up to the entry price.
@@ -134,10 +133,22 @@ create table public.accounts (
   end_of_day_close_minutes smallint
     check (end_of_day_close_minutes = 0 or end_of_day_close_minutes between 5 and 390),
 
-  -- Both see this row only. A Caller's settings merged with it, and saved
+  constraint accounts_credentials_have_key_version
+    check ((credentials is null) = (credentials_key_version is null)),
+  -- These see this row only. A Caller's settings merged with it, and saved
   -- exit_rules, are for the server to check.
+  constraint accounts_trading_needs_entry check (not trading_enabled or entry_pct is not null),
+  constraint accounts_trading_needs_close_or_trim check (
+    not trading_enabled or exit_mode = 'ladder' or close_or_trim_pct is not null
+  ),
   constraint accounts_own_exits_need_max_loss check (
     exit_mode = 'caller' or coalesce(max_loss_pct, 0) > 0 or coalesce(max_loss_usd, 0) > 0
+  ),
+  -- Real money that only follows a Caller out needs a stop of its own: an exit
+  -- they never post, or one we cannot read, would leave it open. Judged when
+  -- trading is on, because an account starts without any settings.
+  constraint accounts_live_needs_max_loss check (
+    not trading_enabled or is_paper or coalesce(max_loss_pct, 0) > 0 or coalesce(max_loss_usd, 0) > 0
   ),
   constraint accounts_risky_needs_limit check (
     not allow_risky_trades or num_nonnulls(risky_max_pct, risky_max_usd) > 0
@@ -182,8 +193,8 @@ as $$
 declare
   not_rules constant text[] := array[
     'id', 'user_id', 'adapter', 'institution', 'external_account_id', 'label', 'is_paper',
-    'needs_reconnect', 'disconnected_at', 'credentials', 'adapter_data', 'trading_enabled',
-    'settings_version', 'created_at', 'updated_at'];
+    'needs_reconnect', 'disconnected_at', 'credentials', 'credentials_key_version', 'adapter_data',
+    'trading_enabled', 'settings_version', 'created_at', 'updated_at'];
 begin
   if new.settings_version <> old.settings_version
      or to_jsonb(new) - not_rules <> to_jsonb(old) - not_rules then

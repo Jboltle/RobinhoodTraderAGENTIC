@@ -8,14 +8,13 @@
 create table public.caller_settings (
   account_id uuid not null references public.accounts (id) on delete cascade,
   caller_id uuid not null references public.callers (id),
-  options_small_pct numeric check (options_small_pct > 0 and options_small_pct <= 100),
-  options_medium_pct numeric check (options_medium_pct > 0 and options_medium_pct <= 100),
-  options_full_pct numeric check (options_full_pct > 0 and options_full_pct <= 100),
+  entry_pct numeric check (entry_pct > 0 and entry_pct <= 100),
   max_single_contract_pct numeric
     check (max_single_contract_pct > 0 and max_single_contract_pct <= 100),
   exit_mode text check (exit_mode in ('caller', 'ladder', 'both')),
   -- Replaced as a whole list, never level by level.
   trim_levels jsonb check (jsonb_typeof(trim_levels) = 'array'),
+  close_or_trim_pct numeric check (close_or_trim_pct > 0 and close_or_trim_pct <= 100),
   max_loss_pct numeric check (max_loss_pct >= 0 and max_loss_pct <= 100),
   max_loss_usd numeric check (max_loss_usd >= 0 and max_loss_usd < 'Infinity'),
   cooldown_seconds numeric check (cooldown_seconds >= 0 and cooldown_seconds < 'Infinity'),
