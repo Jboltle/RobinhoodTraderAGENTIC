@@ -1,23 +1,27 @@
 # `ingest_events` as the ingest boundary for RelayDesk
 
-Status: proposed. The owner has not decided whether RelayDesk ingest goes into
-a new repo or into this one. The decision below is the same for both; what
-differs is under [New repo or this one](#new-repo-or-this-one).
+Status: proposed. On Dec 29, 2026 the owner decided that the RelayDesk version
+is built in a new private repo, and this ADR applies there. The trader in this
+repo is not changing: [ADR-0001](0001-database-as-integration-boundary.md) and
+[ADR-0002](0002-jev-decides-the-action.md) still govern it. "Today" below means
+this repo's trader, which the new one is ported from.
 
 The Discord user token behind the Listener was invalidated, so nothing writes
 `messages` any more. The same room's callouts still reach us through
 RelayDesk, already structured. RelayDesk becomes the only source.
 
-We keep the rule from [ADR-0001](0001-database-as-integration-boundary.md),
-that the database is the entire interface between capture and trading, and
-replace the table it runs through. A RelayDesk worker stores what it reads in
-`ingest_events` and never judges or trades. The trader judges each event once,
-in `ingest_verdicts`, then works through it one account at a time. Nothing is
-ingested through `messages`.
+We keep ADR-0001's rule, that the database is the entire interface between
+capture and trading, and replace the table it runs through. A RelayDesk worker
+stores what it reads in `ingest_events` and never judges or trades. The trader
+judges each event once, in `ingest_verdicts`, then works through it one account
+at a time. The new repo starts from an empty database with no `messages` table,
+no Listener and no history copied over.
 
-The schema is in [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23),
-the worker in [#31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31),
-and the payload's fields in
+The full behavior is in the ingest spec,
+[#18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18). The schema is
+in [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), the worker
+in [#31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31), and the
+payload's fields in
 [#26](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/26).
 
 | Table | Written by | Holds |
@@ -42,9 +46,17 @@ and the payload's fields in
 ## Judging
 
 - **The mapper is structured and fails closed.** A validated alert becomes a
-  Callout with no Jev or LLM call. Anything else is `not_callout`, `failed`
-  with a code, or `missed` when it is past the staleness window. None of these
-  trade, and an unrecognized payload is never assumed to be an entry.
+  Callout with no Jev or LLM call. Anything else is `not_callout`, or `failed`
+  with a code. Neither trades, and an unrecognized payload is never assumed to
+  be an entry.
+- **Age is checked after mapping, and matters differently for each side.** An
+  event is late once it is more than two minutes old.
+  - A late buy is `missed` and never bought.
+  - A late trim or sell stays a `callout`. For each account that copies exits
+    and still holds something bought from that Caller, it becomes a sale
+    waiting for the user's approval, whatever their execution mode. It cannot
+    be `missed`, because a `missed` verdict stores no `parse`, so the contract
+    to sell would be lost.
 - **Judging makes no broker calls.** Today's price check runs before fan-out
   and can hold up every later callout while a broker session stalls. It moves
   into each account's work.
@@ -63,9 +75,10 @@ and the payload's fields in
   to a limit per broker, and every broker call has a timeout. One account's
   own work runs one at a time, in event order.
 - **Retries belong to the account.** A failure before the order is recorded,
-  such as a broker that is down, retries that account's row only. An entry
-  stops retrying once it is past the staleness window. An exit that arrives
-  while its entry is still waiting cancels the entry.
+  such as a broker that is down, retries that account's row only. Age is
+  checked again just before sending, so work that turns late while retrying
+  follows the late rules above. An exit that arrives while its entry is still
+  waiting cancels the entry.
 - **The row is saved before the order is sent.** The trader:
   1. commits the `trades` row, with its `exit_lots` for a sell and an order id
      we generate;
@@ -73,8 +86,10 @@ and the payload's fields in
      order id to the broker;
   3. updates the row with the broker's answer.
 
-  An approval does the same: it changes the row from waiting to sent, and only
-  the request that made the change sends the order.
+  An approval does the same: it cuts the quantity to what is still open and
+  held, changes the row from waiting to sent, and only the request that made
+  the change sends the order. A late sale also gets a new price, never the old
+  exit's limit.
 - **An order with an unknown outcome is never sent again.** After a crash or a
   timeout between steps 1 and 3, the row says sent but has no broker answer.
   It counts as a working order while the trader looks it up at the broker by
@@ -86,17 +101,6 @@ Saving first is what prevents a double order. The unique index on account and
 event does not do it alone: today the order goes out first, so a second run
 sends a second order and the index only drops its record.
 
-## New repo or this one
-
-| | New repo | This repo |
-| --- | --- | --- |
-| Schema | #23's files, on an empty database | A separate migration: #23's files create tables that already exist here |
-| `messages` | Does not exist | Nothing new is written. Kept read-only while the feed, and the Caller of each old trade, are still read from it |
-| `trades` | `ingest_event_id` or `system_key` | The same, beside `message_id` for old rows |
-| `callers` and Following | Keyed by our id from the start | Keyed by Discord author id today, so existing follows must be mapped to the new ids |
-| Switch-over | None | Stop the Listener and finish or mark every unprocessed Message before the RelayDesk path trades |
-| ADR-0001, ADR-0002 | Stay with this repo | 0001's Listener and `messages` are replaced; 0002 no longer applies to new callouts |
-
 ## Considered options
 
 - **Write RelayDesk events into `messages`.** Least code, but its key is a
@@ -104,8 +108,14 @@ sends a second order and the index only drops its record.
   to be parsed as text.
 - **Verdict on the event row, as `messages` has now.** One table fewer. Split,
   the captured event is never updated and can be judged again from `raw`.
+- **Mark late exits `missed`, like late buys.** This is what the poller does
+  now. The user keeps a position its Caller has left, and we keep no contract
+  to offer for sale.
+- **Migrate this repo in place**, as
+  [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16) drafted.
+  The owner chose a new repo instead.
 - **One processed mark per event, finished after a crash without fanning out
-  again.** This is what the poller does now. It avoids double orders by
+  again.** Also what the poller does now. It avoids double orders by
   dropping every account not yet reached, so an exit can leave them holding.
 - **Store WebSocket frames too.** Faster by one request, but no frame has been
   captured, and a different id on it would queue one callout twice.
@@ -113,16 +123,19 @@ sends a second order and the index only drops its record.
 ## Consequences
 
 - A crash between saving and sending loses that one order instead of risking
-  two. The row shows it.
+  two. The row shows it, and a lost exit comes back as a sale waiting for
+  approval.
 - Code that treats a trade without a broker order id as never sent, such as
   the lot and open-order reads, has to change.
 - #23 needs three changes: the account work table; `processed_at` meaning
   "work recorded" rather than "fan-out finished", which replaces step 3 of its
   README; and saving before sending for buys as well as sells.
 - With polling alone a callout can be 30 seconds old before we see it.
-- After downtime the worker reads back up to 24 hours. Old events land as
-  `missed`. A late event is never traded, exits included, so accounts that
-  hold something from that Caller are told to check it.
+- After downtime, late buys land as `missed` and late exits wait for approval.
+  Nothing late trades on its own, so an exit can sit until the user acts.
+- #31 reads back 24 hours at most. An exit from a longer outage would never
+  reach us, so #18 asks for a read back to the last stored event, or a recorded
+  gap that holders are told about.
 - RelayDesk is a single point of failure. Alerts on stale ingest and on worker
   health are part of this design.
 - The worker only reads from RelayDesk, and the dashboard never calls it.
@@ -143,9 +156,9 @@ Capture has shown usable entries, and no exit. These need an answer first:
    change under the same `id`?
 5. **Callers.** Is one `signalId` always one person? No Discord author id has
    been seen.
-6. **Delay.** Do callouts arrive well inside the staleness window, and is
+6. **Delay.** Do callouts arrive well inside two minutes, and is
    `occurredAt` the time of the post?
 
-The owner also decides which repo, whether a late exit may ever sell on its
-own, and how long events are kept. Proposed: delete events that led to no
-trade after 90 days. #23 already refuses to delete an event that has a trade.
+The owner also decides how long events are kept. Proposed: after 90 days,
+delete events that no trade or open notice refers to. #23 already refuses to
+delete an event that has a trade.
