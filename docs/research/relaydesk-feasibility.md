@@ -4,16 +4,16 @@ Phase 0 checklist. Prepared Dec 29, 2026. All times UTC.
 
 | | |
 | --- | --- |
-| **Verdict** | **Provisional: not a go yet.** Entries are usable. Exits and ids fail the strict check, but each has a workable fallback. Full coverage, unattended sign-in and rate limits are still unknown. Stays provisional until the [Dec 30 listening test](#dec-30-listening-test). |
+| **Verdict** | **Provisional: not a go yet.** Entries are usable. Exits and ids fail the strict check, but each has a fallback, and the owner has chosen the one for exits. Full coverage, unattended sign-in and rate limits are still unknown. Stays provisional until the [Dec 30 listening test](#dec-30-listening-test). |
 | Decided by / date | TBD |
 | Evidence behind the verdict | The [Dec 29 live run](#live-run-dec-29) and the [capture analysis](#capture-analysis), both reported by the agents that ran them |
 
 **Where it stands**
 
 - **Entries work.** 1,102 of the 1,107 entries that name a contract have everything we need. Another 633 name no contract, so there is nothing to copy.
-- **Exits come only as text.** 86% of trims and exits can be matched to one trade with certainty, and about 90% under the [rule below](#fallback-for-exits). The rest need review.
-- **Ids don't stop double trades.** The same call sometimes arrives twice, seconds apart, with different ids.
-- **A signal is not a Caller.** One Caller can have up to three signals, so we need our own list of which signals belong to whom.
+- **Exits come only as text.** 86% of trims and exits can be matched to one trade with certainty, and about 90% under the [rules the owner chose](#exits-from-text). The rest are flagged.
+- **Ids alone don't stop double trades.** The same call sometimes arrives twice, seconds apart, with different ids. All 49 pairs less than 20 seconds apart included a test feed, and test feeds can't be followed, so that is what avoids them.
+- **A signal is not a Caller.** One Caller can have up to three signals, so we need our own grouping. Following covers all of a Caller's signals except test feeds.
 - **REST is fast enough and is the only full source.** The 15 live items arrived 3.8 to 30.5 seconds after RelayDesk's timestamp, against a limit of 120. WebSocket signal frames have no contract, price, Caller or alert id, so at most they can prompt a read.
 - **Coverage is unproven.** Nobody has compared REST with everything the Callers posted.
 
@@ -79,7 +79,7 @@ Proposed N: **120 seconds**, end to end. The trader already records anything old
 | 1.2 | The WebSocket announces every callout | Not met | It probably announces only entries that reach one of the account's bots. Of two live entries, the one with bots got frames and the one without got none. 35% of captured entries had no bot. | Listening test |
 | 1.3 | REST delay is within N | Met | 30.5 s at worst with a 30-second poll. Measured from `occurredAt`, so it leaves out any delay before RelayDesk sets that time (2.8). | REST session, for more entries |
 | 1.4 | WebSocket announcements arrive within N | Unknown | Frames have no `occurredAt` or alert id. For the one entry that got frames, they came at almost the same moment as the callout. | Listening test |
-| 1.5 | Exits and trims are delivered as structured events | Not met | None. All 3,870 position messages lack a ticker, contract and `alertId`, and nothing links them to a trade. | Settled. See the [fallback](#fallback-for-exits). |
+| 1.5 | Exits and trims are delivered as structured events | Not met | None. All 3,870 position messages lack a ticker, contract and `alertId`, and nothing links them to a trade. | Settled. See [exits from text](#exits-from-text). |
 | 1.6 | Nothing is lost after a disconnect or expired token | Unknown | Neither happened in the live run | Worker, with a forced disconnect |
 
 **Read past the first page.** A page holds 25 items, and the busiest 30 seconds had 35.
@@ -96,20 +96,31 @@ The field names and formats below are from the capture. **The example contract, 
 | 2.2 | Strike, expiry, call or put | `contract`: `"ACME 2030-01-18 125 CALL"`; `direction`: `"call"` | Met | 633 of 1,740 entries have no contract. They come from seven signals that never send one, so reject them. | Settled |
 | 2.3 | Entry price | `alertPrice`: `"4.50"` (a string) | Met | Missing on 5 of the 1,107 entries with a contract. The values fit an option premium. What `alertPriceHigh` means is unknown. | Settled for `alertPrice` |
 | 2.4 | Side: Buy | `eventType`: `"entry"` | Met | See 2.9 for Averages | Settled |
-| 2.5 | Side: Trim or Sell, and how much | None: text messages only | Not met | Most trims say "Sold X of Y". Whether X is a running total is unknown. If it is, selling X/Y each time sells too much. | A check of trim messages in the capture |
+| 2.5 | Side: Trim or Sell, and how much | None: text messages only | Not met | "Close or trim" updates sell the user's fixed %, [as decided](#exits-from-text). For a Caller's own trim, such as "Sold X of Y", [PR #18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18) proposes the same %. Using X/Y instead would sell too much if X is a running total, which is unknown. | Owner's answer on a Caller's own trims |
 | 2.6 | Size | None | Not met | Not a blocker: size comes from our own settings. Some signals carry a risk label in their name, and that is the only risk marker on an entry. | Settled |
-| 2.7 | Caller id | `signalId`, `signalName`: `"Example Alerts"` | Not met | One Caller can have up to three signals, with all of their messages under one of them. For 47% of matched exits, the entry was under a different `signalId`. Needs our own signal-to-Caller list. | Owner confirms the list |
+| 2.7 | Caller id | `signalId`, `signalName`: `"Example Alerts"` | Not met | One Caller can have up to three signals, with all of their messages under one of them. For 47% of matched exits, the entry was under a different `signalId`. **Decided:** Following covers the whole Caller, with every risk feed and no test feeds. | The signal grouping, which is being built separately |
 | 2.8 | Time posted | `occurredAt` | Unknown | Whether it is the Discord post time or RelayDesk's processing time | REST session, compared with the Discord post time |
-| 2.9 | Averages can be told apart from Buys | None | Unknown | 133 Averages came as messages. But Callers also entered the same contract again 103 times, and not all of those are explained. Safe rule: skip a second entry while the Caller's trade in that contract is open. | Checking the repeats against the Caller's posts |
+| 2.9 | Averages can be told apart from Buys | None | Unknown | 133 Averages came as messages. But Callers also entered the same contract again 103 times, and not all of those are explained. See [repeated entries](#repeated-entries) for the rule. | Checking the repeats against the Caller's posts |
 
-### Fallback for exits
+### Repeated entries
 
-Copy a trim or exit from its text only when it does one of these:
+These match the ingest spec in [PR #18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18). A feed is one `signalId`.
 
-- names the full contract, and the Caller has an entry in it
+| The same contract again | What happens |
+| --- | --- |
+| From a different feed, even one of the same Caller | Bought from each. Together they can cost twice the usual amount. |
+| From the same feed, while the account still holds the contract from it or has a buy that may still fill | Waits for the user's approval, because it may be an Average |
+| From the same feed, with nothing held from it any more | Bought like any other entry |
+| From a test feed | Never bought |
+
+### Exits from text
+
+The owner decided on Dec 29 to copy exits from message text. A message sells when it does one of these:
+
+- names the contract, and the Caller has an entry in it
 - names a ticker in which the Caller has exactly one open trade
 
-Send everything else to review.
+Everything else is flagged and sells nothing.
 
 | Match for the 1,925 trims and exits | Share |
 | --- | --- |
@@ -121,9 +132,15 @@ Send everything else to review.
 
 It depends heavily on the Caller: automated cards almost always name the contract, and people writing in their own words rarely do.
 
-The fallback also needs these rules:
+**"Close or trim" price updates also sell** (owner's decision, Dec 29):
 
-- **Don't sell on automatic "Close or trim" price updates.** There are 1,707 of them, nearly as many as the real trims and exits. Most name a contract we could match, so matching alone won't stop them. This is issue E7 in the [October forensics report](../reports/2026-10-13-trading-forensics.md).
+- Each one trims the user's fixed %, measured from what is left.
+- At least one contract stays until the Caller is "fully out" or the user's own exit closes it, Max Loss included.
+
+These updates are automatic. There are 1,707 in the capture, up to 53 for one contract, so repeated trims can bring a position down to one contract quickly. This replaces the limit of one trim per position suggested under E7 in the [October forensics report](../reports/2026-10-13-trading-forensics.md).
+
+Copying exits also needs these rules:
+
 - **Match by Caller, not by `signalId`** (2.7).
 - **Don't fall back to the Caller's newest trade.** It was the right one only 45% of the time.
 - **Make a second close do nothing.** 231 closing messages came within two minutes of another for the same contract.
@@ -137,7 +154,7 @@ Is there one permanent id per alert, so that nothing trades twice?
 | --- | --- | --- | --- | --- |
 | 3.1 | Every item has an id | Unknown | Every saved item has one, but the old script skipped items without an id, so the capture can't show any that lack it | Any new run that counts them |
 | 3.2 | The id stays the same between reads | Met | 350 ids were seen more than once, 325 of them about four hours apart | Settled |
-| 3.3 | One callout has exactly one entry id | Not met | 49 calls came twice within 20 seconds, from two feeds of the same Caller, each with its own `id` and `alertId`. Treating the same contract from the same Caller within 60 seconds as one call would catch them all. | Settled: needs that rule |
+| 3.3 | One callout has exactly one entry id | Not met | 49 calls came twice within 20 seconds, from two feeds of the same Caller, each with its own `id` and `alertId`. One feed in every pair is a test feed, which can't be followed. Two other repeats within 60 seconds each came from a single feed. | Settled. See [repeated entries](#repeated-entries). |
 | 3.4 | An item's content is final once it appears | Unknown | No field changed on the 350 repeated ids. The live run's version did not record changes. | REST session |
 | 3.5 | REST and WebSocket use the same id | Not met | Signal frames have no alert id, and nothing in them matches a REST id | Settled: match by reading REST after a frame |
 
@@ -168,9 +185,9 @@ From the Phase 0 plan: if any of checks 1 to 3 fails, the new build is blocked o
 | --- | --- | --- | --- |
 | 1. Coverage | Every posted entry reaches us within N on at least one transport | **Unknown.** Delay is met on REST; completeness is untested. | No-go. There is no second source for these callouts. |
 | 2. Structure, entries | Every entry either maps fully or is rejected with a reason | **Met.** 1,102 map. The other 638 are rejected: 633 have no contract, 5 have no price. | Not needed |
-| 2. Structure, Averages | No Average is read as a Buy | **Unknown** | Skip a second entry while the Caller's trade in that contract is open |
-| 2. Structure, exits | Trims and Sells arrive in a form we can map | **Not met** | Read exits from text under the [rules above](#fallback-for-exits), which covers about 90%, and send the rest to review. Or use own exits only: `exitMode: 'ladder'` plus Max Loss. The owner decides. |
-| 3. Stability | One permanent id per callout | **Not met.** Ids are stable, but one call can arrive under two. | Treat the same contract from the same Caller within 60 seconds as one call |
+| 2. Structure, Averages | No Average is read as a Buy | **Unknown** | A second entry from the same feed waits for the user's approval while the contract is held |
+| 2. Structure, exits | Trims and Sells arrive in a form we can map | **Not met** | **Chosen by the owner:** copy exits from text under the [rules above](#exits-from-text), which covers about 90%, and flag the rest |
+| 3. Stability | One permanent id per callout | **Not met.** Ids are stable, but one call can arrive under two. | Test feeds can't be followed, and a repeat from the same feed waits for approval while the contract is held. The same call from two real feeds is bought from each, on purpose. |
 | 4. Auth | Unattended refresh for a full session | **Unknown.** One renewal is confirmed. | Manual sign-in; not suitable for 24/5 |
 | 5. Rate limits | A full session with no `429` | **Unknown.** None in 40 minutes. | Poll less often, still within N |
 | Terms of Service | Permission covers automated trading, other users' accounts and the community's callouts | **Met**, partly on the account holder's word. RelayDesk gave written permission to use its API. The account holder confirmed the three uses on Dec 29, but the message does not spell them out. | No-go for whatever it does not cover |
@@ -179,7 +196,7 @@ From the Phase 0 plan: if any of checks 1 to 3 fails, the new build is blocked o
 
 1. The Dec 30 listening test.
 2. A full REST session compared with the posted callouts. The listening test can't replace this.
-3. The owner's decision on exits: read them from text, or use only our own.
+3. A full worker session, for rate limits.
 
 ### Terms of Service
 
@@ -219,8 +236,8 @@ If it misses entries or exits, the socket is only a prompt to read REST early, a
 ## Closing this out
 
 1. Run the listening test and update 1.2, 1.4, 4.2 and 5.3.
-2. Get the owner's decision on exits, and a confirmed list of which signals belong to which Caller.
-3. Check whether "Sold X of Y" is a running total.
+2. Finish the signal grouping and have someone check it, including which feeds are test feeds.
+3. Get the owner's answer on how much a Caller's own trim sells.
 4. Run a full REST session (14:30 to 21:00) with a list of every posted callout and its time.
 5. Run the worker for a full session, including a forced disconnect.
 6. Make the verdict final.
