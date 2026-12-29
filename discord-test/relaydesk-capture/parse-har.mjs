@@ -2,8 +2,14 @@
 /**
  * Extract RelayDesk API + WebSocket traffic from a Chrome HAR export.
  *
- *   node parse-har.mjs /path/to/export.har
- *   node parse-har.mjs /path/to/export.har --out relaydesk-signals-summary.json
+ *   node parse-har.mjs out/bots-activity.har
+ *   node parse-har.mjs out/bots-activity.har --out out/relaydesk-signals-summary.json
+ *
+ * The HAR path comes first. The summary also goes to stdout when --out is set.
+ *
+ * Output is NOT redacted: the WebSocket auth message carries a live ID token.
+ * It is also paid-room content. Never commit it; keep it in out/ (gitignored).
+ * Capture steps: docs/research/har-capture-instructions.md
  */
 import { readFileSync, writeFileSync } from "node:fs";
 
