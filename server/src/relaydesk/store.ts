@@ -26,6 +26,13 @@ type Transaction = Parameters<Parameters<PostgresJsDatabase['transaction']>[0]>[
 
 type CallerRow = typeof callers.$inferInsert & { relaydeskCallerId: string };
 
+/**
+ * Two workers overlap during a deploy. Writing shared rows in the same order
+ * makes one wait for the other; in different orders they can deadlock.
+ */
+const inLockOrder = <Row>(rows: Iterable<Row>, keyOf: (row: Row) => string): Row[] =>
+  [...rows].sort((left, right) => (keyOf(left) < keyOf(right) ? -1 : 1));
+
 /** One row per Caller, from their latest event: a single upsert may not touch a row twice. */
 function latestCallerRows(events: readonly IngestEvent[]): CallerRow[] {
   const rows = new Map<string, CallerRow>();
@@ -35,7 +42,7 @@ function latestCallerRows(events: readonly IngestEvent[]): CallerRow[] {
     const known = rows.get(caller.relaydeskCallerId);
     if (!known || known.lastSeenAt < lastSeenAt) rows.set(caller.relaydeskCallerId, { ...caller, lastSeenAt });
   }
-  return [...rows.values()];
+  return inLockOrder(rows.values(), (row) => row.relaydeskCallerId);
 }
 
 /** Returns our id for each RelayDesk caller id. */
@@ -87,7 +94,7 @@ export class PostgresIngestStore implements IngestStore {
       const inserted = await tx
         .insert(ingestEvents)
         .values(
-          unseen.map(({ externalId, occurredAt, caller, callerLabel, raw }) => ({
+          inLockOrder(unseen, (event) => event.externalId).map(({ externalId, occurredAt, caller, callerLabel, raw }) => ({
             externalId,
             occurredAt,
             callerId: caller ? callerIds.get(caller.relaydeskCallerId) : null,
