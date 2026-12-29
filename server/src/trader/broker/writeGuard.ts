@@ -21,6 +21,7 @@ export function guardWrites(broker: Broker, mode: AccountExecutionMode): Broker 
   return {
     getAccount: () => broker.getAccount(),
     getMark: (instrument) => broker.getMark(instrument),
+    getBuyQuote: (instrument) => broker.getBuyQuote(instrument),
     confirmInstrument: (instrument) => broker.confirmInstrument(instrument),
     getPositions: (kind) => broker.getPositions(kind),
     getOrders: (orderId) => broker.getOrders(orderId),

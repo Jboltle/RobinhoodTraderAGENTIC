@@ -30,7 +30,9 @@ import {
   type ResolvedTradeSettings,
   type TradeSettings,
 } from '../../shared/types.js';
+import { unknownOrder } from '../db.js';
 import type {
+  ApprovalOutcome,
   AuthUser,
   Caller,
   CalloutFeedStatus,
@@ -177,6 +179,18 @@ export function createFakeDb(): FakeDb {
   /** Accounts with disconnected_at set: disconnected here, or found gone by a sync. */
   const disconnected = new Set<string>();
   const messages = new Map<string, FakeMessageRow>();
+  /** Newest first. */
+  const callerCallouts = (authorId: string, ticker: string, before: Date): Callout[] =>
+    [...messages.values()]
+      .filter(
+        (row) =>
+          row.authorId === authorId &&
+          row.disposition === 'callout' &&
+          row.parse?.ticker === ticker.toUpperCase() &&
+          Date.parse(row.sentAt) < before.getTime()
+      )
+      .sort((a, b) => b.sentAt.localeCompare(a.sentAt))
+      .flatMap((row) => (row.parse ? [row.parse] : []));
   const callers = new Map<string, Caller>();
   const recaps = new Map<string, StoredRecap>();
   const recapInsights = new Map<number, StoredRecapInsight>();
@@ -185,6 +199,22 @@ export function createFakeDb(): FakeDb {
   const allowedEmails = new Set<string>();
   /** Bearer token -> session; a null expiry never ends (addUser's tokens). */
   const sessions = new Map<string, { user: AuthUser; expiresAt: Date | null }>();
+
+  const moveApproval = (
+    accountId: string,
+    messageId: string,
+    from: (decision: Decision) => boolean,
+    { kind, code, reason, order, approvedAt }: ApprovalOutcome
+  ): boolean => {
+    const row = trades.find(
+      (r) => r.accountId === accountId && r.decision.messageId === messageId && from(r.decision)
+    );
+    if (row) {
+      row.decision = { ...row.decision, kind, code, reason, order };
+      row.approvedAt = approvedAt;
+    }
+    return row !== undefined;
+  };
 
   const record = <T>(method: string, scopeId: string, value: T): T => {
     calls.push({ method, scopeId });
@@ -358,23 +388,17 @@ export function createFakeDb(): FakeDb {
       record('recordDecision', accountId, undefined);
     },
     async resolvePendingApproval(accountId, messageId, outcome) {
-      const row = trades.find(
-        (r) =>
-          r.accountId === accountId &&
-          r.decision.messageId === messageId &&
-          r.decision.kind === 'pending_approval'
-      );
-      if (row) {
-        row.decision = {
-          ...row.decision,
-          kind: outcome.kind,
-          code: outcome.code,
-          reason: outcome.reason,
-          order: outcome.order,
-        };
-        row.approvedAt = outcome.approvedAt;
-      }
-      return record('resolvePendingApproval', accountId, row !== undefined);
+      const moved = moveApproval(accountId, messageId, (d) => d.kind === 'pending_approval', outcome);
+      return record('resolvePendingApproval', accountId, moved);
+    },
+    async claimPendingApproval(accountId, messageId, order, approvedAt) {
+      const claim = unknownOrder(order, approvedAt);
+      const moved = moveApproval(accountId, messageId, (d) => d.kind === 'pending_approval', claim);
+      return record('claimPendingApproval', accountId, moved);
+    },
+    async settleClaimedApproval(accountId, messageId, outcome) {
+      moveApproval(accountId, messageId, (d) => d.code === 'order_unknown', outcome);
+      record('settleClaimedApproval', accountId, undefined);
     },
     async updateOrder(accountId, messageId, order) {
       const row = trades.find((r) => r.accountId === accountId && r.decision.messageId === messageId);
@@ -471,6 +495,11 @@ export function createFakeDb(): FakeDb {
           })
         );
     },
+    async latestIngestAt() {
+      // The fake stores no captured_at; sentAt stands in for it.
+      const newest = [...messages.values()].map((row) => row.sentAt).sort().at(-1);
+      return newest === undefined ? null : new Date(newest);
+    },
     async setMessageDisposition(messageId, disposition, parse) {
       // Mirrors the real UPDATE, except a missing row is created so pipeline
       // tests can process bare envelopes and still assert the verdict.
@@ -550,18 +579,12 @@ export function createFakeDb(): FakeDb {
       );
     },
     async listCallerEntries(authorId, ticker, before, limit) {
-      return [...messages.values()]
-        .filter(
-          (row) =>
-            row.authorId === authorId &&
-            row.disposition === 'callout' &&
-            row.parse?.action === 'buy' &&
-            row.parse.ticker === ticker.toUpperCase() &&
-            Date.parse(row.sentAt) < before.getTime()
-        )
-        .sort((a, b) => b.sentAt.localeCompare(a.sentAt))
-        .slice(0, limit)
-        .flatMap((row) => (row.parse ? [row.parse] : []));
+      return callerCallouts(authorId, ticker, before)
+        .filter((callout) => callout.action === 'buy')
+        .slice(0, limit);
+    },
+    async listCallerCallouts(authorId, ticker, before, limit) {
+      return callerCallouts(authorId, ticker, before).slice(0, limit);
     },
     async getMessageParse(messageId) {
       const row = messages.get(messageId);

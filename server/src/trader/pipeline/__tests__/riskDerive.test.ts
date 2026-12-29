@@ -20,6 +20,7 @@ const SETTINGS: ResolvedTradeSettings = TradeSettingsSchema.parse({
   maxTradesPerDay: 3,
   cooldownSeconds: 60,
   regularHoursOnly: false,
+  buyUnpricedCallouts: true, // CALLOUT states no price
 });
 
 const CALLOUT: Callout = {

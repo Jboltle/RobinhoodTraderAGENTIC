@@ -13,6 +13,8 @@
     "start": "NODE_ENV=production node dist/index.js",
     "trader": "tsx src/trader/index.ts",
     "start:trader": "tsx src/trader/index.ts",
+    "relaydesk": "tsx src/relaydesk/index.ts",
+    "relaydesk:dry-run": "tsx src/relaydesk/index.ts --dry-run",
     "listener": "cd listener && uv run python -m listener",
     "connect": "tsx src/scripts/rhConnect.ts",
     "auth:reset": "tsx src/scripts/rhResetAuth.ts",

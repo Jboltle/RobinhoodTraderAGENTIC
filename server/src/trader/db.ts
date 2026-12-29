@@ -33,11 +33,12 @@
  *   allowed_emails      invite list: an email here gets its users row at first
  *                       sign-in
  */
-import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import postgres from 'postgres';
+import type postgres from 'postgres';
 import { config } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
+import { connectPostgres } from '../shared/postgres.js';
 import {
   TERMINAL_ORDER_STATES,
   SettingsSaveSchema,
@@ -179,13 +180,27 @@ export interface StoredRecapInsight {
 
 /** The state a pending-approval row moves to once the user acts on it. */
 export interface ApprovalOutcome {
-  readonly kind: Extract<Decision['kind'], 'submitted' | 'execution_failed' | 'rejected'>;
+  readonly kind: Extract<
+    Decision['kind'],
+    'submitted' | 'execution_failed' | 'rejected' | 'risk_rejected'
+  >;
   readonly code: Decision['code'];
   readonly reason: string;
   /** The submitted order for 'submitted'; the unchanged sized order otherwise. */
   readonly order: Decision['order'];
   readonly approvedAt: string;
 }
+
+/** What a claimed trade says until the broker's answer is saved. */
+export const unknownOrder = (order: SubmittedOrder, approvedAt: string): ApprovalOutcome => ({
+  kind: 'execution_failed',
+  code: 'order_unknown',
+  reason:
+    'Approved, but the broker\'s answer was not saved. The order may have been placed: check your broker account ' +
+    'before placing it again. If it was placed, manage it there: the trader may not sell it when the Caller does.',
+  order,
+  approvedAt,
+});
 
 /** A user identified by a live session token. */
 export interface AuthUser {
@@ -261,15 +276,24 @@ export interface TraderDb {
   /**
    * Move a pending-approval row to its post-approval state, in place.
    *
-   * Scoped to `kind = 'pending_approval'` so it doubles as a compare-and-set:
-   * returns false when the row is already gone or already resolved, which is
-   * what stops a double-click from submitting the same order twice.
+   * For outcomes that send nothing. Scoped to `kind = 'pending_approval'` so it
+   * doubles as a compare-and-set: false when the row is already gone, claimed
+   * or resolved.
    */
   resolvePendingApproval(
     accountId: string,
     messageId: string,
     outcome: ApprovalOutcome
   ): Promise<boolean>;
+  /**
+   * Take a pending trade before `order` goes to the broker. Only one caller
+   * gets true, across every trader process; the others must send nothing.
+   * The row says order_unknown until settleClaimedApproval, so a crash in
+   * between leaves it telling the truth and out of reach of another approve.
+   */
+  claimPendingApproval(accountId: string, messageId: string, order: SubmittedOrder, approvedAt: string): Promise<boolean>;
+  /** Record what the broker answered for a claimed trade. */
+  settleClaimedApproval(accountId: string, messageId: string, outcome: ApprovalOutcome): Promise<void>;
   /** Decisions for the given callouts, keyed by message id. */
   decisionsByMessageId(accountId: string, messageIds: readonly string[]): Promise<Map<string, Decision>>;
   /**
@@ -310,6 +334,8 @@ export interface TraderDb {
 
   /** The poller's work queue: unjudged rows, oldest first. */
   listUnprocessedMessages(limit: number): Promise<PendingMessage[]>;
+  /** When the newest ingested row was stored; null when there is none. Feeds the stale-ingest alert. */
+  latestIngestAt(): Promise<Date | null>;
   /** Record the pipeline's verdict on a message. `parse` only for 'callout'. */
   setMessageDisposition(
     messageId: string,
@@ -342,6 +368,8 @@ export interface TraderDb {
    * the entries a ticker-only exit ("out of NBIS") can be closing.
    */
   listCallerEntries(authorId: string, ticker: string, before: Date, limit: number): Promise<Callout[]>;
+  /** The Caller's buy and sell callouts in `ticker` sent before `before`, newest first. */
+  listCallerCallouts(authorId: string, ticker: string, before: Date, limit: number): Promise<Callout[]>;
   /** The stored callout for one message, with its author; null unless it was judged a callout. */
   getMessageParse(messageId: string): Promise<CalloutCard | null>;
 
@@ -428,24 +456,9 @@ const MESSAGES_CHANNEL = 'messages_captured';
 /** How long the startup probe gets to come back before notifications are written off. */
 const LISTEN_PROBE_TIMEOUT_MS = 5000;
 
-function connect(options: { max?: number } = {}): postgres.Sql {
-  const { hostname } = new URL(config.supabaseDbUrl);
-  const plaintext =
-    /^(localhost|127\.0\.0\.1|host\.docker\.internal)$/i.test(hostname) ||
-    hostname.endsWith('.railway.internal');
-  return postgres(config.supabaseDbUrl, {
-    prepare: false,
-    ssl: plaintext ? false : 'require',
-    // Pooler startups can omit public; unqualified "accounts" then
-    // fails as relation-not-exist and Drizzle reports only the SQL.
-    connection: { options: '-c search_path=public' },
-    ...options,
-  });
-}
-
 /** Apply the additive schema changes in db/startupSchema.ts, on a short-lived connection. */
 export async function ensureTraderSchema(): Promise<void> {
-  const client = connect({ max: 1 });
+  const client = connectPostgres({ max: 1 });
   try {
     await applyStartupSchema(client);
   } finally {
@@ -461,7 +474,7 @@ export function createTraderDb(): TraderDb {
   // TLS stays off for local Postgres, which has none, and on Railway's private
   // network, which WireGuard already encrypts. (The Bun-era leak that first
   // forced this is in docs/reports/2026-10-20-bun-tls-upgrade-leak.md.)
-  const client = connect();
+  const client = connectPostgres();
   return new DrizzleTraderDb(drizzle(client), client);
 }
 
@@ -592,6 +605,28 @@ class DrizzleTraderDb implements TraderDb {
     messageId: string,
     outcome: ApprovalOutcome
   ): Promise<boolean> {
+    return this.moveApproval(accountId, messageId, eq(trades.kind, 'pending_approval'), outcome);
+  }
+
+  async claimPendingApproval(
+    accountId: string,
+    messageId: string,
+    order: SubmittedOrder,
+    approvedAt: string
+  ): Promise<boolean> {
+    return this.resolvePendingApproval(accountId, messageId, unknownOrder(order, approvedAt));
+  }
+
+  async settleClaimedApproval(accountId: string, messageId: string, outcome: ApprovalOutcome): Promise<void> {
+    await this.moveApproval(accountId, messageId, eq(trades.code, 'order_unknown'), outcome);
+  }
+
+  private async moveApproval(
+    accountId: string,
+    messageId: string,
+    from: SQL,
+    outcome: ApprovalOutcome
+  ): Promise<boolean> {
     const updated = await this.db
       .update(trades)
       .set({
@@ -605,7 +640,7 @@ class DrizzleTraderDb implements TraderDb {
         and(
           eq(trades.accountId, accountId),
           eq(trades.messageId, messageId),
-          eq(trades.kind, 'pending_approval')
+          from
         )
       )
       .returning({ messageId: trades.messageId });
@@ -772,6 +807,16 @@ class DrizzleTraderDb implements TraderDb {
     return rows.map(toPendingMessage);
   }
 
+  async latestIngestAt(): Promise<Date | null> {
+    // Ordered by sent_at because it is indexed and captured_at is not.
+    const [row] = await this.db
+      .select({ capturedAt: messages.capturedAt })
+      .from(messages)
+      .orderBy(desc(messages.sentAt))
+      .limit(1);
+    return row?.capturedAt ?? null;
+  }
+
   async setMessageDisposition(
     messageId: string,
     disposition: MessageDisposition,
@@ -864,6 +909,25 @@ class DrizzleTraderDb implements TraderDb {
     before: Date,
     limit: number
   ): Promise<Callout[]> {
+    return this.callerCallouts(authorId, ticker, before, limit, sql`${messages.parse}->>'action' = 'buy'`);
+  }
+
+  async listCallerCallouts(
+    authorId: string,
+    ticker: string,
+    before: Date,
+    limit: number
+  ): Promise<Callout[]> {
+    return this.callerCallouts(authorId, ticker, before, limit);
+  }
+
+  private async callerCallouts(
+    authorId: string,
+    ticker: string,
+    before: Date,
+    limit: number,
+    only?: SQL
+  ): Promise<Callout[]> {
     // ponytail: filters parse jsonb without an index, fine at a few thousand
     // rows. Upgrade path: an index on (author_id, sent_at).
     const rows = await this.db
@@ -874,7 +938,7 @@ class DrizzleTraderDb implements TraderDb {
           eq(messages.authorId, authorId),
           eq(messages.disposition, 'callout'),
           lt(messages.sentAt, before),
-          sql`${messages.parse}->>'action' = 'buy'`,
+          only,
           sql`${messages.parse}->>'ticker' = ${ticker.toUpperCase()}`
         )
       )
@@ -1439,6 +1503,8 @@ function toSettings(row: AccountRecord): ResolvedTradeSettings {
     minConfidence: row.minConfidence,
     regularHoursOnly: row.regularHoursOnly,
     allowLottoTrades: row.allowLottoTrades,
+    buyUnpricedCallouts: row.buyUnpricedCallouts,
+    slippagePct: row.slippagePct,
     followedCallerIds: row.followedCallerIds,
     maxLossPct: row.maxLossPct,
     maxLossUsd: row.maxLossUsd,

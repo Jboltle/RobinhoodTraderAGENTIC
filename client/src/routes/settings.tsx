@@ -192,6 +192,9 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   )
 }
 
+/** Mirrors MAX_SLIPPAGE_PCT in server/src/shared/types.ts, which enforces it. */
+const MAX_SLIPPAGE_PCT = 10
+
 function SettingsForm({
   account,
   initial,
@@ -273,15 +276,43 @@ function SettingsForm({
         />
       </FormSection>
 
+      <FormSection title="Callouts with no price">
+        <p className="-mt-2 text-xs leading-relaxed text-ink-400">
+          Some callouts say what to buy but not at what price. Skip them, or buy
+          at the live price. Slippage is how far above the live price you will
+          pay. It applies only to buys with no stated price: a callout that
+          states one is bought at that price or better. With no live price,
+          nothing is bought.
+        </p>
+        <SelectField
+          label="When a callout states no price"
+          value={form.buyUnpricedCallouts === undefined ? undefined : String(form.buyUnpricedCallouts)}
+          options={['false', 'true']}
+          labels={{ false: 'Skip it', true: 'Buy at the live price' }}
+          placeholder="default: skip it"
+          onChange={(v) => set('buyUnpricedCallouts', v === undefined ? undefined : v === 'true')}
+        />
+        <NumberField
+          label="Slippage (%), for buys with no stated price"
+          value={form.slippagePct}
+          onChange={(v) => set('slippagePct', v)}
+          placeholder="default: 5"
+          min={0}
+          max={MAX_SLIPPAGE_PCT}
+          step={0.25}
+        />
+      </FormSection>
+
       <FormSection title="Position sizing">
         <p className="-mt-2 text-xs leading-relaxed text-ink-400">
           Each number below is a slice of your buying power. A stock callout
           that says <em>medium size</em> deploys{' '}
           {Math.min(form.equityMediumPct ?? 0, form.equityFullPct ?? 0)}% of it.
           A callout with no size word uses Medium for stock and Small for
-          options; one the Caller labels a lotto uses Lotto. Full is the
-          ceiling nothing gets past: a callout asking for $5,000 is trimmed to
-          it, and so is a Small, Medium or Lotto you set above it.
+          options; one the Caller labels a lotto uses Lotto. A share count,
+          contract count or dollar amount the Caller states on a buy is
+          ignored. Full is the ceiling: a Small, Medium or Lotto you set above
+          it is trimmed to it.
         </p>
 
         <SizingPreview form={form} accountLabel={account?.label ?? UNNAMED_ACCOUNT} />
@@ -823,7 +854,6 @@ function TrimTargets({
             placeholder=""
             min={1}
             max={1000}
-            step={5}
           />
           <NumberField
             label="Portion of the lot (%)"
@@ -832,7 +862,6 @@ function TrimTargets({
             placeholder=""
             min={1}
             max={100}
-            step={5}
           />
         </div>
       ))}

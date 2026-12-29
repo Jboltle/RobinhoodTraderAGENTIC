@@ -38,8 +38,10 @@ import type { ApprovalOutcome, AuthUser, StoredCallout, TraderDb, UnusableAccoun
 import type { TraderEvents } from './events.js';
 import { stillHeld, type OpenOptionLot } from './lots.js';
 import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
-import { submitOrder } from './pipeline/execute.js';
-import { summarize } from './pipeline/summarize.js';
+import { CapitalConstraintError, sharesHeld, submitOrder, tradeFailure } from './pipeline/execute.js';
+import { summarize, summarizeApprovalChanges } from './pipeline/summarize.js';
+import { UNPRICED_BUYS_OFF } from './pipeline/riskFilter.js';
+import { needsFreshQuote, requoteHeldBuy } from './pipeline/unpricedBuy.js';
 import {
   DEFAULT_RECAP_WINDOW_DAYS,
   RECAP_WINDOW_DAYS_CHOICES,
@@ -58,6 +60,10 @@ const log = createLogger('trader:server');
 
 const DEFAULT_DECISIONS_LIMIT = 50;
 const DEFAULT_CALLOUTS_LIMIT = 100;
+const ALREADY_HANDLED = 'that trade was already approved or rejected; reload to see what happened to it';
+/** Tells the dashboard that nothing was sent and the trade can be approved again. */
+const STILL_PENDING_CODE = 'still_pending';
+const APPROVE_AGAIN = 'The trade is still waiting: approve it again to retry.';
 /**
  * How far back the performance view looks for the order that opened a
  * position. Deeper than the feed page: a position held for weeks still needs
@@ -403,6 +409,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   // Approving submits exactly the quantity that was sized when the callout
   // arrived: the risk rules already ran then, and re-running them here would
   // mean a trade the user explicitly said yes to could still silently vanish.
+  // The exception is a buy whose callout stated no price: its limit came from a
+  // quote that is old by now, so approveUnpricedBuy quotes and caps it again.
   // The trade-off is that approving a backlog can outrun maxTradesPerDay or
   // reach past the closing bell.
 
@@ -435,48 +443,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return reply.status(409).send({ error: notConnectedError(deps, account) });
     }
 
-    const approvedAt = new Date().toISOString();
-    const toSubmit = await parkedOrderStillHeld(deps, account.id, pending.order);
-    if (toSubmit === null) {
-      return reply.send(
-        await applyApproval(deps, account.id, messageId, pending, {
-          kind: 'rejected',
-          code: null,
-          reason: 'Nothing left to sell: these contracts were already closed. No order submitted.',
-          order: pending.order,
-          approvedAt,
-        })
-      );
-    }
-    let outcome: ApprovalOutcome;
-    try {
-      if (toSubmit.assetType === 'option' && toSubmit.side === 'sell') {
-        await cancelStops(deps.db, account.id, broker, toSubmit.symbol, toSubmit.option);
-      }
-      const placed = await submitOrder(toSubmit, broker);
-      const order = {
-        ...toSubmit,
-        orderId: placed.orderId,
-        status: placed.status ?? 'submitted',
-      };
-      outcome = {
-        kind: 'submitted',
-        code: null,
-        reason: `Approved — ${summarize(order, null)}`,
-        order,
-        approvedAt,
-      };
-    } catch (err) {
-      outcome = {
-        kind: 'execution_failed',
-        code: 'execution_error',
-        reason: (err as Error).message,
-        order: pending.order,
-        approvedAt,
-      };
-    }
-
-    return reply.send(await applyApproval(deps, account.id, messageId, pending, outcome));
+    const result = needsFreshQuote(pending.order)
+      ? await approveUnpricedBuy(deps, account.id, pending, pending.order, broker)
+      : await approveAsHeld(deps, account.id, pending, pending.order, broker);
+    if (result === null) return reply.status(409).send({ error: ALREADY_HANDLED });
+    return 'stillPending' in result
+      ? reply.status(409).send({ error: result.stillPending, code: STILL_PENDING_CODE })
+      : reply.send(result);
   });
 
   fastify.post('/api/trades/:messageId/reject', async (request, reply) => {
@@ -488,15 +461,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return reply.status(404).send({ error: 'no trade awaiting approval for that callout' });
     }
 
-    return reply.send(
-      await applyApproval(deps, account.id, messageId, pending, {
-        kind: 'rejected',
-        code: null,
-        reason: 'Rejected — no order submitted.',
-        order: pending.order,
-        approvedAt: new Date().toISOString(),
-      })
-    );
+    const rejected = await closeWithoutSending(deps, account.id, pending, {
+      kind: 'rejected',
+      code: null,
+      reason: 'Rejected — no order submitted.',
+      order: pending.order,
+      approvedAt: new Date().toISOString(),
+    });
+    return rejected === null ? reply.status(409).send({ error: ALREADY_HANDLED }) : reply.send(rejected);
   });
 
   // The Caller roster for the settings Following picker. Shared rows, same
@@ -886,44 +858,181 @@ async function findPendingApproval(
 }
 
 /**
- * A parked sell does not hold its contracts back, so Max Loss or another exit
- * may have closed some while it waited. Cut it to what its lots still hold;
- * null when nothing is left. Any other order is submitted as parked.
+ * A parked sell does not hold its position back, so Max Loss or another exit
+ * may have closed some while it waited. Cut it to what its lots still hold, or
+ * for stock, which has no lots, to the shares the broker still holds; null
+ * when nothing is left. Any other order is submitted as parked.
  */
 async function parkedOrderStillHeld(
   deps: ServerDeps,
   accountId: string,
-  order: SubmittedOrder
+  order: SubmittedOrder,
+  broker: Broker
 ): Promise<SubmittedOrder | null> {
+  if (order.side === 'sell' && order.assetType === 'equity') {
+    const shares = Math.min(order.quantity, await sharesHeld(broker, order.symbol));
+    return shares < 1 ? null : { ...order, quantity: shares };
+  }
   if (order.side !== 'sell' || !order.lots || order.lots.length === 0) return order;
   const lots = stillHeld(order.lots, await deps.db.listOpenOptionLots(accountId));
   const quantity = lots.reduce((sum, link) => sum + link.quantity, 0);
   return quantity < 1 ? null : { ...order, quantity, lots };
 }
 
-/**
- * Commit an approval outcome to the pending row and push it to the dashboard.
- *
- * The write is a compare-and-set on `kind = 'pending_approval'`, so two clicks
- * racing each other cannot both win. The loser still gets the decision back
- * rather than an error: the trade did get approved, just not by that request.
- */
-async function applyApproval(
+/** Null when the trade was already approved or rejected by the time this got to it. */
+type ApprovalResult = { readonly decision: Decision } | null;
+
+/** Approve a held trade as it was sized. A sell is first cut to what its lots still hold. */
+async function approveAsHeld(
   deps: ServerDeps,
   accountId: string,
-  messageId: string,
+  pending: Decision,
+  held: SubmittedOrder,
+  broker: Broker
+): Promise<ApprovalResult | { readonly stillPending: string }> {
+  let order: SubmittedOrder | null;
+  try {
+    order = await parkedOrderStillHeld(deps, accountId, held, broker);
+  } catch (err) {
+    return { stillPending: `${errorText(err)}. ${APPROVE_AGAIN}` };
+  }
+  if (order === null) {
+    return closeWithoutSending(deps, accountId, pending, {
+      kind: 'rejected',
+      code: null,
+      reason: 'Nothing left to sell: this position was already closed. No order submitted.',
+      order: held,
+      approvedAt: new Date().toISOString(),
+    });
+  }
+  return claimAndSubmit(deps, accountId, pending, held, order, broker);
+}
+
+/**
+ * Approve a held buy whose callout stated no price: quote it again, apply the
+ * account's slippage and caps as they are now, and record a reason when it can
+ * no longer be bought, or when the account has stopped buying these.
+ * With no quote nothing is sent and the row stays pending, to approve again.
+ */
+async function approveUnpricedBuy(
+  deps: ServerDeps,
+  accountId: string,
+  pending: Decision,
+  held: SubmittedOrder,
+  broker: Broker
+): Promise<ApprovalResult | { readonly stillPending: string }> {
+  const approvedAt = new Date().toISOString();
+
+  // Nothing has been claimed or sent here, so whatever goes wrong leaves the
+  // trade waiting, unless the user's own money or settings refuse it.
+  let requoted: SubmittedOrder;
+  try {
+    const settings = await deps.db.getSettings(accountId);
+    if (!settings.buyUnpricedCallouts) {
+      return await closeWithoutSending(deps, accountId, pending, {
+        kind: 'risk_rejected',
+        ...UNPRICED_BUYS_OFF,
+        order: held,
+        approvedAt,
+      });
+    }
+    requoted = await requoteHeldBuy(held, settings, broker);
+  } catch (err) {
+    if (err instanceof CapitalConstraintError) {
+      return closeWithoutSending(deps, accountId, pending, {
+        ...tradeFailure(err),
+        reason: err.message,
+        order: held,
+        approvedAt,
+      });
+    }
+    return { stillPending: `${errorText(err)}. ${APPROVE_AGAIN}` };
+  }
+  return claimAndSubmit(deps, accountId, pending, held, requoted, broker);
+}
+
+/**
+ * The only way an approved order reaches the broker. The claim comes first, so
+ * of any number of approves, in any number of processes, one sends the order.
+ * From the claim on, a failure ends the trade: the broker may have the order,
+ * and approving it again could buy twice.
+ */
+async function claimAndSubmit(
+  deps: ServerDeps,
+  accountId: string,
+  pending: Decision,
+  held: SubmittedOrder,
+  toSubmit: SubmittedOrder,
+  broker: Broker
+): Promise<ApprovalResult> {
+  const { messageId } = pending;
+  const approvedAt = new Date().toISOString();
+  if (!(await deps.db.claimPendingApproval(accountId, messageId, toSubmit, approvedAt))) return null;
+
+  const outcome = await submitClaimed(deps, accountId, held, toSubmit, broker, approvedAt);
+  try {
+    await deps.db.settleClaimedApproval(accountId, messageId, outcome);
+  } catch (err) {
+    log.error('approved trade could not be saved; its row says the order state is unknown', {
+      accountId,
+      messageId,
+      outcome: outcome.kind,
+      orderId: outcome.order?.orderId,
+    });
+    throw err;
+  }
+  return announce(deps, accountId, pending, outcome);
+}
+
+async function submitClaimed(
+  deps: ServerDeps,
+  accountId: string,
+  held: SubmittedOrder,
+  toSubmit: SubmittedOrder,
+  broker: Broker,
+  approvedAt: string
+): Promise<ApprovalOutcome> {
+  try {
+    if (toSubmit.assetType === 'option' && toSubmit.side === 'sell') {
+      await cancelStops(deps.db, accountId, broker, toSubmit.symbol, toSubmit.option);
+    }
+    const placed = await submitOrder(toSubmit, broker);
+    const order = { ...toSubmit, orderId: placed.orderId, status: placed.status ?? 'submitted' };
+    const changes = toSubmit.limitFromQuote ? summarizeApprovalChanges(held, order) : '';
+    return {
+      kind: 'submitted',
+      code: null,
+      reason: `Approved — ${summarize(order, null)}${changes}`,
+      order,
+      approvedAt,
+    };
+  } catch (err) {
+    return { ...tradeFailure(err), reason: errorText(err), order: held, approvedAt };
+  }
+}
+
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Close a pending trade that sends no order. Null when it is no longer pending. */
+async function closeWithoutSending(
+  deps: ServerDeps,
+  accountId: string,
   pending: Decision,
   outcome: ApprovalOutcome
-): Promise<{ decision: Decision }> {
-  const applied = await deps.db.resolvePendingApproval(accountId, messageId, outcome);
-  const decision: Decision = {
-    ...pending,
-    kind: outcome.kind,
-    code: outcome.code,
-    reason: outcome.reason,
-    order: outcome.order,
-  };
-  if (applied) deps.events.emitDecision(accountId, decision);
+): Promise<ApprovalResult> {
+  const closed = await deps.db.resolvePendingApproval(accountId, pending.messageId, outcome);
+  return closed ? announce(deps, accountId, pending, outcome) : null;
+}
+
+/** Push a saved outcome to the dashboard. */
+function announce(
+  deps: ServerDeps,
+  accountId: string,
+  pending: Decision,
+  { kind, code, reason, order }: ApprovalOutcome
+): { readonly decision: Decision } {
+  const decision: Decision = { ...pending, kind, code, reason, order };
+  deps.events.emitDecision(accountId, decision);
   return { decision };
 }
 

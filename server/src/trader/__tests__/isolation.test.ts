@@ -12,10 +12,10 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Callout, CalloutParser, Decision, TradeSettings } from '../../shared/types.js';
+import type { Callout, CalloutParser, Decision, DiscordEnvelope, TradeSettings } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { createQuoteSource } from '../broker/quotes.js';
-import { createMcpRegistry } from '../broker/registry.js';
+import { createMcpRegistry, type McpRegistry } from '../broker/registry.js';
 import type { AccountRow, BrokerAdapter } from '../broker/types.js';
 import type { StoredCallout } from '../db.js';
 import { TraderEvents } from '../events.js';
@@ -404,6 +404,7 @@ describe('two accounts of one user', () => {
   let fakes: Map<string, FakeBroker>;
   let opened: Array<{ adapter: string; accountId: string }>;
   let processor: MessageProcessor;
+  let brokers: McpRegistry;
 
   /** Each account already holds what its own entry bought; only a sell reads positions. */
   const brokerHolding = (contracts: number): FakeBroker =>
@@ -438,7 +439,7 @@ describe('two accounts of one user', () => {
         return { session: READY_SESSION, broker: fakes.get(account.id)! };
       },
     });
-    const brokers = createMcpRegistry([adapter('robinhood', true), adapter('alpaca', true)], 'immediate');
+    brokers = createMcpRegistry([adapter('robinhood', true), adapter('alpaca', true)], 'immediate');
 
     const parser: CalloutParser = {
       parse: vi.fn(async (envelope) =>
@@ -493,6 +494,38 @@ describe('two accounts of one user', () => {
     expect(opened).toHaveLength(2);
     // Nothing was read or written under the owner's user id.
     expect(db.calls.map((call) => call.scopeId)).not.toContain(OWNER.id);
+  });
+
+  it('each buys or skips a callout with no price by its own setting, at its own slippage', async () => {
+    const quoted = { optionMark: ENTRY_PREMIUM, equityMark: 710 };
+    fakes.set(ROBINHOOD.id, makeFakeBroker(quoted));
+    fakes.set(PAPER.id, makeFakeBroker(quoted));
+    const unpriced = (messageId: string): DiscordEnvelope => ({ ...ENTRY_ENVELOPE, messageId });
+    const parser: CalloutParser = {
+      parse: vi.fn(async () => ({ ...ENTRY_CALLOUT, orderType: 'market' as const, limitPrice: null })),
+    };
+    const unpricedProcessor = createMessageProcessor({
+      parser,
+      db,
+      events,
+      brokers,
+      quotes: createQuoteSource({ db, brokers }),
+      executionMode: 'immediate',
+    });
+    const limits = (accountId: string) =>
+      placedOrders(fakes.get(accountId)!, 'option').map((order) => order.limitPrice);
+
+    db.seedSettings(ROBINHOOD.id, { ...TRADING, buyUnpricedCallouts: true, slippagePct: 10 });
+    db.seedSettings(PAPER.id, { ...TRADING });
+    await unpricedProcessor.process(unpriced('unpriced-1'));
+    expect(limits(ROBINHOOD.id)).toEqual([1.1]);
+    expect(limits(PAPER.id)).toEqual([]);
+    expect(await decisionFor(PAPER.id, 'unpriced-1')).toMatchObject({ kind: 'risk_rejected', code: 'no_stated_price' });
+
+    db.seedSettings(PAPER.id, { ...TRADING, buyUnpricedCallouts: true, slippagePct: 2 });
+    await unpricedProcessor.process(unpriced('unpriced-2'));
+    expect(limits(ROBINHOOD.id)).toEqual([1.1, 1.1]);
+    expect(limits(PAPER.id)).toEqual([1.02]);
   });
 
   it('a trim sells only that account\'s own lot', async () => {

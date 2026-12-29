@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { AccountGate } from './AccountGate'
@@ -224,4 +224,46 @@ test("the new account's screen never renders over what the previous account cach
   expect(rendersForPaper.length).toBeGreaterThan(0)
   for (const screen of rendersForPaper) expect(screen.decisions).toEqual([])
   expect(utils.queryByRole('button', { name: 'Approve' })).toBeNull()
+})
+
+test('two clicks before the page redraws send one request', async () => {
+  const { queryClient, ...utils } = renderGate()
+  await utils.findByLabelText('account screen')
+  act(() => queryClient.setQueryData(['decisions'], [pendingOn(ROBINHOOD)]))
+  const approve = await utils.findByRole('button', { name: 'Approve' })
+  const reject = utils.getByRole('button', { name: 'Reject' })
+
+  act(() => {
+    approve.click()
+    approve.click()
+    reject.click()
+  })
+
+  await waitFor(() => expect(pathsSent()).toContain('/api/trades/callout-1/approve'))
+  expect(pathsSent().filter((path) => path.startsWith('/api/trades/'))).toEqual(['/api/trades/callout-1/approve'])
+})
+
+test('an order whose state is unknown says to check the broker, and offers no Approve', () => {
+  const unknown: Decision = { ...pendingOn(ROBINHOOD), kind: 'execution_failed', code: 'order_unknown', reason: 'why' }
+  const utils = render(<Outcome decision={unknown} />)
+
+  expect(utils.container.textContent).toMatch(/order state unknown.*check your broker/i)
+  expect(utils.queryByRole('button')).toBeNull()
+})
+
+test('an approve that sent nothing says why and can be clicked again; any other error cannot', async () => {
+  const noQuote = 'XYZ 100C 2030-03-15: the broker has no quote for it. Approve it again to retry.'
+  approveAnswer = () => Response.json({ error: noQuote, code: 'still_pending' }, { status: 409 })
+  const { queryClient, ...utils } = renderGate()
+  await utils.findByLabelText('account screen')
+  act(() => queryClient.setQueryData(['decisions'], [pendingOn(ROBINHOOD)]))
+
+  fireEvent.click(await utils.findByRole('button', { name: 'Approve' }))
+  expect((await utils.findByRole('alert')).textContent).toBe(noQuote)
+
+  approveAnswer = () => Response.json({ error: 'gateway timeout' }, { status: 504 })
+  fireEvent.click(utils.getByRole('button', { name: 'Approve' }))
+  await utils.findByText('gateway timeout')
+  expect(utils.queryByRole('button', { name: 'Approve' })).toBeNull()
+  expect(pathsSent().filter((path) => path.endsWith('/approve'))).toHaveLength(2)
 })

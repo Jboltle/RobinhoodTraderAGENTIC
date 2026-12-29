@@ -52,6 +52,8 @@ const SETTINGS: TradeSettings = {
   minConfidence: 0.5,
   regularHoursOnly: true,
   allowLottoTrades: false,
+  buyUnpricedCallouts: false,
+  slippagePct: 5,
   followedCallerIds: null,
   maxLossPct: null,
   maxLossUsd: null,
@@ -191,6 +193,20 @@ test('a disconnected Alpaca account offers the choice', async () => {
   expect(api.connectBroker).not.toHaveBeenCalled()
 })
 
+test('the default trim targets can be saved, and so can any whole percentage', async () => {
+  const trimLevels = [25, 50, 75, 100].map((gainPct) => ({ gainPct, portionPct: 25 }))
+  api.fetchSettings.mockResolvedValue({ ...SETTINGS, trimLevels })
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  const form = utils.getByRole('button', { name: 'Save settings' }).closest('form')!
+  const gain = utils.getByLabelText('Target 1 gain (%)') as HTMLInputElement
+  expect(gain.value).toBe('25')
+
+  expect(form.checkValidity()).toBe(true)
+
+  fireEvent.change(gain, { target: { value: '26' } })
+  expect(form.checkValidity()).toBe(true)
+})
+
 test('the same account, for a sign-in that may not add Alpaca paper: said, with nothing to press', async () => {
   const utils = await renderSettings({ canConnectAlpacaPaper: false, paper: DISCONNECTED })
   expect(utils.card.textContent).toContain('Not connected')
@@ -241,4 +257,21 @@ test('an edit to Following here is applied to the list as it is when saving', as
   fireEvent.click(utils.getByRole('button', { name: 'Save settings' }))
   await utils.findByText('Saved.')
   expect(sentBody().followedCallerIds).toEqual(['bishop'])
+})
+
+test('callouts with no stated price are skipped until turned on, and slippage says which buys it is for', async () => {
+  const sentBody = stubSave()
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  const whenUnpriced = utils.getByLabelText('When a callout states no price') as HTMLSelectElement
+  const slippage = utils.getByLabelText('Slippage (%), for buys with no stated price') as HTMLInputElement
+  expect(whenUnpriced.selectedOptions[0]!.textContent).toBe('Skip it')
+  expect(slippage).toMatchObject({ value: '5', min: '0', max: '10' })
+  expect(slippage.closest('section')!.textContent).toContain('It applies only to buys with no stated price')
+
+  fireEvent.change(whenUnpriced, { target: { value: 'true' } })
+  fireEvent.change(slippage, { target: { value: '2.5' } })
+  fireEvent.click(utils.getByRole('button', { name: 'Save settings' }))
+
+  await utils.findByText('Saved.')
+  expect(sentBody()).toMatchObject({ buyUnpricedCallouts: true, slippagePct: 2.5 })
 })
