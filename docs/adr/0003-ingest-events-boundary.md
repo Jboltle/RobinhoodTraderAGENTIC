@@ -1,10 +1,12 @@
 # `ingest_events` as the ingest boundary for RelayDesk
 
 Status: proposed. On Dec 29, 2026 the owner decided that the RelayDesk version
-is built in a new private repo, and this ADR applies there. The trader in this
-repo is not changing: [ADR-0001](0001-database-as-integration-boundary.md) and
-[ADR-0002](0002-jev-decides-the-action.md) still govern it. "Today" below means
-this repo's trader, which the new one is ported from.
+is built in a new private repo, `callout-trader`, and this ADR applies there.
+The current trader, in `RobinhoodTraderAGENTIC`, is not changing:
+[ADR-0001](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/main/docs/adr/0001-database-as-integration-boundary.md)
+and [ADR-0002](https://github.com/Jboltle/RobinhoodTraderAGENTIC/blob/main/docs/adr/0002-jev-decides-the-action.md)
+still govern it. "Today" below means that trader, whose code the new one starts
+from.
 
 The Discord user token behind the Listener was invalidated, so nothing writes
 `messages` any more. The same room's callouts still reach us through
@@ -14,8 +16,12 @@ We keep ADR-0001's rule, that the database is the entire interface between
 capture and trading, and replace the table it runs through. A RelayDesk worker
 stores what it reads in `ingest_events` and never judges or trades. The trader
 judges each event once, in `ingest_verdicts`, then works through it one account
-at a time. The new repo starts from an empty database with no `messages` table,
-no Listener and no history copied over.
+at a time. `callout-trader` starts from an empty database with no `messages`
+table, no Listener and no history copied over.
+
+**An account here is one connected broker account, not a login.** A login with
+two brokers has two accounts. Each has its own Following and its own full set of
+rules, and what one bought never sells on the other.
 
 The full behavior is in the ingest spec,
 [#18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18). The schema is
@@ -28,6 +34,7 @@ payload's fields in
 | --- | --- | --- |
 | `ingest_events` | Worker, insert only | `external_id` (unique), `occurred_at`, `caller_id`, a caller label, `raw` |
 | `callers` | Worker | One row per Caller under our own id, with RelayDesk's `signalId` beside it |
+| `ingest_gaps` (new, not in #23 yet) | Worker | Start, end and reason of a stretch it could not read |
 | `ingest_verdicts` | A trigger opens it with the event; then the trader | The claim, `disposition`, `code`, `reason`, `parse` (a Callout), `processed_at` |
 | Account work (new, not in #23 yet) | Trader | One row per account per event: state, attempts, last error |
 | `trades`, `exit_lots` | Trader | One decision per account per event, and the purchases each sell closes |
@@ -38,10 +45,19 @@ payload's fields in
   `GET /api/activity` every 30 seconds. A WebSocket frame only makes it read
   sooner and is never stored, so there is one id per event: the activity
   item's `id`, inserted with `ON CONFLICT (external_id) DO NOTHING`.
+- **After an outage the worker reads back to the last stored event**, however
+  long ago that was. Only the very first run is limited to 24 hours. A stretch
+  it cannot read is saved as a gap, before the events that came after it, so a
+  crash cannot hide it. A gap alerts the operator, and accounts that copy exits
+  and hold a copied position are told that calls were not seen.
+- **The worker wakes the trader with `pg_notify`**, in the same transaction as
+  the rows. The rows are the queue and the trader also polls, so a lost
+  notification costs only time.
 - **Every event type is stored**, readable or not. Whether it is tradeable is
   the trader's decision. An item without an id is logged and not stored.
 - **`occurred_at` is RelayDesk's time, never ours.** If it is unreadable it
-  stays null and the event is judged `failed`, because its age is unknown.
+  stays null and the event is judged `failed`, because its age is unknown. A
+  time more than a minute in the future is `failed` too.
 
 ## Judging
 
@@ -49,6 +65,11 @@ payload's fields in
   Callout with no Jev or LLM call. Anything else is `not_callout`, or `failed`
   with a code. Neither trades, and an unrecognized payload is never assumed to
   be an entry.
+- **An entry that states no price is a `callout` marked `unpriced`.** The
+  verdict is shared by every account, so it records what the alert said and
+  each account decides what to do about it. Until the trader supports that, it
+  stays `failed` with `missing_price`. A price that is present but unreadable,
+  zero or negative is always `failed`.
 - **Age is checked after mapping, and matters differently for each side.** An
   event is late once it is more than two minutes old.
   - A late buy is `missed` and never bought.
@@ -71,9 +92,21 @@ payload's fields in
 ## Trading, per account
 
 - **Accounts do not wait for each other.** The trader judges the next event
-  without waiting for any account to finish. Accounts run at the same time, up
-  to a limit per broker, and every broker call has a timeout. One account's
-  own work runs one at a time, in event order.
+  without waiting for any account to finish. Accounts run at the same time.
+  Each broker has its own limit on how many, so an outage at one cannot use up
+  another's places, and every broker call has a timeout. One account's own work
+  runs one at a time, in event order.
+- **Only the account's settings decide how much an entry buys.** A share count,
+  contract count or dollar amount in the alert is ignored.
+- **An unpriced entry is skipped unless the account turned it on.**
+  - Off, the default: `risk_rejected` with `no_stated_price`.
+  - On: a limit buy at the live price plus at most the account's `slippagePct`,
+    rounded down to the contract's price step. With no usable quote, or when
+    the rounded limit falls below the quote, `risk_rejected` with `no_quote`.
+- **No entry is ever a market order.** The Callout schema has no market buys,
+  and accepts a missing price only when it is marked `unpriced`. The last step
+  before the broker (`submitOrder`) and a database check then each refuse a buy
+  without a positive limit price.
 - **Retries belong to the account.** A failure before the order is recorded,
   such as a broker that is down, retries that account's row only. Age is
   checked again just before sending, so work that turns late while retrying
@@ -94,12 +127,37 @@ payload's fields in
   timeout between steps 1 and 3, the row says sent but has no broker answer.
   It counts as a working order while the trader looks it up at the broker by
   our order id. If that does not settle it, the user is told to check.
-- **Own-target and Max Loss sells follow the same rules**, keyed by
-  `system_key` instead of an event.
+- **Every sale but Max Loss reserves its contracts first.** Copied exits, own
+  targets and approved sales can reach for the same contracts. In step 1 the
+  trader locks the purchases, works out what is still open, then saves the sale
+  and commits. A sale that is sending, working or filled counts as sold, even
+  with no broker order id yet. No lock is held during a broker call.
+- **"Nothing to sell" is never concluded from our records alone.** Fills reach
+  us late. An exit first reads each unsettled purchase from the broker, and its
+  work row stays open until every one is settled.
+- **Own-target sells follow the same rules**, keyed by `system_key` instead of
+  an event.
 
-Saving first is what prevents a double order. The unique index on account and
-event does not do it alone: today the order goes out first, so a second run
-sends a second order and the index only drops its record.
+### Max Loss is the exception
+
+Max Loss protects the account, so nothing may block it, including our own
+database.
+
+- It does not wait in the account's queue, and it cancels the account's own
+  unfilled sales of that contract before it sells.
+- It tries to save its record first, waiting only briefly for a lock. If that
+  fails it saves without the purchase links. If that fails too, **it sells
+  anyway**, alerts the operator and saves the record as soon as it can.
+- What prevents a double sale here is the broker, not our row. Before every
+  sale, and after a restart, it reads the position and the open orders. It
+  sells again only if the position is still there and no sale is working.
+
+### Why saving first matters
+
+For everything except Max Loss, saving first is what prevents a double order.
+The unique index on account and event does not do it alone: today the order goes
+out first, so a second run sends a second order and the index only drops its
+record.
 
 ## Considered options
 
@@ -111,7 +169,10 @@ sends a second order and the index only drops its record.
 - **Mark late exits `missed`, like late buys.** This is what the poller does
   now. The user keeps a position its Caller has left, and we keep no contract
   to offer for sale.
-- **Migrate this repo in place**, as
+- **Judge an unpriced entry `failed` for everyone.** Simpler, and what happens
+  until the trader supports the setting, but one shared verdict would then
+  overrule the accounts that chose to buy.
+- **Migrate the current repo in place**, as
   [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16) drafted.
   The owner chose a new repo instead.
 - **One processed mark per event, finished after a crash without fanning out
@@ -122,20 +183,21 @@ sends a second order and the index only drops its record.
 
 ## Consequences
 
+- If Max Loss sells without a record, our history is wrong until the record is
+  saved. We accept that over an unprotected position.
 - A crash between saving and sending loses that one order instead of risking
   two. The row shows it, and a lost exit comes back as a sale waiting for
   approval.
 - Code that treats a trade without a broker order id as never sent, such as
   the lot and open-order reads, has to change.
-- #23 needs three changes: the account work table; `processed_at` meaning
-  "work recorded" rather than "fan-out finished", which replaces step 3 of its
-  README; and saving before sending for buys as well as sells.
+- #23 does not have all of this yet. #18 lists what is missing, under "Data".
 - With polling alone a callout can be 30 seconds old before we see it.
 - After downtime, late buys land as `missed` and late exits wait for approval.
   Nothing late trades on its own, so an exit can sit until the user acts.
-- #31 reads back 24 hours at most. An exit from a longer outage would never
-  reach us, so #18 asks for a read back to the last stored event, or a recorded
-  gap that holders are told about.
+- New events wait while the worker catches up, which can take ten minutes after
+  a long outage. Entries posted meanwhile can be `missed`.
+- #31 reads back as described, as of `9b50c27`, but only logs a gap. Saving it
+  and alerting on it are still to be built.
 - RelayDesk is a single point of failure. Alerts on stale ingest and on worker
   health are part of this design.
 - The worker only reads from RelayDesk, and the dashboard never calls it.
