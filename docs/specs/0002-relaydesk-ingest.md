@@ -1,6 +1,6 @@
 # Spec: RelayDesk Ingest
 
-Status: draft; to be built in a new private repo, `callout-trader` (owner's decision, 2026-12-29); live orders are blocked on the [go-live gate](#go-live-gate)
+Status: draft; to be built in this repo on the branch `relaydesk` (owner's decision, 2026-12-29); live orders are blocked on the [go-live gate](#go-live-gate)
 Produced by: grilling session, 2026-12-29, revised the same day after review (see `CONTEXT.md` for glossary — Callout, Caller, Disposition, Following)
 
 > **What is proven.** A signed-in capture on 2026-12-29 showed option **entries** arriving with contract, side and price in fixed fields. In all 7,790 captured items there is **no structured exit**: the 3,870 messages about open positions have text, but no symbol, contract or alert id. No field marks an Average. A 40-minute live run the same day read 15 new items, and its WebSocket frames carried no trade data. **That run is a small sample, so what rests on it alone, delay and WebSocket, is marked provisional.** Field names and evidence are in the signal shape reference ([#26](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/26)); what is still unanswered is in the feasibility checklist ([#25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25)).
@@ -17,7 +17,7 @@ Make RelayDesk the only source of callouts. A small worker signs in with a refre
 
 Following decides who **buys**. Who **sells** depends on who still holds something bought from that Caller. An exit is never dropped silently, however late it arrives.
 
-All of this is built in a new private repo, `callout-trader`, which starts from a copy of the trader and dashboard in this one, `RobinhoodTraderAGENTIC`. "Today" below means that code as it behaves here; see [Where this is built](#where-this-is-built).
+All of this is built on the branch `relaydesk` and runs in the Railway environment `RelayDesk`. "Today" below means the live trader's code on `main`; see [Where this is built](#where-this-is-built).
 
 ### Domain alignment
 
@@ -240,7 +240,7 @@ Saved rules must not leave a position less protected than its owner thinks (deci
 **Only the account's own settings decide how much an entry buys.** A share count, contract count or dollar amount in an alert is ignored.
 
 - The mapper leaves `sizeHint` and `positionSize` null. No size word has been seen in RelayDesk's fields, so every option entry uses the account's Small percentage of buying power (`optionsSmallPct`). The Full percentage and the single-contract cap still limit it.
-- The copied trader lets a count or dollar amount in the callout override the percentage. That code is removed for entries, so a later mapper cannot bring it back.
+- Today's trader lets a count or dollar amount in the callout override the percentage. That code is removed for entries, so a later mapper cannot bring it back.
 - How much an exit sells is a separate question, answered under [Who trades](#who-trades).
 
 ### Risky callouts
@@ -290,7 +290,7 @@ Both settings belong to the broker account, and their names come from [#34](http
 
 **Order of work.** Until the trader has all of this, the mapper keeps returning `failed` with `missing_price`, as #21 does now. First #34's settings and quote-based limit, rounded down, and the three guards; then the mapper change. Alerts already judged `failed` are not judged again.
 
-#34 builds this for this repo's trader, and `callout-trader` takes its code and names, `limitFromQuote` included. As of `397c9d5` it rounds the limit down and refuses one below the quote, as this spec asks.
+#34 builds this, and it lands on `relaydesk`. As of `397c9d5` it rounds the limit down and refuses one below the quote, as this spec asks.
 
 ### One work item per account
 
@@ -494,16 +494,14 @@ The first two checks are in [#30](https://github.com/Jboltle/RobinhoodTraderAGEN
 
 ### Where this is built
 
-**In a new private repo named `callout-trader`, and only there.** The owner decided this on 2026-12-29. The file list and the order of work are in the bootstrap plan ([#24](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/24)).
+**On the branch `relaydesk`, and only there.** The order of work is in the Railway plan.
 
-- **This repo gets none of it**: no RelayDesk ingest, no per-account work and no crash fixes. The faults described under [One work item per account](#one-work-item-per-account) stay in its trader.
-- **The fixes land before the first live order.** The copied trader brings the same faults with it.
-- **The database starts empty**, with #23's files as its first migrations. No users, trades, Callers or Following lists are carried over. Users sign in, connect their broker and choose Callers again.
-- **Not copied**: the Listener, `messages` and this repo's migrations.
-- **ADR-0001 and ADR-0002 are copied**, as #24's tested copy list has them. They record the design the copied trader comes from. For RelayDesk ingest, #17 applies.
-- **Jev and the LLM parser** come with the first copy, because the trader imports them, and are deleted before the worker is added.
+- **The live trader gets none of it** until the switch: no RelayDesk ingest, no per-account work and no crash fixes. The faults described under [One work item per account](#one-work-item-per-account) stay in it until then.
+- **The fixes land before the first live order.** Today's trader has these faults, and the branch starts from it.
+- **The database starts empty**, with #23's tables, applied by hand. No users, trades, Callers or Following lists are carried over. Users sign in, connect their broker and choose Callers again.
+- **Removed on `relaydesk`**: the Listener, `messages`, Jev and the LLM parser. ADR-0001 and ADR-0002 stay as the record of the old design. For RelayDesk ingest, #17 applies.
 - **RelayDesk code** (sign-in, worker and mapper) lives in `server/src/relaydesk/`.
-- **One trader per broker account.** The new trader has no record of what this repo bought, so it cannot copy an exit or run own targets for it. Max Loss is different: it reads positions from the broker, so two traders on one account could both sell the same position. An account goes live in `callout-trader` only after its positions from this repo are closed and this repo has stopped trading it.
+- **One trader per broker account.** The new trader has no record of what the live trader bought, so it cannot copy an exit or run own targets for it. Max Loss is different: it reads positions from the broker, so two traders on one account could both sell the same position. An account goes live in `RelayDesk` only after its positions from the live trader are closed and the live trader has stopped trading it.
 
 ### Go-live gate
 
@@ -582,7 +580,7 @@ Without test 6 they can cost at most $50.01.
 ## Testing Decisions
 
 - Tests assert external behavior only: payloads in, trades and DB writes out, never internal call order.
-- **Captures are never committed, in whole or in part, sanitized or not.** Captures hold paid-room content, and the rule applies in the new repo even though it is private. Fixtures use invented values in shapes that were actually observed. A shape nobody has observed, such as an exit, gets no fixture file; a test that needs one builds it inline and says it is a guess.
+- **Captures are never committed, in whole or in part, sanitized or not.** Captures hold paid-room content, and the rule applies even though this repo is private. Fixtures use invented values in shapes that were actually observed. A shape nobody has observed, such as an exit, gets no fixture file; a test that needs one builds it inline and says it is a guess.
 - **Mapper seam**: one test per row of the judging table. A priced entry gives the expected limit buy; an entry with a null or absent price gives a `callout` marked `unpriced` (`missing_price` until the switch), and an unreadable one gives `invalid_alert`; unknown extra fields are tolerated.
 - **Ingest seam**: the same item read twice gives one event. A WebSocket signal causes a read and stores nothing itself, and with the socket down every item still arrives. After an outage longer than 24 hours, either every event since the last one stored is read, or a gap row is saved, the operator is alerted and holders get a notice. A crash between the gap and the events after it loses neither. An alert that is hours old but new to us is never bought.
 - **Messages that may be exits**: a management message whose text names a ticker and says "sold all" sells nothing, also when the account holds exactly one position from that Caller, and on an `immediate` account. A holder that copies exits gets one notice. With RelayDesk silent, a target, a stop and Max Loss still sell.
@@ -617,7 +615,7 @@ Without test 6 they can cost at most $50.01.
 
 ## Out of Scope
 
-- Any change to this repo's trader, database or deployment, and moving its data to the new repo.
+- Any change to the live trader, its database or its deployment, and moving its data to the new database.
 - The Discord Listener, `messages` as a queue, and the webhook resender.
 - Jev or LLM parsing in this path, including a text fallback for incomplete alerts.
 - Dual-source ingest and dedupe against Discord.
