@@ -102,9 +102,9 @@ payload's fields in
   ticker alone is not enough while a trade may be missing from our records. That
   means during a catch-up, with an unacknowledged gap, with an earlier event of
   that Caller still unjudged, or with an entry in that ticker we couldn't read.
-- **"Sold X of Y" is a running total, not the size of the latest sale.** Compared
-  with the highest total so far in that trade, it only shows whether the Caller
-  sold something new:
+- **"Sold X of Y" is a running total, not the size of the latest sale.**
+  Compared with the highest total so far in that trade, it only shows whether
+  the Caller sold something new:
   - X equal to Y is always a Sell, and a higher X is one trim;
   - the same X sells nothing, even if Y grew, and is `not_callout`;
   - an X or Y that went down, or an X above Y, is `failed` with
