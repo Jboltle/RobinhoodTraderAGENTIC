@@ -1,8 +1,7 @@
 /**
  * Sign in, shown in place of the dashboard when there is no session.
  *
- * The email alone: an invited address signs straight in. The invite list is
- * checked server-side, so an address that was never invited gets a 403.
+ * There is no way to choose or reset a password here: the operator sets it.
  */
 import { useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
@@ -11,12 +10,14 @@ import { signIn } from '../lib/auth'
 
 export function AuthScreen() {
   const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
 
   const submit = useMutation({
-    mutationFn: () => signIn(email.trim()),
+    mutationFn: () => signIn(email.trim(), password),
+    onError: () => setPassword(''),
   })
 
-  const canSubmit = email.trim().length > 0 && !submit.isPending
+  const canSubmit = email.trim().length > 0 && password.length > 0 && !submit.isPending
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-ink-900 px-6">
@@ -32,7 +33,7 @@ export function AuthScreen() {
 
         <h1 className="text-2xl font-semibold text-white">Sign in</h1>
         <p className="mt-2 text-sm text-ink-400">
-          This dashboard is invite-only. Enter your invited email to sign in.
+          This dashboard is invite-only. Ask the owner to set or reset your password.
         </p>
 
         <form
@@ -46,9 +47,21 @@ export function AuthScreen() {
             Email
             <input
               type="email"
-              autoComplete="email"
+              autoComplete="username"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
+              className={inputClass}
+              required
+            />
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs text-ink-400">
+            Password
+            <input
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
               className={inputClass}
               required
             />
@@ -63,7 +76,7 @@ export function AuthScreen() {
           </button>
 
           {submit.isError && (
-            <p className="text-sm text-loss">{(submit.error as Error).message}</p>
+            <p role="alert" className="text-sm text-loss">{(submit.error as Error).message}</p>
           )}
         </form>
       </div>

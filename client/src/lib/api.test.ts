@@ -10,6 +10,7 @@ import {
   selectAccount,
   setAccessTokenSource,
   setAccountChangedHandler,
+  setUnauthorizedHandler,
 } from './api'
 import { saveSettings } from './settingsSync'
 
@@ -96,6 +97,16 @@ test('a change names the account its control was rendered under, not the one las
     'account-robinhood',
     'account-robinhood',
   ])
+})
+
+test('saving settings on an ended session signs this browser out, like any other request', async () => {
+  const onUnauthorized = vi.fn()
+  setUnauthorizedHandler(onUnauthorized)
+
+  answers.push(Response.json({ error: 'invalid or expired token' }, { status: 401 }))
+  await expect(saveSettings({}, 'account-robinhood')).rejects.toThrow('401')
+  expect(onUnauthorized).toHaveBeenCalledTimes(1)
+  setUnauthorizedHandler(() => {})
 })
 
 test('a refusal for naming no account is handled like one for a stale account', async () => {

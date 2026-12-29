@@ -6,7 +6,13 @@
  * `accountId` is the account the form was loaded for: the server refuses the
  * save when that is no longer the selected one.
  */
-import { TRADER_URL, authHeadersFor, type TradeSettings, type TradeSettingsInput } from './api'
+import {
+  TRADER_URL,
+  authHeadersFor,
+  reportUnauthorized,
+  type TradeSettings,
+  type TradeSettingsInput,
+} from './api'
 
 export async function saveSettings(
   settings: TradeSettingsInput,
@@ -18,6 +24,7 @@ export async function saveSettings(
     body: JSON.stringify(settings),
   })
   if (!res.ok) {
+    if (res.status === 401) reportUnauthorized()
     const body = await res.text()
     throw new Error(`PUT /api/settings failed: ${res.status} ${body}`)
   }

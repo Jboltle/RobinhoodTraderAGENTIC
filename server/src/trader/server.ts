@@ -23,7 +23,7 @@ import {
   type SubmittedOrder,
   type TradeExecutionMode,
 } from '../shared/types.js';
-import { registerAuth, requireAccount, requireUser } from './auth.js';
+import { bearerToken, registerAuth, requireAccount, requireUser } from './auth.js';
 import { optionOnly } from './broker/instrument.js';
 import { cancelStops } from './stops.js';
 import {
@@ -73,6 +73,8 @@ const SSE_HEARTBEAT_INTERVAL_MS = 20_000;
  * removed outside this process (auth:reset).
  */
 const CONNECTION_CHECK_INTERVAL_MS = 60_000;
+/** How long an open stream can outlive its session (sign-out, expiry, a password reset). */
+const SSE_SESSION_CHECK_INTERVAL_MS = 60_000;
 /**
  * How far back GET /api/book reads closed rows for the today / week periods
  * before trimming to ET trading days in code. Wider than a week so the ET
@@ -763,7 +765,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         );
     }, CONNECTION_CHECK_INTERVAL_MS);
 
+    // The auth hook ran once, when the stream opened. Ending it sends the
+    // dashboard back through the hook, which answers 401.
+    const token = bearerToken(request) ?? '';
+    const sessionTimer = setInterval(() => {
+      void deps.db
+        .verifyAccessToken(token)
+        .then((session) => {
+          if (!session) reply.raw.end();
+        })
+        .catch((err: unknown) => log.warn('could not check a stream session', { error: (err as Error).message }));
+    }, SSE_SESSION_CHECK_INTERVAL_MS);
+
     request.raw.on('close', () => {
+      clearInterval(sessionTimer);
       clearInterval(performanceTimer);
       clearInterval(heartbeatTimer);
       clearInterval(connectionTimer);
