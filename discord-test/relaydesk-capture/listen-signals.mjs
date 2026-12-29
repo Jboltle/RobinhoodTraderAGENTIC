@@ -16,7 +16,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -30,13 +30,14 @@ const OUTPUT_DIR = join(SCRIPT_DIR, "out");
 
 const BASE_URL = "https://app.relaydesk.io";
 const DEFAULT_WS_URL = "wss://app.relaydesk.io/ws";
-const RELAYDESK_DOMAIN = "relaydesk.io";
+const RELAYDESK_HOST = "app.relaydesk.io";
 const ACTIVITY_PATH = "/api/activity";
 
 /** Floor set by the read-only access policy in docs/plans/relaydesk-migration-and-ui.md §2.1. */
 const MIN_POLL_SECONDS = 30;
 const MAX_CATCH_UP_PAGES = 5;
 const REQUEST_TIMEOUT_MS = 15_000;
+const OWNER_ONLY = 0o600;
 /** How long the slower transport gets to deliver its copy before an alert counts as missing. */
 const SETTLE_MS = 60_000;
 /** A single 401 or auth_error can be a hiccup; a second in a row means the token is dead. */
@@ -46,8 +47,13 @@ const DEAD_CURSOR_STATUSES = new Set([400, 404, 410, 422]);
 const MAX_UPDATES_PER_ITEM = 20;
 const MAX_UPDATES_TOTAL = 5_000;
 /** A field that changes in most items, this many polls in a row, is an age or counter. */
-const VOLATILE_POLLS = 3;
+const VOLATILE_POLLS = 20;
 const VOLATILE_MIN_ITEMS = 3;
+/** Never ignored: alerts that move together would otherwise lose their later changes. */
+const NEVER_VOLATILE_FIELDS = new Set(["state", "eventType", "contract"]);
+/** Optional fields differ between frames of one type, so one frame does not show its shape. */
+const DESCRIBED_FRAMES_PER_TYPE = 3;
+const DESCRIBED_LIST_ENTRIES = 3;
 
 const DEFAULT_SOCKET_TIMING = {
   pingMs: 25_000,
@@ -66,7 +72,8 @@ const ALERT_ID_FIELDS = ["id", "alertId", "eventId", "activityId"];
 const ALERT_ONLY_FIELDS = ["alertId", "alertPrice", "signalName"];
 const TIME_FIELDS = ["occurredAt", "receivedAt", "createdAt", "timestamp", "ts", "at"];
 const SIGNAL_FRAME_TYPE = /signal|alert/i;
-const ACCOUNT_FRAME_TYPE = /^(position_|bot_|trade_|broker_|research_|entitlements_)/;
+const ACCOUNT_FRAME_TYPE =
+  /^(position_|bot_|trade_|broker_|research_|entitlements_|entry_filled|exit_|partial_exit|sl_|tp_|closed)/;
 const ENGINE_SIGNAL_EVENTS = new Set(["signal_received", "signal_rejected"]);
 const REFUSED_LOGIN_TYPES = new Set(["auth_error", "auth_required"]);
 const EPOCH_MS_THRESHOLD = 1e11;
@@ -77,19 +84,21 @@ const USABLE_TOKEN = /^[\x21-\x7e]+$/;
 const JWT = /eyJ[\w-]+(\.[\w-]*)*/g;
 /** Matches plain, JSON-escaped and percent-encoded URLs, and stops where the callout's text resumes. */
 const WEBHOOK_URL = (() => {
-  const slash = String.raw`(?:\\?/|%2F)`;
-  const scheme = String.raw`(?:https?(?::|%3A)${slash}{2})?(?:[\w-]{1,63}\.){0,3}`;
-  const discord = String.raw`discord(?:app)?\.com(?::\d+)?${slash}api${slash}(?:v\d+${slash})?webhooks`;
-  const relayDesk = String.raw`relaydesk\.io[^\s"'<>]{0,200}?webhooks?`;
+  const slash = String.raw`(?:\\?/|%(?:25)*2F)`;
+  const scheme = String.raw`(?:https?(?::|%(?:25)*3A)${slash}{2})?(?:[\w-]{1,63}\.){0,3}`;
+  const discord = String.raw`discord(?:app)?\.com(?::\d+)?${slash}api${slash}(?:v\d+${slash})?webhooks${slash}`;
+  const slack = String.raw`hooks\.slack\.com${slash}`;
+  const relayDesk = String.raw`relaydesk\.io[^\s"'<>]{0,200}?hooks?(?:${slash}|\?|%(?:25)*3F)`;
   const rest = String.raw`(?:\\/|[\w\-./?=&%:~+])*`;
-  return new RegExp(`${scheme}(?:${discord}|${relayDesk})${slash}${rest}`, "gi");
+  return new RegExp(`${scheme}(?:${discord}|${slack}|${relayDesk})${rest}`, "gi");
 })();
-const WEBHOOK_CREDENTIAL_FIELD = /webhook.*(url|token|id|secret)$/i;
-const CREDENTIAL_FIELD = /^(url|token|id|secret)$/i;
+const WEBHOOK_FIELD = /hook/i;
+const HARMLESS_WEBHOOK_FIELD = /^(webhookKind|kind|type|status|alertId|signalId|\w*At)$/i;
+const CREDENTIAL_FIELD = /(url|token|id|secret|key)$/i;
 const REDACTED_WEBHOOK = "<webhook>";
 const MAX_REASON_LENGTH = 200;
 const FRESH_TOKEN_HINT = "paste a fresh RELAYDESK_BEARER into .env";
-const RATE_LIMIT_HEADERS = ["limit", "remaining", "reset"].flatMap((name) => [
+const RATE_LIMIT_HEADERS = ["limit", "policy", "remaining", "reset"].flatMap((name) => [
   `ratelimit-${name}`,
   `x-ratelimit-${name}`,
 ]);
@@ -157,19 +166,25 @@ export function createBearerSource(readCandidates) {
 const withoutTokens = (text, token) =>
   (token ? text.replaceAll(token, "<token>") : text).replace(JWT, "<token>");
 
-const isWebhookCredential = (name, parentName) =>
-  WEBHOOK_CREDENTIAL_FIELD.test(name) || (/webhook/i.test(parentName) && CREDENTIAL_FIELD.test(name));
+const withoutSecretText = (text) => text.replace(WEBHOOK_URL, REDACTED_WEBHOOK).replace(JWT, "<token>");
 
 /** Anyone holding a webhook URL can send alerts through it, so it is treated like a password. */
-function withoutWebhooks(value, name = "", parentName = "") {
+function withoutSecrets(value, name = "", isInsideWebhook = false) {
   if (value == null || typeof value === "boolean") return value;
-  if (isWebhookCredential(name, parentName)) return REDACTED_WEBHOOK;
-  if (typeof value === "string") return value.replace(WEBHOOK_URL, REDACTED_WEBHOOK);
-  if (Array.isArray(value)) return value.map((item) => withoutWebhooks(item, name, parentName));
-  if (!isObject(value)) return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([key, child]) => [key, withoutWebhooks(child, key, name)]),
-  );
+  const isWebhook = isInsideWebhook || WEBHOOK_FIELD.test(name);
+  if (Array.isArray(value)) return value.map((item) => withoutSecrets(item, name, isWebhook));
+  if (isObject(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, child]) => [
+        withoutSecretText(key),
+        withoutSecrets(child, key, isWebhook),
+      ]),
+    );
+  }
+  const isText = typeof value === "string";
+  const isSecret = isWebhook && !HARMLESS_WEBHOOK_FIELD.test(name) && (isText || CREDENTIAL_FIELD.test(name));
+  if (isSecret) return REDACTED_WEBHOOK;
+  return isText ? withoutSecretText(value) : value;
 }
 
 function refusalReason(body, token) {
@@ -179,21 +194,22 @@ function refusalReason(body, token) {
   return withoutTokens(reason, token).slice(0, MAX_REASON_LENGTH) || null;
 }
 
-/** Keeps tests and quick checks off the real service unless a run asks for it. */
+/** Keeps tests off the real service unless a run asks for it, and the token off every other host. */
 function assertAllowed(url, isLive) {
-  const { hostname } = new URL(url);
-  if (!isLive && !LOOPBACK_HOSTS.has(hostname)) {
+  const { hostname, origin, protocol } = new URL(url);
+  if (LOOPBACK_HOSTS.has(hostname)) return;
+  if (!isLive) {
     throw new Error(`Refusing to contact ${hostname}: add --live (or live: true) for a live run`);
   }
+  if (protocol === "wss:") resolveWsUrl(url);
+  else if (origin !== BASE_URL) throw new Error(`Refusing to send the token to ${origin}`);
 }
 
-/** The socket is sent the bearer token, so it may only go to RelayDesk over TLS. */
+/** The socket is sent the bearer token, so it may only go to the app itself over TLS. */
 export function resolveWsUrl(raw) {
   const url = new URL(raw?.trim() || DEFAULT_WS_URL);
-  const isRelayDesk =
-    url.hostname === RELAYDESK_DOMAIN || url.hostname.endsWith(`.${RELAYDESK_DOMAIN}`);
-  if (url.protocol !== "wss:" || !isRelayDesk) {
-    throw new Error(`RELAYDESK_WS_URL must be a wss:// URL on ${RELAYDESK_DOMAIN}`);
+  if (url.protocol !== "wss:" || url.host !== RELAYDESK_HOST) {
+    throw new Error(`RELAYDESK_WS_URL must be a wss:// URL on ${RELAYDESK_HOST}, on the default port`);
   }
   return url.href;
 }
@@ -234,23 +250,27 @@ export function extractAlertEvents(frame) {
   if (!isObject(frame)) return [];
   if (Array.isArray(frame.signalEvents)) return frame.signalEvents.filter(isObject);
   if (isObject(frame.signalEvents)) return [frame.signalEvents];
+  const type = frameType(frame);
   // Engine events also report the account's own fills and exits.
-  if (frame.type == null && frame.event != null) {
+  if (frame.event != null && (frame.type == null || !SIGNAL_FRAME_TYPE.test(type))) {
     return ENGINE_SIGNAL_EVENTS.has(frame.event) ? [frame] : [];
   }
-  const type = frameType(frame);
   if (ACCOUNT_FRAME_TYPE.test(type)) return [];
   const isAlert = SIGNAL_FRAME_TYPE.test(type) || firstField(frame, ALERT_ONLY_FIELDS) != null;
   return isAlert ? [frame] : [];
 }
 
-const isFieldName = (key) => /^[A-Za-z_]\w{0,39}$/.test(key);
+/** Keys can also be tickers or ids, which would show what the account holds. */
+const isFieldName = (key) => /^[a-z_]\w{0,39}$/.test(key) && !/\d{4}|[0-9a-f]{16}/.test(key);
 
-/** Nested field names without values. Keys that look like ids are masked. */
+/** Nested field names without values. Keys that look like data are masked. */
 function fieldPaths(value, prefix = "", depth = 0) {
-  const sample = Array.isArray(value) ? value[0] : value;
-  if (!isObject(sample) || depth > 3) return prefix ? [prefix] : [];
-  const paths = Object.entries(sample).flatMap(([key, child]) => {
+  if (Array.isArray(value)) {
+    const paths = value.slice(0, DESCRIBED_LIST_ENTRIES).flatMap((item) => fieldPaths(item, prefix, depth));
+    return paths.length > 0 ? [...new Set(paths)] : [prefix].filter(Boolean);
+  }
+  if (!isObject(value) || depth > 3) return prefix ? [prefix] : [];
+  const paths = Object.entries(value).flatMap(([key, child]) => {
     const name = isFieldName(key) ? key : "<key>";
     return fieldPaths(child, prefix ? `${prefix}.${name}` : name, depth + 1);
   });
@@ -292,13 +312,31 @@ function canonicalText(value) {
 
 const contentHash = (event) => createHash("sha256").update(canonicalText(event)).digest("hex");
 
+/** Null unless every entry is an object with its own id. */
+function entriesById(value) {
+  if (!Array.isArray(value) || !value.every((entry) => isObject(entry) && entry.id != null)) return null;
+  const byId = new Map(value.map((entry) => [entry.id, entry]));
+  return byId.size === value.length ? byId : null;
+}
+
 function changedFieldPaths(before, after, prefix = "") {
-  if (!isObject(before) || !isObject(after)) {
-    return canonicalText(before) === canonicalText(after) ? [] : [prefix];
+  if (isObject(before) && isObject(after)) {
+    return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap((name) =>
+      changedFieldPaths(before[name], after[name], prefix ? `${prefix}.${name}` : name),
+    );
   }
-  return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap((name) =>
-    changedFieldPaths(before[name], after[name], prefix ? `${prefix}.${name}` : name),
-  );
+  const [entriesBefore, entriesAfter] = [entriesById(before), entriesById(after)];
+  const isSameEntries =
+    entriesBefore != null &&
+    entriesBefore.size === entriesAfter?.size &&
+    [...entriesBefore.keys()].every((id) => entriesAfter.has(id));
+  if (isSameEntries) {
+    const paths = [...entriesBefore].flatMap(([id, entry]) =>
+      changedFieldPaths(entry, entriesAfter.get(id), `${prefix}[]`),
+    );
+    return [...new Set(paths)];
+  }
+  return canonicalText(before) === canonicalText(after) ? [] : [prefix];
 }
 
 /** Spots fields that change in most items on every poll, which say nothing about an alert. */
@@ -323,9 +361,12 @@ function createVolatilityFilter() {
       if (isTelling) streaks = next;
       changedItems = new Map();
       itemsSeenAgain = 0;
-      const found = [...streaks].filter(([f, n]) => n >= VOLATILE_POLLS && !volatile.has(f));
-      for (const [field] of found) volatile.add(field);
-      return found.map(([field]) => field);
+      const found = [...streaks]
+        .filter(([field, polls]) => polls >= VOLATILE_POLLS && !volatile.has(field))
+        .map(([field]) => field)
+        .filter((field) => !NEVER_VOLATILE_FIELDS.has(field.split(".").at(-1)));
+      for (const field of found) volatile.add(field);
+      return found;
     },
   };
 }
@@ -383,7 +424,13 @@ export function createDedupe() {
 
   return {
     deliveryKey,
-    endPoll: volatility.endPoll,
+
+    endPoll() {
+      const volatileFields = volatility.endPoll();
+      // The updates so far were mostly noise, so they must not use up the limit for real ones.
+      if (volatileFields.length > 0) for (const latest of latestByDelivery.values()) latest.updates = 0;
+      return volatileFields;
+    },
 
     /** `possibleSince` is the earliest the alert can have reached RelayDesk's feed. */
     classify(source, event, { at = Date.now(), backlog = false, possibleSince = at } = {}) {
@@ -411,7 +458,8 @@ export function createDedupe() {
     /**
      * Live alerts by transport. One is called missing from a transport only when
      * that transport was up and had time to deliver it; otherwise it is unknown.
-     * If no alert ever linked across the two, they may not share ids at all.
+     * If no alert ever linked across the two, they may not share ids at all, and
+     * an event without an id could be the copy that seems to be missing.
      */
     coverage({ couldSocketDeliver = () => false, couldRestDeliver = () => false } = {}) {
       const totals = { both: 0, restOnly: 0, wsOnly: 0, unknown: 0, noId: 0 };
@@ -421,13 +469,16 @@ export function createDedupe() {
       const idsAreShared = [...alerts].some((alert) => alert.sources.size > 1);
       const isComparable =
         idsAreShared || !linkable.some(isFrom("rest")) || !linkable.some(isFrom("ws"));
+      const canBeMissingFrom = (source) =>
+        isComparable && !live.some((alert) => alert.identities.size === 0 && isFrom(source)(alert));
+      const isMissingFromSocket = (alert) => canBeMissingFrom("ws") && couldSocketDeliver(alert);
+      const isMissingFromRest = (alert) => canBeMissingFrom("rest") && couldRestDeliver(alert);
 
       totals.noId = live.length - linkable.length;
       for (const alert of linkable) {
         if (alert.sources.size > 1) totals.both += 1;
-        else if (!isComparable) totals.unknown += 1;
-        else if (alert.sources.has("rest")) totals[couldSocketDeliver(alert) ? "restOnly" : "unknown"] += 1;
-        else totals[couldRestDeliver(alert) ? "wsOnly" : "unknown"] += 1;
+        else if (alert.sources.has("rest")) totals[isMissingFromSocket(alert) ? "restOnly" : "unknown"] += 1;
+        else totals[isMissingFromRest(alert) ? "wsOnly" : "unknown"] += 1;
       }
       return totals;
     },
@@ -465,18 +516,28 @@ function createRecorder({ outputDir, pretty, log, runId, maxUpdatesPerItem }) {
   const updatesByField = {};
   let updatesSaved = 0;
   let isLimitReported = false;
+  let failedWrites = 0;
+  let privatePath = null;
 
   const append = (record) => {
     const day = new Date().toISOString().slice(0, 10);
     const path = join(outputDir, `relaydesk-signals-research-${day}.jsonl`);
-    appendFileSync(path, `${JSON.stringify(withoutWebhooks({ runId, ...record }))}\n`, { mode: 0o600 });
+    try {
+      appendFileSync(path, `${JSON.stringify(withoutSecrets({ runId, ...record }))}\n`, { mode: OWNER_ONLY });
+      // `mode` applies only to new files, and an older version created them readable by everyone.
+      if (path !== privatePath) chmodSync(path, OWNER_ONLY);
+      privatePath = path;
+    } catch (err) {
+      failedWrites += 1;
+      if (failedWrites === 1) log(`[listener] cannot write to ${path}: ${err.code ?? err.message}`);
+    }
   };
 
   /** Connection, auth and rate-limit facts, for the auth and rate-limit questions. */
   const transport = (source, kind, details = {}, { isRoutine = false } = {}) => {
     append({ record: "transport", at: new Date().toISOString(), source, kind, ...details });
     if (isRoutine) return;
-    const text = Object.keys(details).length ? ` ${JSON.stringify(withoutWebhooks(details))}` : "";
+    const text = Object.keys(details).length ? ` ${JSON.stringify(withoutSecrets(details))}` : "";
     log(`[${source}] ${kind}${text}`);
   };
 
@@ -496,10 +557,18 @@ function createRecorder({ outputDir, pretty, log, runId, maxUpdatesPerItem }) {
     dedupe,
     updatesByField,
     transport,
+    failedWrites: () => failedWrites,
 
-    event(source, event, { backlog = false, possibleSince } = {}) {
+    endPoll() {
+      const volatileFields = dedupe.endPoll();
+      for (const field of volatileFields) transport("rest", "volatile_field", { field });
+      if (volatileFields.length > 0) updatesSaved = 0;
+    },
+
+    event(source, event, { isHistory = false, possibleSince } = {}) {
       const at = Date.now();
-      const { status, ...match } = dedupe.classify(source, event, { at, backlog, possibleSince });
+      const { status, ...match } = dedupe.classify(source, event, { at, backlog: isHistory, possibleSince });
+      const backlog = isHistory && status !== "updated";
       counts[status] += 1;
       if (status === "repeat" || (status === "updated" && !mayUpdateBeSaved(match))) return;
 
@@ -519,7 +588,7 @@ function createRecorder({ outputDir, pretty, log, runId, maxUpdatesPerItem }) {
         raw: event,
       });
 
-      const shownEvent = withoutWebhooks(event);
+      const shownEvent = withoutSecrets(event);
       const lag = lagMs == null ? "" : ` lag=${(lagMs / 1000).toFixed(1)}s from ${time.field}`;
       const label = backlog ? `${status}, backlog` : status;
       const changes = match.changedFields ? ` changed=${match.changedFields.join(",")}` : "";
@@ -566,6 +635,8 @@ async function fetchActivityPage({ baseUrl, restBearer, recorder }, { token, cur
   const res = await fetch(url, {
     headers: { accept: "application/json", authorization: `Bearer ${token}` },
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    // A followed redirect would take the token to a path the access policy does not allow.
+    redirect: "manual",
   });
   const body = parseJson(await res.text());
   const rateLimit = rateLimitOf(res.headers);
@@ -608,13 +679,13 @@ async function fetchActivityPage({ baseUrl, restBearer, recorder }, { token, cur
 }
 
 /**
- * Reads the feed from the top down to history it already holds. `nextCursor`
- * leads to older items. A page ends the read only when its oldest item is known:
- * a known item higher up may have moved there. When a read is cut short, the
- * items above the hole and the cursor into it are kept, and the next poll
- * continues from there.
+ * Reads the feed from the top down to items it already holds, or to history from
+ * before the listener started. `nextCursor` leads to older items. A page ends the
+ * read only when its oldest item is known: a known item higher up may have moved
+ * there. When a read is cut short, the items above the hole and the cursor into
+ * it are kept, and the next poll continues from there.
  */
-function createFeedReader(ctx) {
+function createFeedReader(ctx, isHistory) {
   const keyOf = (item) => ctx.recorder.dedupe.deliveryKey("rest", item);
   const joinedToHistory = new Set();
   let openGaps = [];
@@ -632,8 +703,9 @@ function createFeedReader(ctx) {
     };
 
     while (page.items.length > 0) {
-      const oldest = keyOf(page.items.at(-1));
-      if (joinedToHistory.has(oldest)) break;
+      const oldestItem = page.items.at(-1);
+      const oldest = keyOf(oldestItem);
+      if (joinedToHistory.has(oldest) || isHistory(oldestItem)) break;
 
       let cursor = page.nextCursor;
       const reached = openGaps.findIndex((gap) => gap.keys.has(oldest));
@@ -665,26 +737,26 @@ function createFeedReader(ctx) {
 
   return {
     openGapCount: () => openGaps.length,
-    startFrom: (head) => {
-      for (const item of head.items) joinedToHistory.add(keyOf(item));
-      return { items: head.items, isComplete: true, waitMs: 0 };
-    },
     readDown,
   };
 }
 
 function createActivityPoller(ctx) {
   const { recorder, availability, startedAt } = ctx;
-  const reader = createFeedReader(ctx);
   let lastPollAt = null;
 
-  const record = (item, isBaseline) => {
-    const occurredAt = eventTime(item)?.ms ?? null;
-    const isLive = !isBaseline || (occurredAt != null && occurredAt >= startedAt);
+  /** Without a time, only the first poll can tell that an item was already there. */
+  const isHistory = (item) => {
+    const occurredAt = eventTime(item)?.ms;
+    return occurredAt == null ? lastPollAt == null : occurredAt < startedAt;
+  };
+  const reader = createFeedReader(ctx, isHistory);
+
+  const record = (item) => {
     const sinceLastPoll = lastPollAt ?? startedAt;
     recorder.event("rest", item, {
-      backlog: !isLive,
-      possibleSince: Math.min(sinceLastPoll, occurredAt ?? sinceLastPoll),
+      isHistory: isHistory(item),
+      possibleSince: Math.min(sinceLastPoll, eventTime(item)?.ms ?? sinceLastPoll),
     });
   };
 
@@ -694,16 +766,13 @@ function createActivityPoller(ctx) {
 
     async pollOnce(request) {
       const pollStartedAt = Date.now();
-      const isBaseline = lastPollAt == null;
       const head = await fetchActivityPage(ctx, request);
       if (!head.items) return { waitMs: head.waitMs };
 
       const hadGap = reader.openGapCount() > 0;
-      const read = isBaseline ? reader.startFrom(head) : await reader.readDown(head, request);
-      for (const item of read.items) record(item, isBaseline);
-      for (const field of recorder.dedupe.endPoll()) {
-        recorder.transport("rest", "volatile_field", { field });
-      }
+      const read = await reader.readDown(head, request);
+      for (const item of read.items) record(item);
+      recorder.endPoll();
 
       lastPollAt = pollStartedAt;
       if (read.isComplete) availability.pollCompleted(pollStartedAt);
@@ -762,7 +831,7 @@ async function pollOneLastTime({ restBearer, recorder }, poller) {
 
 // --- WebSocket -------------------------------------------------------------
 
-function createFrameHandler(ctx, { token, socket, onAuthenticated }) {
+function createFrameHandler(ctx, { token, socket, onAuthenticated, onRefused }) {
   const { recorder, socketBearer, frameTypes } = ctx;
   return (text) => {
     const frame = parseJson(text);
@@ -777,25 +846,26 @@ function createFrameHandler(ctx, { token, socket, onAuthenticated }) {
     }
     if (REFUSED_LOGIN_TYPES.has(type)) {
       socketBearer.refuse(token);
+      onRefused();
       recorder.transport("ws", type, { reason: refusalReason(frame, token) });
       socket.close();
       return;
     }
 
-    const isFirstOfType = !frameTypes.has(type);
-    frameTypes.set(type, (frameTypes.get(type) ?? 0) + 1);
+    const seenOfType = (frameTypes.get(type) ?? 0) + 1;
+    frameTypes.set(type, seenOfType);
 
     const events = extractAlertEvents(frame);
     for (const event of events) recorder.event("ws", event);
-    if (events.length === 0 && isFirstOfType) {
-      // Never values, and for account frames not even the nested names.
-      const fields = ACCOUNT_FRAME_TYPE.test(type) ? Object.keys(frame) : fieldPaths(frame);
-      recorder.transport("ws", "ignored_frame_type", { type, fields });
+    if (events.length === 0 && seenOfType <= DESCRIBED_FRAMES_PER_TYPE) {
+      // Field names only: these frames carry positions and other account data.
+      const details = { type, fields: fieldPaths(frame) };
+      recorder.transport("ws", "ignored_frame_type", details, { isRoutine: seenOfType > 1 });
     }
   };
 }
 
-/** Resolves when the socket closes, with how long it was logged in and any Retry-After. */
+/** Resolves when the socket closes, with how long it was logged in and how long to stay away. */
 function runSocketSession(ctx, token) {
   const { wsUrl, recorder, availability, signal, socketTiming } = ctx;
   return new Promise((resolve) => {
@@ -810,6 +880,10 @@ function runSocketSession(ctx, token) {
       onAuthenticated: () => {
         authenticatedAt = Date.now();
         availability.socketUp();
+      },
+      onRefused: () => {
+        // An immediate second try could hit the same short fault and retire a good token.
+        waitMs = socketTiming.maxReconnectMs;
       },
     });
 
@@ -931,6 +1005,7 @@ export async function runListener({
     updatesByField: recorder.updatesByField,
     liveCoverage: recorder.dedupe.coverage(availability),
     openGaps: poller.openGapCount(),
+    failedWrites: recorder.failedWrites(),
     frameTypes: Object.fromEntries(ctx.frameTypes),
   };
   recorder.transport("listener", "summary", summary);

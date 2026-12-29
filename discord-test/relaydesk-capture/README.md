@@ -31,7 +31,7 @@ npm test
 
 - `--live` is required to contact RelayDesk. Without it only loopback addresses are allowed, so tests and quick checks cannot reach the real service.
 - `RELAYDESK_BEARER` lasts about an hour. Each transport stops using a token after two refusals in a row and waits; paste a new one into `.env` and it resumes without a restart. It does not use the Firebase refresh token.
-- `RELAYDESK_WS_URL` is optional and defaults to `wss://app.relaydesk.io/ws`.
+- `RELAYDESK_WS_URL` is optional and defaults to `wss://app.relaydesk.io/ws`. Only that host on the default port is accepted, because the token is sent there.
 - `--interval` is the poll interval in seconds, 30 at the least.
 
 Output is `out/relaydesk-signals-research-YYYY-MM-DD.jsonl`, one JSON object per line:
@@ -42,12 +42,12 @@ Output is `out/relaydesk-signals-research-YYYY-MM-DD.jsonl`, one JSON object per
 | `runId` | The same for every line of one run |
 | `source` | `rest` or `ws` |
 | `status` | `new` is the first sight of an alert; `duplicate` is another event for a known alert, usually the other transport's copy; `updated` is a REST item that came back under the same `id` with different content. Exact repeats are only counted. |
-| `backlog` | `true` for items in the first poll that happened before the listener started |
+| `backlog` | `true` for items that happened before the listener started, or that have no time and were in the first poll |
 | `firstSource`, `msAfterFirst` | On duplicates: which transport was first, and by how much |
 | `changedFields` | On updates: the fields that differ from the last version seen, such as `counts.filled` |
 | `eventTime`, `eventTimeField` | The payload's own time and the field it came from. `occurredAt` is preferred over a frame's `ts` |
 | `lagMs` | Receive time minus `eventTime`. Null for backlog and updates. Only compare lags that have the same field name in `eventTimeField` |
-| `raw` | The payload, unchanged except that webhook URLs, tokens and ids become `<webhook>` |
+| `raw` | The payload, unchanged except that webhook URLs, tokens and ids become `<webhook>` and login tokens become `<token>` |
 
 The summary's `liveCoverage` counts live alerts:
 
@@ -55,13 +55,15 @@ The summary's `liveCoverage` counts live alerts:
 |-------|---------|
 | `both` | Seen on both transports |
 | `restOnly`, `wsOnly` | Missing from the other transport, which was connected and had a minute to deliver it |
-| `unknown` | Seen on one, but the other was down or not asked in time, or no id was ever shared between the two |
+| `unknown` | Seen on one, but the other was down or not asked in time, or no id was ever shared between the two, or the other sent alerts without an id |
 | `noId` | No id to match on |
 
-- **Updates** are only seen while the item is on the newest Activity page. Key order, list order and null fields do not count as changes. A field that changes in most items three polls in a row is reported once as `volatile_field`, then ignored. At most 20 updates per item and 5,000 per run are saved; `updatesByField` in the summary counts them all.
+- **Updates** are only seen while the item is on the newest Activity page. Key order, list order and null fields do not count as changes. A field that changes in most items 20 polls in a row is reported once as `volatile_field`, then ignored; `state`, `eventType` and `contract` never are. At most 20 updates per item and 5,000 per run are saved; `updatesByField` in the summary counts them all.
 - **Gaps:** a poll that cannot reach known items writes `possible_gap`. Later polls continue from there and write `gap_filled` once they get through. `openGaps` in the summary should be 0.
-- **Socket frames that are not alerts** (positions, bots, quotes, fills) are counted by type. Their field names are saved once, and their values never.
-- **The file holds Caller message text**, so only its owner can read it. Do not commit or share it publicly.
+- **Socket frames that are not alerts** (positions, bots, quotes, fills) are counted by type. The first three of each type are described by field name, and their values are never saved. Names that look like tickers or ids become `<key>`.
+- **Rate limits:** each `poll` record has the rate-limit headers of its first page in `rateLimit`.
+- `failedWrites` in the summary should be 0. A failed write is reported on screen once and does not end the run.
+- **The file holds Caller message text**, so only its owner can read it. Do not commit or share it publicly. It can also contain email addresses, which are not removed: scrub any excerpt before sharing it.
 
 ## Option B — `intercept.mjs` (browser + WebSocket while you click)
 

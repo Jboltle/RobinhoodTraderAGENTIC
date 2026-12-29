@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -217,7 +217,6 @@ test("event summaries stay on one line", () => {
 
 test("the socket URL must be RelayDesk over TLS", () => {
   assert.equal(resolveWsUrl(""), "wss://app.relaydesk.io/ws");
-  assert.equal(resolveWsUrl("wss://live.relaydesk.io/x"), "wss://live.relaydesk.io/x");
   assert.throws(() => resolveWsUrl("ws://app.relaydesk.io/ws"));
   assert.throws(() => resolveWsUrl("wss://relaydesk.io.evil.test/ws"));
   assert.throws(() => resolveWsUrl("wss://notrelaydesk.io/ws"));
@@ -245,7 +244,7 @@ test("records the backlog, then live alerts from both transports", async (t) => 
 
   h.push(signalFrame(2));
   await waitFor(() => h.events().length === 2, "socket alert");
-  h.push({ type: "position_updates_batch", updates: [{ secretBalance: 123 }] });
+  h.push({ type: "position_updates_batch", updates: [{ secretBalance: 987123 }] });
   items = [entry(2), entry(1)];
   await waitFor(() => h.events().length === 3, "REST copy");
   const summary = await h.stop();
@@ -260,7 +259,7 @@ test("records the backlog, then live alerts from both transports", async (t) => 
   assert.ok(h.requests.every((r) => r.method === "GET" && r.path === "/api/activity"));
 
   const written = JSON.stringify(h.records()) + h.logs.join("\n");
-  assert.ok(!written.includes("secretBalance"), "account frames must not be written");
+  assert.ok(!written.includes("987123"), "account values must not be written");
   assert.ok(!written.includes('"good"'), "the token must not be written");
 });
 
@@ -508,6 +507,27 @@ test("coverage: without any shared id, nothing is called missing", async (t) => 
   assert.deepEqual(coverage, { both: 0, restOnly: 0, wsOnly: 0, unknown: 2, noId: 1 });
 });
 
+test("coverage: a socket copy without an id is not blamed on the socket", async (t) => {
+  const coverage = await coverageAfter(t, async (h, state) => {
+    state.items = [entry(2), entry(1)];
+    h.push({ v: 1, event: "signal_received", data: { symbol: "XYZ" } });
+    await waitFor(() => h.events().length === 3, "both copies");
+    await h.nextPolls(2);
+  });
+  assert.deepEqual(coverage, { both: 0, restOnly: 0, wsOnly: 0, unknown: 1, noId: 1 });
+});
+
+test("coverage: one shared id does not prove that an alert without one is missing", async (t) => {
+  const coverage = await coverageAfter(t, async (h, state) => {
+    state.items = [entry(3), entry(2), entry(1)];
+    h.push(signalFrame(2));
+    h.push({ v: 1, event: "signal_received", data: { symbol: "XYZ" } });
+    await waitFor(() => h.events().length === 5, "all copies");
+    await h.nextPolls(2);
+  });
+  assert.deepEqual(coverage, { both: 1, restOnly: 0, wsOnly: 0, unknown: 1, noId: 1 });
+});
+
 test("coverage: an update that links two known alerts merges them", () => {
   const dedupe = createDedupe();
   dedupe.classify("rest", entry(1, { alertId: null }));
@@ -529,6 +549,99 @@ test("an alert that arrived before a late first poll is not backlog", async (t) 
   isUp = true;
   await waitFor(() => h.events().length >= 2, "first good poll");
   assert.deepEqual(h.events().slice(0, 2).map((r) => r.backlog), [false, true]);
+});
+
+const HOUR_MS = 3_600_000;
+const hoursAgo = (hours) => new Date(Date.now() - hours * HOUR_MS).toISOString();
+
+test("history exposed when an item leaves the first page is not read or called live", async (t) => {
+  const feed = pagedActivity(3);
+  feed.items = Array.from({ length: 30 }, (_, i) => entry(i, { occurredAt: hoursAgo(i + 1) }));
+  const h = await startHarness(t, { onActivity: feed.handler });
+  await waitFor(() => h.events().length === 3, "baseline");
+  feed.items = feed.items.slice(1);
+  await h.nextPolls(4);
+  assert.ok(h.events().every((r) => r.backlog && r.lagMs === null));
+  assert.equal(h.events().length, 4);
+  assert.ok(h.requests.every((r) => r.cursor === null));
+});
+
+test("a late first poll reads every page of alerts that arrived since the start", async (t) => {
+  const feed = pagedActivity(2);
+  const h = await startHarness(t, { onActivity: () => ({ status: 503 }) });
+  await waitFor(() => h.transport("http_error").length > 0, "failed poll");
+  const now = new Date().toISOString();
+  feed.items = [5, 4, 3, 2, 1].map((id) => entry(id, { occurredAt: now }));
+  feed.items.push(...[1, 2, 3, 4].map((id) => entry(`old-${id}`, { occurredAt: hoursAgo(id) })));
+  h.onActivity = feed.handler;
+  await waitFor(() => savedIds(h).size >= 5, "every live alert");
+  await h.nextPolls(2);
+  assert.equal(h.events().filter((r) => !r.backlog).length, 5);
+  assert.ok(!savedIds(h).has("activity-old-2"));
+});
+
+test("a redirect is reported, not followed with the token", async (t) => {
+  const h = await startHarness(t, {
+    onActivity: () => ({ status: 302, headers: { location: "/api/broker-connections" } }),
+  });
+  await waitFor(() => h.transport("http_error").length > 1, "refused redirects");
+  assert.equal(h.transport("http_error")[0].status, 302);
+  assert.ok(h.requests.every((r) => r.path === "/api/activity"));
+});
+
+test("alerts that change state together keep reporting it", async (t) => {
+  const states = ["queued", "sent", "accepted", "filled", "trimmed"];
+  let step = 0;
+  let last = "trimmed";
+  const h = await startHarness(t, {
+    onActivity: () => {
+      const state = states[step] ?? last;
+      step += 1;
+      return { body: { items: [1, 2, 3, 4].map((id) => entry(id, { state, stage: `s-${state}` })) } };
+    },
+  });
+  await waitFor(() => step > states.length, "steps");
+  last = "exited";
+  await waitFor(() => h.events().filter((r) => r.raw.state === "exited").length === 4, "exits");
+  assert.deepEqual(h.events().at(-1).changedFields.sort(), ["stage", "state"]);
+  assert.equal(h.transport("volatile_field").length, 0);
+});
+
+test("state is never ignored, however often it changes", () => {
+  const dedupe = createDedupe();
+  for (let poll = 0; poll < 50; poll += 1) {
+    for (const id of [1, 2, 3, 4]) dedupe.classify("rest", entry(id, { state: `s${poll}`, ageMs: poll }));
+    assert.ok(!dedupe.endPoll().includes("state"));
+  }
+  assert.deepEqual(dedupe.classify("rest", entry(1, { state: "exited", ageMs: 99 })).changedFields, ["state"]);
+});
+
+test("a varying field inside a list does not hide the rest of that list", () => {
+  const dedupe = createDedupe();
+  const item = (id, lastSeen, decision = "queued") => entry(id, { bots: [{ id: "a", lastSeen }, { id: "b", lastSeen, decision }] });
+  for (let poll = 0; poll < 30; poll += 1) {
+    for (const id of [1, 2, 3, 4]) dedupe.classify("rest", item(id, poll));
+    dedupe.endPoll();
+  }
+  assert.equal(dedupe.classify("rest", item(1, 98)).status, "repeat");
+  assert.deepEqual(dedupe.classify("rest", item(1, 99, "filled")).changedFields, ["bots[].decision"]);
+});
+
+test("updates caused by a varying field do not use up an item's limit", async (t) => {
+  let tick = 0;
+  let note = "a";
+  const h = await startHarness(t, {
+    onActivity: () => {
+      tick += 1;
+      return { body: { items: [1, 2, 3, 4].map((id) => entry(id, { ageMs: tick, note })) } };
+    },
+    listener: { maxUpdatesPerItem: 5 },
+  });
+  await waitFor(() => h.transport("volatile_field").length === 1, "volatile report");
+  const saved = h.events().length;
+  note = "b";
+  await waitFor(() => h.events().length === saved + 4, "real updates");
+  assert.deepEqual(h.events().at(-1).changedFields, ["note"]);
 });
 
 test("reordered or null-versus-absent fields are not updates, and real ones are named in full", () => {
@@ -579,7 +692,7 @@ test("one item cannot fill the file with updates", async (t) => {
 
 test("the file shows the run was alive, with rate limits and clock offset", async (t) => {
   const h = await startHarness(t, {
-    onActivity: () => ({ headers: { "ratelimit-remaining": "985" }, body: { activityEnabled: false, items: [] } }),
+    onActivity: () => ({ headers: { "ratelimit-remaining": "985", "ratelimit-policy": "1000;w=900" }, body: { activityEnabled: false, items: [] } }),
   });
   await waitFor(() => h.transport("poll").length > 2 && h.transport("authenticated").length === 1, "polls");
   await h.nextPolls(2);
@@ -589,7 +702,7 @@ test("the file shows the run was alive, with rate limits and clock offset", asyn
   assert.ok(h.records().every((r) => r.runId === start.runId));
   const poll = h.transport("poll").at(-1);
   assert.equal(poll.activityEnabled, false);
-  assert.equal(poll.rateLimit["ratelimit-remaining"], "985");
+  assert.deepEqual(poll.rateLimit, { "ratelimit-policy": "1000;w=900", "ratelimit-remaining": "985" });
   assert.equal(typeof poll.serverClockAheadMs, "number");
   assert.equal(poll.socketConnected, true);
   assert.ok(!h.logs.some((line) => line.startsWith("[rest] poll")), "routine polls stay off the console");
@@ -601,6 +714,15 @@ test("fills and exits are not saved, even when they carry a signal name", () => 
   }
 });
 
+test("fills named by type are not saved either", () => {
+  const signal = { signalName: "Caller A", alertId: "a" };
+  for (const type of ["entry_filled", "exit_requested", "partial_exit", "sl_triggered", "tp_filled", "closed"]) {
+    assert.deepEqual(extractAlertEvents({ type, ...signal }), []);
+    assert.deepEqual(extractAlertEvents({ type: "event", event: type, data: signal }), []);
+  }
+  assert.equal(extractAlertEvents({ type: "event", event: "signal_received", data: signal }).length, 1);
+});
+
 test("signals sent as a bare array are saved, and unknown frames show nested field names only", async (t) => {
   const h = await startHarness(t, { onActivity: () => ({ body: { items: [] } }) });
   await waitFor(() => h.transport("authenticated").length === 1, "login");
@@ -610,6 +732,45 @@ test("signals sent as a bare array are saved, and unknown frames show nested fie
   const written = JSON.stringify(h.records());
   assert.deepEqual(h.transport("ignored_frame_type")[0].fields, ["type", "data.amount", "data.<key>.size"]);
   assert.ok(!written.includes("987654") && !written.includes("trade-111"));
+});
+
+test("the first few frames of each other type are described by field name only", async (t) => {
+  const h = await startHarness(t, { onActivity: () => ({ body: { items: [] } }) });
+  await waitFor(() => h.transport("authenticated").length === 1, "login");
+  for (const extra of [{}, { reason: "PLANTED" }, { XYZ: { size: 1 } }, { late: 1 }, { later: 1 }]) {
+    h.push({ v: 1, event: "partial_exit", trade_id: "PLANTED", data: { quantity: 987123, ...extra } });
+  }
+  h.push({ type: "position_updates_batch", updates: [{ price: 987123 }, { price: 1, stop: 987123 }] });
+  await waitFor(() => h.transport("ignored_frame_type").length === 4, "descriptions");
+  const summary = await h.stop();
+
+  const described = h.transport("ignored_frame_type");
+  const exits = described.filter((r) => r.type === "partial_exit").map((r) => r.fields);
+  const always = ["v", "event", "trade_id", "data.quantity"];
+  assert.deepEqual(exits, [always, [...always, "data.reason"], [...always, "data.<key>.size"]]);
+  assert.deepEqual(described.at(-1).fields, ["type", "updates.price", "updates.stop"]);
+  assert.equal(summary.frameTypes.partial_exit, 5);
+  assert.ok(!/PLANTED|987123|XYZ/.test(JSON.stringify(h.records()) + h.logs.join()));
+});
+
+test("only the app's own socket address may receive the token", () => {
+  assert.equal(resolveWsUrl("wss://app.relaydesk.io:443/ws"), "wss://app.relaydesk.io/ws");
+  for (const url of [
+    "wss://auth.relaydesk.io/ws",
+    "wss://relaydesk.io/ws",
+    "wss://app.relaydesk.io:8443/ws",
+    "wss://app.relaydesk.io.example.test/ws",
+    "wss://app.relaydesk.io@example.test/ws",
+  ]) {
+    assert.throws(() => resolveWsUrl(url), /app\.relaydesk\.io/, url);
+  }
+});
+
+test("a live run sends the token to no other host, even when called from code", async () => {
+  const signal = AbortSignal.abort();
+  const run = { live: true, readCandidates: () => ["fake"], log: () => {}, signal };
+  await assert.rejects(runListener({ ...run, wsUrl: "wss://auth.example.test/ws" }), /RELAYDESK_WS_URL/);
+  await assert.rejects(runListener({ ...run, baseUrl: "https://auth.example.test" }), /auth\.example\.test/);
 });
 
 test("waits out Retry-After when the socket upgrade is rate limited", async (t) => {
@@ -662,6 +823,35 @@ test("webhook URLs and credentials are never written or shown", async (t) => {
   assert.match(raw.messagePreview, /^before \(<webhook>\), after <webhook>/);
 });
 
+test("less usual webhook and token shapes are removed too", async (t) => {
+  const url = `https://hooks.example.test/${WEBHOOK_SECRET}`;
+  const discord = `https://discord.com/api/webhooks/1/${WEBHOOK_SECRET}`;
+  const item = entry(1, {
+    webhookKey: WEBHOOK_SECRET,
+    webhookUrls: [url],
+    hookUrl: url,
+    webhook: url,
+    webhookConfig: { config: { url }, kind: "discord" },
+    [discord]: true,
+    messagePreview: [
+      `https://relaydesk.io/webhook?token=${WEBHOOK_SECRET}`,
+      `https://app.relaydesk.io/api/hooks/${WEBHOOK_SECRET}`,
+      `https://hooks.slack.com/services/T1/B1/${WEBHOOK_SECRET}`,
+      encodeURIComponent(encodeURIComponent(discord)),
+      `eyJhbGciOiJub25lIn0.${WEBHOOK_SECRET}.sig`,
+    ].join(" "),
+  });
+  const h = await startHarness(t, {
+    listener: { pretty: true },
+    onActivity: () => ({ body: { items: [item] } }),
+  });
+  await waitFor(() => h.events().length === 1, "backlog");
+  await h.stop();
+  assert.ok(!(JSON.stringify(h.records()) + h.logs.join("\n")).includes(WEBHOOK_SECRET));
+  assert.equal(h.events()[0].raw.webhookConfig.kind, "discord");
+  assert.equal(h.events()[0].raw.signalName, "Caller A");
+});
+
 test("callouts written with @ and no spaces are saved unchanged", async (t) => {
   const messagePreview = "BTO XYZ 500c@1.25 exp 1/18, XYZ@250.50, 100P@0.45, avg@2.10";
   const h = await startHarness(t, {
@@ -680,6 +870,47 @@ test("only the owner can read the output file", async (t) => {
   await waitFor(() => h.events().length === 1, "a record");
   const [name] = readdirSync(h.outputDir);
   assert.equal(statSync(join(h.outputDir, name)).mode & 0o777, 0o600);
+});
+
+test("an output file left by an older version becomes private", async (t) => {
+  const h = await startHarness(t, { onActivity: () => ({ body: { items: [] } }) });
+  const [name] = readdirSync(h.outputDir);
+  const path = join(h.outputDir, name);
+  await h.stop();
+  chmodSync(path, 0o644);
+  const stop = new AbortController();
+  stop.abort();
+  await runListener({
+    readCandidates: () => [],
+    baseUrl: "http://127.0.0.1:9",
+    wsUrl: "ws://127.0.0.1:9/ws",
+    outputDir: h.outputDir,
+    log: () => {},
+    signal: stop.signal,
+  });
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+});
+
+test("a failed write does not end the run and is counted", async (t) => {
+  const h = await startHarness(t, { onActivity: () => ({ body: { items: [entry(1)] } }) });
+  await waitFor(() => h.events().length === 1, "backlog");
+  rmSync(h.outputDir, { recursive: true });
+  await h.nextPolls(3);
+  const summary = await h.stop();
+  assert.ok(summary.failedWrites >= 3);
+  assert.equal(h.logs.filter((line) => line.includes("cannot write")).length, 1);
+});
+
+test("the socket waits before trying a refused token again", async (t) => {
+  const h = await startHarness(t, {
+    onActivity: () => ({ body: { items: [] } }),
+    onAuth: () => (h.authFrames.length === 1 ? { type: "auth_error" } : { type: "authenticated" }),
+    listener: { socketTiming: { minReconnectMs: 5, maxReconnectMs: 300 } },
+  });
+  await waitFor(() => h.transport("auth_error").length === 1, "refusal");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(h.authFrames.length, 1);
+  await waitFor(() => h.transport("authenticated").length === 1, "second try");
 });
 
 test("RelayDesk is refused unless live mode is asked for", async () => {
