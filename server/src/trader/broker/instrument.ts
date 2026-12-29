@@ -131,7 +131,19 @@ export function parseOccSymbol(text: string): OptionInstrument | null {
  */
 const DEFAULT_MIN_TICKS: OptionMinTicks = { aboveTick: 0.05, belowTick: 0.01, cutoffPrice: 3 };
 
+/** US stocks trade in cents from $1 up and in hundredths of a cent below it. */
+export const STOCK_MIN_TICKS: OptionMinTicks = { aboveTick: 0.01, belowTick: 0.0001, cutoffPrice: 1 };
+
 const TICK_EPSILON = 1e-9;
+
+const tickAt = (price: number, { cutoffPrice, belowTick, aboveTick }: OptionMinTicks): number =>
+  price < cutoffPrice ? belowTick : aboveTick;
+
+/** The highest price on the grid that is not above `price`; zero when even one tick is. */
+export function floorToTick(price: number, minTicks: OptionMinTicks | null): number {
+  const tick = tickAt(price, minTicks ?? DEFAULT_MIN_TICKS);
+  return Number((Math.floor(price / tick + TICK_EPSILON) * tick).toFixed(4));
+}
 
 /**
  * Snap a per-contract premium onto the instrument's price grid. Buys round up
@@ -143,8 +155,7 @@ export function roundPremiumToTick(
   side: OrderSide,
   minTicks: OptionMinTicks | null
 ): number {
-  const grid = minTicks ?? DEFAULT_MIN_TICKS;
-  const tick = premium < grid.cutoffPrice ? grid.belowTick : grid.aboveTick;
+  const tick = tickAt(premium, minTicks ?? DEFAULT_MIN_TICKS);
   const steps =
     side === 'buy'
       ? Math.ceil(premium / tick - TICK_EPSILON)

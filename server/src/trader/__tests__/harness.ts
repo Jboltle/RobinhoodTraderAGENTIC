@@ -11,7 +11,7 @@ import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from 'fas
 
 import type { OptionType, TradeExecutionMode } from '../../shared/types.js';
 import { TraderEvents } from '../events.js';
-import { optionOnly } from '../broker/instrument.js';
+import { STOCK_MIN_TICKS, optionOnly } from '../broker/instrument.js';
 import { createMcpRegistry, type McpRegistry } from '../broker/registry.js';
 import type {
   Broker,
@@ -74,6 +74,13 @@ export function makeFakeBroker(options: FakeBrokerOptions = {}): FakeBroker {
         ? answer(equityMark, instrument.symbol)
         : answer(optionMark, optionOnly(instrument))
     ),
+    // The same prices as getMark; the adapters' own rules are tested against their wire formats.
+    getBuyQuote: vi.fn<Broker['getBuyQuote']>(async (instrument) => {
+      const price = await (instrument.kind === 'equity'
+        ? answer(equityMark, instrument.symbol)
+        : answer(optionMark, optionOnly(instrument)));
+      return price === null ? null : { price, minTicks: instrument.kind === 'equity' ? STOCK_MIN_TICKS : null };
+    }),
     confirmInstrument: vi.fn<Broker['confirmInstrument']>(async () => undefined),
     getPositions: vi.fn<Broker['getPositions']>(async (kind) =>
       kind === undefined ? positions : positions.filter((p) => p.instrument.kind === kind)

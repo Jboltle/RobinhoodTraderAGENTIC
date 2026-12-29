@@ -32,6 +32,9 @@ vi.mock('../lib/auth', () => ({
   useAuth: () => ({ email: 'owner@example.com', isLoading: false, session: null }),
 }))
 
+const saveSettings = vi.hoisted(() => vi.fn())
+vi.mock('../lib/settingsSync', () => ({ saveSettings }))
+
 const SETTINGS: TradeSettings = {
   executionMode: 'approval',
   equitySmallPct: 1,
@@ -49,6 +52,8 @@ const SETTINGS: TradeSettings = {
   minConfidence: 0.5,
   regularHoursOnly: true,
   allowLottoTrades: false,
+  buyUnpricedCallouts: false,
+  slippagePct: 5,
   followedCallerIds: null,
   maxLossPct: null,
   maxLossUsd: null,
@@ -212,4 +217,21 @@ test('a connected Alpaca account reads Connected and can disconnect', async () =
   expect(utils.card.textContent).toContain('Connected')
   expect(utils.card.textContent).not.toContain('Not connected')
   expect(utils.controls()).toEqual(['Disconnect'])
+})
+
+test('callouts with no stated price are skipped until turned on, and slippage says which buys it is for', async () => {
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  const whenUnpriced = utils.getByLabelText('When a callout states no price') as HTMLSelectElement
+  const slippage = utils.getByLabelText('Slippage (%), for buys with no stated price') as HTMLInputElement
+  expect(whenUnpriced.selectedOptions[0]!.textContent).toBe('Skip it')
+  expect(slippage).toMatchObject({ value: '5', min: '0', max: '10' })
+  expect(slippage.closest('section')!.textContent).toContain('It applies only to buys with no stated price')
+
+  fireEvent.change(whenUnpriced, { target: { value: 'true' } })
+  fireEvent.change(slippage, { target: { value: '2.5' } })
+  fireEvent.click(utils.getByRole('button', { name: 'Save settings' }))
+
+  await waitFor(() =>
+    expect(saveSettings).toHaveBeenCalledWith({ ...SETTINGS, buyUnpricedCallouts: true, slippagePct: 2.5 }, robinhood.id),
+  )
 })

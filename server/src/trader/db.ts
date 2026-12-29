@@ -180,7 +180,10 @@ export interface StoredRecapInsight {
 
 /** The state a pending-approval row moves to once the user acts on it. */
 export interface ApprovalOutcome {
-  readonly kind: Extract<Decision['kind'], 'submitted' | 'execution_failed' | 'rejected'>;
+  readonly kind: Extract<
+    Decision['kind'],
+    'submitted' | 'execution_failed' | 'rejected' | 'risk_rejected'
+  >;
   readonly code: Decision['code'];
   readonly reason: string;
   /** The submitted order for 'submitted'; the unchanged sized order otherwise. */
@@ -1393,6 +1396,8 @@ function toSettings(row: AccountRecord): ResolvedTradeSettings {
     minConfidence: row.minConfidence,
     regularHoursOnly: row.regularHoursOnly,
     allowLottoTrades: row.allowLottoTrades,
+    buyUnpricedCallouts: row.buyUnpricedCallouts,
+    slippagePct: row.slippagePct,
     followedCallerIds: row.followedCallerIds,
     maxLossPct: row.maxLossPct,
     maxLossUsd: row.maxLossUsd,

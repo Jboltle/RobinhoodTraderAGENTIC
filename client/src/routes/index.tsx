@@ -183,9 +183,7 @@ function PendingApprovals({ decisions }: { decisions: Decision[] }) {
         {decisions.map((decision) => (
           <li key={decision.messageId} className="flex flex-wrap items-center gap-3 text-sm">
             <span className="font-semibold text-white">{decision.ticker ?? '—'}</span>
-            <span className="min-w-0 flex-1 truncate text-xs text-ink-400" title={decision.reason}>
-              {decision.reason}
-            </span>
+            <span className="min-w-0 grow basis-60 text-xs text-ink-400">{decision.reason}</span>
             <Outcome decision={decision} />
           </li>
         ))}

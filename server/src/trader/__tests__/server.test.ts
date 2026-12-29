@@ -84,8 +84,8 @@ describe('/api/trades/:messageId/approve|reject', () => {
     side: 'buy' as const,
     assetType: 'equity' as const,
     quantity: 4,
-    orderType: 'market' as const,
-    limitPrice: null,
+    orderType: 'limit' as const,
+    limitPrice: 170,
     option: null,
     orderId: null,
     status: null,
@@ -531,6 +531,27 @@ describe('/api/settings', () => {
 
   it('PUT rejects settings that fail schema validation', async () => {
     expect((await send('PUT', '/api/settings', { minConfidence: 5 })).statusCode).toBe(400);
+  });
+
+  it('GET defaults to skipping callouts with no stated price, with 5% slippage', async () => {
+    const { settings } = (await get('/api/settings')).json() as { settings: Record<string, unknown> };
+    expect(settings).toMatchObject({ buyUnpricedCallouts: false, slippagePct: 5 });
+  });
+
+  it.each([0, 2.5, 10])('PUT stores a slippage of %d%%', async (slippagePct) => {
+    expect((await send('PUT', '/api/settings', { buyUnpricedCallouts: true, slippagePct })).statusCode).toBe(200);
+
+    const { settings } = (await get('/api/settings')).json() as { settings: Record<string, unknown> };
+    expect(settings).toMatchObject({ buyUnpricedCallouts: true, slippagePct });
+  });
+
+  it.each([-0.01, 10.01, 500, '5', null])('PUT rejects a slippage of %j and keeps the stored one', async (slippagePct) => {
+    await send('PUT', '/api/settings', { slippagePct: 3 });
+
+    expect((await send('PUT', '/api/settings', { slippagePct })).statusCode).toBe(400);
+
+    const { settings } = (await get('/api/settings')).json() as { settings: Record<string, unknown> };
+    expect(settings.slippagePct).toBe(3);
   });
 
   it('PUT rejects unknown keys instead of silently stripping them', async () => {
