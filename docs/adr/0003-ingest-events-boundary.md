@@ -1,7 +1,7 @@
 # `ingest_events` as the ingest boundary for RelayDesk
 
 Status: proposed. The RelayDesk version is built in this repo, on the branch
-`relaydesk`, and runs in its own Railway environment, `RelayDesk` (owner's
+`relaydesk`, and runs in its own Railway environment, `callout-trader` (owner's
 decision, Dec 29, 2026). This ADR applies there. The live trader, on `main`,
 does not change until the switch to the new version:
 [ADR-0001](0001-database-as-integration-boundary.md) and
@@ -17,8 +17,8 @@ We keep ADR-0001's rule, that the database is the entire interface between
 capture and trading, and replace the table it runs through. A RelayDesk worker
 stores what it reads in `ingest_events` and never judges or trades. The trader
 judges each event once, in `ingest_verdicts`, then works through it one account
-at a time. The `RelayDesk` environment starts from an empty database with no
-`messages` table, no Listener and no history copied over.
+at a time. The `callout-trader` environment starts from an empty database with
+no `messages` table, no Listener and no history copied over.
 
 **An account here is one connected broker account, not a login.** A login with
 two brokers has two accounts. Each has its own Following and its own full set of
@@ -40,7 +40,7 @@ payload's fields in
 | `ingest_verdicts` | A trigger opens it with the event; then the trader | The claim, `disposition`, `code`, `reason`, `parse` (a Callout), `processed_at` |
 | `account_work` | Trader | One row per account per event: state, claim, attempts, last error |
 | `trades`, `exit_lots` | Trader | One decision per account per event, and the purchases each sell closes |
-| `caller_trims` | Trader | One record per trim message and purchase, so that no message trims twice |
+| `caller_trims` | Trader | What each trim message sold on each account, so that no message trims twice |
 
 ## Capture
 
@@ -152,17 +152,18 @@ payload's fields in
   runs one at a time, in event order.
 - **Only the account's settings decide how much an entry buys.** A share count,
   contract count or dollar amount in the alert is ignored.
-- **Every trim sells the user's own % of what is left of each purchase, and
-  never its last contract** (owner's decision, Dec 29, 2026). That one stays
-  until the Caller is fully out, an own exit or Max Loss fires, or the user
-  closes it.
+- **Every trim sells the user's own % of what is left of the whole position, and
+  never its last contract** (owner's decision, Dec 29, 2026). The position is
+  every buy of one contract from one Caller on one account, so one contract
+  stays in total, not one per purchase. It stays until the Caller is fully out,
+  an own exit or Max Loss fires, or the user closes it.
   - The % is `closeOrTrimPct`. It applies to automatic "Close or trim" updates
     and to the Caller's own trims alike. It has no default, and an account that
     copies exits needs it before it can trade.
   - A number in the message, such as "Sold 2 of 10", never sets a trim's size.
-  - What is left is worked out while the purchase is locked, less every sale
-    that is sending, working or unanswered. Two quick updates therefore never
-    count the same contracts twice.
+  - What is left is worked out while all of the position's purchases are locked,
+    less every sale that is sending, working or unanswered. Two quick updates
+    therefore never count the same contracts twice.
   - #18 has the rest, under "How much a trim sells": fractions, waiting trims
     and trims beside other exits.
 - **An unpriced entry is skipped unless the account turned it on.**
