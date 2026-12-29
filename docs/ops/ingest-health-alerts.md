@@ -87,7 +87,7 @@ health.markContact();
 
 Do not mark contact on an error, a 401 or a Firebase token refresh alone. An expired login has to go stale. Then set `HEALTHCHECKS_WORKER_URL` on the worker's Railway service, and list it in `railway.ts` when that service is added.
 
-**In the trader**, change `latestIngestAt()` in [`db.ts`](../../server/src/trader/db.ts) to read `ingest_events.captured_at`, newest `occurred_at` first. It runs once a minute, so `occurred_at` needs an index.
+**In the trader**, change `latestIngestAt()` in [`db.ts`](../../server/src/trader/db.ts) to read the newest `ingest_events.captured_at`, and add an index on that column, because the query runs once a minute. Do not sort by `occurred_at` as the `messages` version does with `sent_at`: it can be null, and an event without a time would not count as ingest.
 
 ## When an alert fires
 
