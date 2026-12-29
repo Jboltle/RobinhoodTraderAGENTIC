@@ -3,18 +3,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RelayDeskRequestError } from '../activityClient.js';
 import { RelayDeskAuthError } from '../auth.js';
 import { FetchRequests } from '../fetchRequests.js';
+import { pause } from '../pause.js';
 import type { IngestEvent } from '../types.js';
 import {
   CAUTIOUS_INTERVAL_MS,
   CAUTIOUS_PERIOD_MS,
+  FETCHES_PER_OLDER_PAGE,
   FAILURE_BACKOFF_MAX_MS,
   FAILURE_BACKOFF_MIN_MS,
   FILL_GAP_MS,
   IngestWorker,
   RATE_LIMIT_BACKOFF_MIN_MS,
+  SIGNAL_FETCH_GAP_MS,
 } from '../worker.js';
 
 const HOUR_MS = 60 * 60_000;
+const SLOW_ANSWER_MS = 8_000;
 const TRADER_STALENESS_WINDOW_MS = 2 * 60_000;
 
 const reader = {
@@ -96,6 +100,32 @@ describe('fetching on request', () => {
     await advance(HOUR_MS);
     expect(fetchNew).toHaveBeenCalledTimes(1);
     running = Promise.resolve();
+  });
+
+  it('fetches at most once a second for signals, starting with the first at once', async () => {
+    await start();
+    const frameIntervalMs = 100;
+    const seconds = 10;
+    for (let sentMs = 0; sentMs < seconds * SIGNAL_FETCH_GAP_MS; sentMs += frameIntervalMs) {
+      requests.request('signal');
+      await advance(0);
+      if (sentMs === 0) expect(fetchNew).toHaveBeenCalledTimes(2);
+      await advance(frameIntervalMs);
+    }
+    expect(fetchNew.mock.calls.length).toBeLessThanOrEqual(1 + seconds + 1);
+    expect(fetchNew.mock.calls.length).toBeGreaterThanOrEqual(seconds);
+  });
+
+  it('limits signals while fetches fail, too', async () => {
+    fetchNew.mockRejectedValue(new Error('502'));
+    await start();
+    requests.request('signal');
+    await advance(0);
+    requests.request('signal');
+    await advance(SIGNAL_FETCH_GAP_MS - 1);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(fetchNew).toHaveBeenCalledTimes(3);
   });
 
   it('stops promptly on shutdown', async () => {
@@ -272,5 +302,64 @@ describe('a missed period', () => {
     await start();
     await advance(HOUR_MS);
     expect(fillNext).not.toHaveBeenCalled();
+  });
+
+  /** Every fetch ends with the next regular check already due, as when RelayDesk answers slowly. */
+  const alwaysDue = (): void => {
+    fetchNew.mockImplementation(async (signal) => {
+      requests.request('regular_check');
+      await pause(SLOW_ANSWER_MS, signal);
+      return [];
+    });
+  };
+
+  it('gets a page after every few checks when RelayDesk is too slow to leave time between them', async () => {
+    alwaysDue();
+    await start();
+    await advance(2 * FETCHES_PER_OLDER_PAGE * SLOW_ANSWER_MS);
+
+    expect(fillNext).toHaveBeenCalledTimes(2);
+    expect(fetchNew.mock.calls.length).toBeGreaterThanOrEqual(2 * FETCHES_PER_OLDER_PAGE);
+  });
+
+  it('goes on during the slow hour after a rate limit', async () => {
+    fetchNew.mockRejectedValueOnce(new RelayDeskRequestError('slow down', 429));
+    await start();
+    await advance(RATE_LIMIT_BACKOFF_MIN_MS);
+    for (let check = 0; check < 2 * FETCHES_PER_OLDER_PAGE; check += 1) {
+      requests.request('regular_check');
+      await advance(CAUTIOUS_INTERVAL_MS);
+    }
+
+    expect(fillNext).toHaveBeenCalledTimes(2);
+  });
+
+  it('interrupts its page only for a signal, and then still owes one', async () => {
+    let fillSignal = new AbortController().signal;
+    fillNext.mockImplementation(
+      (signal) =>
+        new Promise((_resolve, reject) => {
+          fillSignal = signal;
+          signal.addEventListener('abort', () => reject(signal.reason));
+        })
+    );
+    await start();
+    await advance(FILL_GAP_MS);
+    requests.request('regular_check');
+    requests.request('socket_connected');
+    await advance(SLOW_ANSWER_MS);
+    expect(fillSignal.aborted).toBe(false);
+
+    requests.request('signal');
+    await advance(0);
+    expect(fillSignal.aborted).toBe(true);
+    expect(fetchNew).toHaveBeenCalledTimes(2);
+
+    fillNext.mockClear();
+    for (let check = 0; check < FETCHES_PER_OLDER_PAGE; check += 1) {
+      requests.request('regular_check');
+      await advance(SIGNAL_FETCH_GAP_MS);
+    }
+    expect(fillNext).toHaveBeenCalledTimes(1);
   });
 });

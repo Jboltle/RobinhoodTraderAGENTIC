@@ -6,7 +6,7 @@ Ingest can stop without anything looking broken: the dashboard loads, `/health` 
 | --- | --- | --- | --- |
 | `worker-contact` | Is the ingest worker alive and reaching its upstream? | The ingest worker | No successful upstream read for 5 minutes, at any hour, or the worker stops reporting |
 | `ingest-freshness` | Are rows landing in our database? | The trader | No new row for 60 minutes of market hours, or the trader stops reporting |
-| `ingest-notices` | Did something happen that needs a person? | Both | Each time: a gap that was never read, or ingest still stale after another 60 market minutes |
+| `ingest-notices` | Did something happen that needs a person? | Both | Each time: a gap that was never read, a catch-up that made no progress for 10 minutes, or ingest still stale after another 60 market minutes |
 
 **Status.** The code is not switched on anywhere. `ingest-freshness` works in the trader today and reads `messages`. `worker-contact` and gap alerts need the RelayDesk worker to call them. See [Moving to callout-trader](#moving-to-callout-trader).
 
@@ -131,6 +131,7 @@ Mark contact only after a read that succeeded, and for socket traffic only while
 | `worker-contact` stopped pinging | Whether the worker's Railway deployment is running or crash-looping, and its last log lines. |
 | `ingest-freshness` reported a failure | `worker-contact` first. If that is healthy, compare RelayDesk's Activity page with our newest rows. New items there and none here means the worker is dropping them. Nothing new there means a quiet room. |
 | `ingest-freshness` stopped pinging | Whether the trader is running, and its log for `health ping not delivered`, which gives the cause. |
+| `ingest-notices`: `CATCH-UP STALLED` | RelayDesk's Activity page since the time named, for exits. Then the worker's log: 429s, failed fetches, or `an event breaks a database rule`. The worker keeps trying. |
 | `ingest-notices`: `INGEST GAP` | RelayDesk's Activity page for the period named, for calls and exits we never read. |
 | `ingest-notices`: `Still stale` | As for `ingest-freshness`. The outage or quiet spell has not ended. |
 

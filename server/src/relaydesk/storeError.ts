@@ -1,5 +1,7 @@
-/** Postgres error classes for a value it cannot hold: bad data, a broken constraint, or over a size limit. */
-const REFUSED_VALUE_CLASSES: ReadonlySet<string> = new Set(['22', '23', '54']);
+/** Postgres error classes for a value it cannot hold: bad data, or over a size limit. */
+const REFUSED_VALUE_CLASSES: ReadonlySet<string> = new Set(['22', '54']);
+/** A broken constraint. */
+const BROKEN_RULE_CLASS = '23';
 const SQLSTATE = /^[0-9A-Z]{5}$/;
 
 /**
@@ -19,9 +21,20 @@ export class StoreError extends Error {
 
   /** The database works but will never take this value, so retrying cannot help. */
   get isRefusedValue(): boolean {
-    return this.code !== null && SQLSTATE.test(this.code) && REFUSED_VALUE_CLASSES.has(this.code.slice(0, 2));
+    return this.errorClass !== null && REFUSED_VALUE_CLASSES.has(this.errorClass);
+  }
+
+  /** The rule may be the mistake, not the value, so the value must be kept and tried again. */
+  get isBrokenRule(): boolean {
+    return this.errorClass === BROKEN_RULE_CLASS;
+  }
+
+  private get errorClass(): string | null {
+    return this.code !== null && SQLSTATE.test(this.code) ? this.code.slice(0, 2) : null;
   }
 }
+
+export const isBrokenRule = (err: unknown): err is StoreError => err instanceof StoreError && err.isBrokenRule;
 
 export function toStoreError(err: unknown): StoreError {
   if (err instanceof StoreError) return err;

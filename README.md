@@ -178,15 +178,16 @@ Both need `RELAYDESK_FIREBASE_API_KEY` and `RELAYDESK_FIREBASE_REFRESH_TOKEN` (s
 
 - **One row per event.** `external_id` is the activity item's id, and a repeat insert is ignored, so it does not matter what found an item or how often. Only `GET /api/activity` stores events.
 - **Three things ask for a fetch**, and all lead to the same one, one at a time:
-  - A signal frame on RelayDesk's socket: at once, then after 1 and 3 seconds until an entry for its symbol is stored. Frames for the same symbol within 5 seconds count as one callout.
+  - A signal frame on RelayDesk's socket: at once, then after 1 and 3 seconds until an entry for its symbol is stored. Frames for the same symbol within 5 seconds count as one callout, and a burst of signals gets at most one fetch a second.
   - Every connection of the socket.
   - A regular check every `RELAYDESK_CHECK_INTERVAL_SECONDS` in market hours (5 by default, the pace of RelayDesk's own Activity screen) and every 4 minutes outside them, which keeps the worker-contact alert quiet. RelayDesk's socket seems to announce only entries a bot follows, so exits depend on this check.
 - **It slows down when told to.** After a `429` it waits as long as RelayDesk asks, or a minute and then longer if it does not say or refuses again, then slows the regular check to every 30 seconds for an hour. After other failures it retries within 30 seconds. A signal or reconnect skips every wait except one RelayDesk asked for. `Retry-After` is honored up to 15 minutes. Rate-limit headers are logged hourly and on every failure.
-- **New events are stored at once, even after an outage.** It reads pages until it reaches a stored event. If that is too far back, it saves the missed period in `ingest_status`, stores the newest events, and fills the rest a page at a time between fetches. A restart resumes the fill. The very first run reads back 24 hours.
+- **New events are stored at once, even after an outage.** It reads pages until it reaches a stored event. If that is too far back, it saves the missed period in `ingest_status`, stores the newest events, and fills the rest a page at a time between fetches. At least every third fetch is followed by a page, which only a signal can interrupt, so slow answers or a `429` cannot hold it up. If the period gets no shorter for 10 minutes, the worker logs `CATCH-UP STALLED` and sends a one-off alert. A restart resumes the fill. The very first run reads back 24 hours.
 - **A period it cannot fill is saved in `ingest_gaps`**, logged as `INGEST GAP` and sent as a one-off alert ([ingest health alerts](docs/ops/ingest-health-alerts.md)). That happens after 300 requests, or when RelayDesk's history ends too soon. Every start repeats the alert until `acknowledged_at` is set.
 - **An event the database refuses** is stored without its content and judged `failed`, so it cannot block the others. The error log gives its id and code, never the message text.
+- **An event that breaks a database rule** (Postgres error class 23) counts as an outage, because the rule may be the mistake. The events beside it are stored, and it is read again, also after a restart, until it can be stored. While it is among the newest events, health turns red. If the rule is never fixed, it ends as a gap.
 - **A signal is not a Caller.** One Caller can have several `signalId`s, so `raw` keeps the signal and `caller_id` stays empty until the grouping is decided. Nobody can follow an event without a Caller, so nothing stored here can trade yet.
-- **First write wins.** If RelayDesk changes an entry later under the same id, the change is logged and the stored row stays. If it reuses the id for something else, such as an exit, that is logged and stored as a second event.
+- **First write wins.** If RelayDesk later changes an entry, or a message whose text and time stay the same, the change is logged and the stored row stays. If it reuses the id for something else, such as an exit, that is logged and stored as a second event.
 - **Healthy means read and stored.** The worker-contact alert counts only a fetch that got a usable page and saved everything new.
 - **It wakes the trader** with `pg_notify` on `ingest_events_captured` once new rows are committed.
 - **A rejected login stops ingest, not the process.** The worker logs `INGEST STOPPED` at once and then hourly, and makes no more requests. Set a new `RELAYDESK_FIREBASE_REFRESH_TOKEN` and restart it. Outages are retried without a restart.
@@ -402,7 +403,7 @@ To turn on a service, one at a time and the worker first:
 | `NODE_ENV` | trader, worker | The file, as a fixed value |
 | `RH_TOKENS_VAULT_KEY` | trader | The owner: a new one from `openssl rand -hex 32`, **never production's** |
 | `JEV_API_KEY` | trader | The owner: a separate key, **never production's**. The trader does not start without it |
-| `LLM_MODEL` | trader, worker | Anyone; it is not a secret |
+| `LLM_MODEL` | trader | Anyone; it is not a secret |
 | `RELAYDESK_FIREBASE_API_KEY`, `RELAYDESK_FIREBASE_REFRESH_TOKEN` | worker | The owner, from a signed-in RelayDesk tab. The refresh token is a login |
 | `HEALTHCHECKS_WORKER_URL`, `HEALTHCHECKS_NOTICE_URL` | worker | The owner, from Healthchecks.io. Treat them as secrets |
 

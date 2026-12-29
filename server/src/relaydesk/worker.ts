@@ -18,6 +18,10 @@ export const FAILURE_BACKOFF_MIN_MS = 5 * SECOND_MS;
 export const FAILURE_BACKOFF_MAX_MS = 30 * SECOND_MS;
 /** Between the pages of a missed period. With the regular check, about half of the rate limit seen: 1,000 requests per 15 minutes. */
 export const FILL_GAP_MS = 2 * SECOND_MS;
+/** Then a missed period gets a page even if the next fetch is due already. Otherwise a slow RelayDesk would leave it no time. */
+export const FETCHES_PER_OLDER_PAGE = 3;
+/** A burst of signals must not use up the rate limit. */
+export const SIGNAL_FETCH_GAP_MS = SECOND_MS;
 
 /** First wait after a 429 that does not say how long to wait. */
 export const RATE_LIMIT_BACKOFF_MIN_MS = 60 * SECOND_MS;
@@ -31,7 +35,7 @@ export const CAUTIOUS_PERIOD_MS = 60 * 60 * SECOND_MS;
 
 /** When the next fetch may start, counted from the last. The later ones include the earlier. */
 interface FetchDelay {
-  /** Nothing fetches before this, because RelayDesk asked us to wait. */
+  /** Nothing fetches before this: RelayDesk asked us to wait, or a signal just had its fetch. */
   readonly holdMs: number;
   /** A signal or a reconnect fetches at once after `holdMs`; the regular check only after this. */
   readonly regularCheckMs: number;
@@ -65,6 +69,8 @@ interface IngestWorkerDeps {
 export class IngestWorker {
   private consecutiveFailures = 0;
   private cautiousUntil = 0;
+  private fetchesSinceOlderPage = 0;
+  private lastSignalFetchAt = -Infinity;
 
   constructor(private readonly deps: IngestWorkerDeps) {}
 
@@ -72,16 +78,18 @@ export class IngestWorker {
   async run(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       const delay = await this.fetchOnce(signal);
-      await this.waitAndFill(delay, signal);
+      await this.waitAndFill(this.spaceSignals(delay), signal);
     }
   }
 
   private async fetchOnce(signal: AbortSignal): Promise<FetchDelay> {
     const { reader, requests, onFetched } = this.deps;
     const reasons = requests.take();
+    if (reasons.includes('signal')) this.lastSignalFetchAt = performance.now();
     try {
       const stored = await reader.fetchNew(signal);
       this.consecutiveFailures = 0;
+      this.fetchesSinceOlderPage = reader.hasMissedPeriod ? this.fetchesSinceOlderPage + 1 : 0;
       onFetched(stored);
       return this.delayAfterSuccess();
     } catch (err) {
@@ -97,15 +105,18 @@ export class IngestWorker {
     for (;;) {
       const waitedMs = performance.now() - startedAt;
       const { wanted, untilMs } = this.nextStep(delay, waitedMs);
-      if (signal.aborted || waitedMs >= delay.maxMs || wanted?.aborted) return;
+      if (signal.aborted || waitedMs >= delay.maxMs) return;
 
-      const wake = wanted ? AbortSignal.any([signal, wanted]) : signal;
-      const remainingMs = untilMs - waitedMs;
       // While fetches fail, a fill would only add to the trouble.
-      const isFillDue =
-        this.consecutiveFailures === 0 && reader.hasMissedPeriod && this.fillGapMs <= remainingMs;
-      await pause(isFillDue ? this.fillGapMs : remainingMs, wake);
-      if (!isFillDue || wake.aborted) continue;
+      const canFill = this.consecutiveFailures === 0 && reader.hasMissedPeriod;
+      if (!canFill || !this.isOlderPageOwed) {
+        if (wanted?.aborted) return;
+        const wake = wanted ? AbortSignal.any([signal, wanted]) : signal;
+        const remainingMs = untilMs - waitedMs;
+        const isFillDue = canFill && this.fillGapMs < remainingMs;
+        await pause(isFillDue ? this.fillGapMs : remainingMs, wake);
+        if (!isFillDue || wake.aborted) continue;
+      }
       const slowdown = await this.fillOnce(signal);
       if (!slowdown) continue;
       delay = slowdown;
@@ -123,17 +134,28 @@ export class IngestWorker {
 
   /** Returns a new delay only when RelayDesk wants us to slow down; any other failure must not hold up live alerts. */
   private async fillOnce(signal: AbortSignal): Promise<FetchDelay | null> {
-    // A signal does not wait for a page of old events.
-    const fillSignal = AbortSignal.any([signal, this.deps.requests.wanted('urgent')]);
+    // A signal does not wait for a page of old events. Anything else does, or the period might never be read.
+    const fillSignal = AbortSignal.any([signal, this.deps.requests.wanted('signal')]);
     try {
       await this.deps.reader.fillNext(fillSignal);
+      this.fetchesSinceOlderPage = 0;
       return null;
     } catch (err) {
+      if (!fillSignal.aborted) this.fetchesSinceOlderPage = 0;
       if (isRateLimited(err)) return this.delayAfterFailure(err, 'fetching a missed period failed', signal);
       if (isRejectedLogin(err)) throw err;
       if (!fillSignal.aborted) log.error('fetching a missed period failed', errorFields(err));
       return null;
     }
+  }
+
+  private get isOlderPageOwed(): boolean {
+    return this.fetchesSinceOlderPage >= FETCHES_PER_OLDER_PAGE && !this.deps.requests.wanted('signal').aborted;
+  }
+
+  private spaceSignals(delay: FetchDelay): FetchDelay {
+    const remainingMs = this.lastSignalFetchAt + SIGNAL_FETCH_GAP_MS - performance.now();
+    return { ...delay, holdMs: Math.max(delay.holdMs, remainingMs) };
   }
 
   private get isCautious(): boolean {
