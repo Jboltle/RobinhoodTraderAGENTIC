@@ -162,13 +162,13 @@ Supporting stock callouts would be a new decision for the owner.
 
 ### One call from two sources (proposal)
 
-**Proposed, not decided.** Two RelayDesk sources can post the same call 8 to 20 seconds apart, under different ids. Each source is a Caller here, so an account that follows both would buy twice.
+**Proposed, not decided.** Two RelayDesk sources can post the same call less than 20 seconds apart, under different ids. Each source is a Caller here, so an account that follows both would buy twice.
 
 **An entry is a repeat of the same call when all of these hold:**
 
 1. It names exactly the same contract: symbol, call or put, strike and expiration.
 2. It comes from a **different source** (`signalId`).
-3. Its `occurredAt` is within **60 seconds** of the first one's, earlier or later. Capture time doesn't count, because polling shifts it.
+3. It was posted **less than 20 seconds** before or after the first one, by `occurredAt`. Capture time doesn't count, because polling shifts it.
 4. This account already has a buy from the first one: waiting for approval, sending, working or filled, or ended after it was sent. If the first was skipped or refused before anything was sent, the second is judged on its own.
 
 The repeat is not bought. It is recorded as `duplicate_call`, with a link to the first buy, and Activity says "Same call as Avery's, 12 seconds earlier. Bought once."
@@ -176,7 +176,7 @@ The repeat is not bought. It is recorded as `duplicate_call`, with a link to the
 **Why this doesn't block a real Average:**
 
 - An entry from the **same source** is never a repeat, however soon it comes.
-- The second entries seen came about 15 hours later, and 60 seconds is three times the longest gap seen between two sources.
+- The second entries seen came about 15 hours later, far outside the window.
 - An Average that both sources post is again one call: the first is handled as a second entry, and the other is its repeat.
 
 **What follows from it:**
@@ -185,11 +185,18 @@ The repeat is not bought. It is recorded as `duplicate_call`, with a link to the
 - **The other source is remembered through the link.** A later entry from either one, in a contract still held from that call, counts as a second entry of the same Caller.
 - **Each broker account decides for itself.** An account that follows only one of the two buys as usual. An account's work runs one row at a time, so the two can't pass this check together.
 - **Prices are not compared.** The two may state different ones, or one may state none.
-- **The cost:** two Callers who independently call one contract within a minute give one buy instead of two.
+- **What it costs:** two Callers who independently call one contract less than 20 seconds apart give one buy instead of two. None did in the capture.
+- **What it misses:** a repeat posted 20 seconds later or more is bought as a call of its own.
 
 The per-ticker cooldown, 5 minutes by default, already stops most of these. It is not enough: users can shorten it or turn it off, it doesn't count a buy that waits for approval, and it also blocks other contracts of that ticker.
 
-**To check before deciding:** in the full capture, how many pairs from different sources lie between 20 and 60 seconds apart, and between 1 and 5 minutes. The window should end where there are almost none.
+**Why 20 seconds:** pairs of entries in the capture with the same contract from different sources, out of 1,107 entries that name a contract:
+
+| Posted apart | Pairs | From |
+| --- | --- | --- |
+| Under 20 seconds | 49 | All from the same two feeds of one Caller |
+| 20 to 60 seconds | 1 | Two different Callers |
+| 1 to 5 minutes | 2 | About what chance gives |
 
 ### Which exit rules apply
 
@@ -589,7 +596,7 @@ Without test 6 they can cost at most $50.01.
 - **Per broker account**: one login with two brokers and one callout. One follows the Caller and buys, the other doesn't and gets no trade. With both following, each uses its own size, limits and no-price setting. With one broker hung, the other still submits on time.
 - **Saved exit rules**: one account, one Caller, two purchases, only the first with `exit_rules`. An exit on time, a late exit, a possible exit, a target and a Max Loss breach each follow the right rules for each purchase. Copying a 20% Max Loss onto a position down 25% sells nothing, including when the copy commits in the middle of a Max Loss check. A later edit reaches that position only if the user accepts the offer. A live account with one open purchase lacking Max Loss fails the live check.
 - **Max Loss in dollars**: with a $200 limit, two purchases of one contract from one Caller, each down $120, are both sold. They are not sold if they came from different Callers, sit on different broker accounts, or if one has saved rules that differ. One down $250 and one up $100 are kept. A purchase with a saved limit of off is never sold by the others' limit.
-- **One call from two sources** (if adopted): the same contract from two sources 8, 20 and 59 seconds apart is bought once, in either order, in one poll or two, and while the first waits for approval. At 61 seconds, from the same source, or in another contract, both are bought or judged as usual. If the first was skipped, the second is judged on its own. An account following one of them buys once.
+- **One call from two sources** (if adopted): the same contract from two sources 8 and 19 seconds apart is bought once, in either order, in one poll or two, and while the first waits for approval. At 20 seconds, from the same source, or in another contract, both are bought or judged as usual. If the first was skipped, the second is judged on its own. An account following one of them buys once.
 - **Size**: the same entry with and without a share count, contract count or dollar amount buys the same quantity.
 - **No-price seam**: one unpriced event, one account with the setting off and one with it on, gives one skip and one limit buy within that account's slippage. No quote, a zero quote and a failed quote read each send nothing, on arrival and on approval. After rounding, in either adapter, the limit is never above the maximum and never below the quote; when no price step fits between them, nothing is sent.
 - **No unbounded buy**: hand `submitOrder` a market buy and a limit buy with no price, and insert both as trades. Every one is refused and the fake broker receives nothing.
