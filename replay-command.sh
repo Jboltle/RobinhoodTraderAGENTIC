@@ -2,8 +2,8 @@ bash <<'PR21_REPLAY'
 set -eu
 REPO=${REPO:-/workspace}
 OUT=${OUT:-$REPO/discord-test/relaydesk-capture/out}
-SHA=${SHA:-143e9b33d5f82f71c75fa7b2eb4376d6cd9c81d5}
-BASE=${BASE:-976e1bc477f45d7f85261bfeb075d2c6754548fd}
+SHA=${SHA:-6a31e1683386327f6bd6d0bb2cf33733dfaeb5d0}
+BASE=${BASE:-721758fab16143a51bd6f78285712c1e991f4592}
 fail() { echo "STOPPED: $1"; exit 1; }
 
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' </dev/null || fail "needs Node 22 or newer"
@@ -168,6 +168,7 @@ function compareWithBase(item: Item, after: Verdict): void {
   const { name, says } = layout;
   add(`card|${name}: ${from === to ? `${from}, unchanged` : `${from} -> ${to}`}`);
   add(`cardTotal|${says}, on cards`);
+  if (isExit(after)) add(`cardContract|${name}: ${contractAgainstText(after, text, Date.parse(String(item.occurredAt)))}`);
   if (isExit(before)) add(`cardTotal|${before.kind}, before`);
   if (isExit(after)) add(`cardTotal|${after.kind}, after`);
   if (isExit(before) && before.kind === says && !(isExit(after) && after.kind === says)) add(`cardTotal|${says}, lost`);
@@ -179,6 +180,22 @@ function compareWithBase(item: Item, after: Verdict): void {
     const wording = Object.entries(CARD_BODY_WORDING).filter(([, pattern]) => pattern.test(body)).map(([label]) => label);
     for (const label of wording.length > 0 ? wording : ['none of these']) add(`cardBody|${name}: ${label}`);
   }
+}
+
+/** Is the contract the mapper read the one that plain patterns find on the card? Says which part differs, never the value. */
+function contractAgainstText(exit: Exit, text: string, at: number): string {
+  const { target } = exit;
+  if (target.kind !== 'contract') return 'no full contract read';
+  const read = contractKey(target.ticker, target.option).split(' ');
+  const named = [...new Set(contractsInText(text, at))].map((contract) => contract.split(' '));
+  if (named.length === 0) return 'layout unknown to this check';
+  const partsApart = named.map((contract) => ['ticker', 'date', 'strike', 'call/put'].filter((_, index) => contract[index] !== read[index]));
+  if (partsApart.every((parts) => parts.length === 0)) return 'same contract';
+  const nearest = [...partsApart].sort((a, b) => a.length - b.length)[0] ?? [];
+  const days = Math.abs(Date.parse(read[1] ?? '') - Date.parse(named[0]?.[1] ?? '')) / DAY_MS;
+  const gap = nearest.includes('date') ? ` by ${bucketOf(days, [[1, '1 day'], [7, '2 to 7 days'], [62, '8 to 62 days']], 'more than 62 days')}` : '';
+  const count = named.length === 1 ? 'text names one contract' : 'text names several contracts';
+  return `DIFFERENT, ${count}, ${nearest.length === 0 ? 'one of them the same' : `nearest differs in ${nearest.join(' and ')}${gap}`}`;
 }
 
 function printCardCheck(): void {
@@ -493,6 +510,7 @@ async function main(): Promise<void> {
   print('INVALID ALERTS', 'invalid');
   printCardCheck();
   print('EVERY BOT CARD, BEFORE AND AFTER', 'card');
+  print('CONTRACT READ, AGAINST THE TEXT OF THE CARD', 'cardContract');
   print('FULL-EXIT CARDS REFUSED NOW: SALE WORDING BELOW THE FIRST LINE (one card can count twice)', 'cardBody');
   print('HAND-WRITTEN MESSAGES THAT CHANGED', 'handChange');
   explainMissingEntries(items, verdicts);
