@@ -18,7 +18,25 @@ const CLOSE_OR_TRIM =
 /** "✂️ TRIM +25% — XYZ 100C · Jan 16" */
 const HEADED_CARD = /\b(?:TRIM|SOLD ALL)\b[^—\nA-Za-z]{0,20}—\s*[A-Z]{1,6}\s+\d+(?:\.\d+)?[CP]\s*·/;
 /** "Trimming XYZ 100 C 1/16", then "Value: @2.80" */
-const TRIMMING_CARD = /^\W*Trimming [A-Z]{1,6} \d+(?:\.\d+)? ?[CP] \d{1,2}[./]\d{1,2}(?:\/\d{2,4})?\s*\|?\s*Value:/m;
+const TRIMMING_CARD =
+  /^\W*Trimming [A-Z]{1,6} \d+(?:\.\d+)? ?[CP] \d{1,2}[./-]\d{1,2}(?:\/\d{2,4})?\s*\|?\s*Value:[^\n]*/m;
+/** Where a card names its contract. The ticker is never another word there, so "NOW" is one too. */
+const CONTRACT_SLOTS = [
+  /(—\s*)([A-Z]{1,6}\s+\d+(?:\.\d+)?[CP]\s*·)/g,
+  /^(\W*Trimming )([A-Z]{1,6} \d+(?:\.\d+)? ?[CP] \d)/gm,
+  /^([^\w\n$]*)([A-Z]{1,6} \d+(?:\.\d+)?[CP] \d{4}-\d{2}-\d{2}\b)/gm,
+];
+
+/** The bot adds this once a trim pays for the rest. Its "can no" is not about the sale. */
+const STOP_NOTE =
+  /\bStop moved to break-?even\.\s*Trim filled at [^\n—]{1,80}—[^\n.]{0,80}\bcan no\b[^\n.]{0,80}\.[^\S\n]*$/gim;
+/** The Caller's own remarks at the end of a Trimming card. */
+const TRIMMING_NOTES = /^\W*Notes:[\s\S]*/m;
+/** A note that is about the sale, or that may take it back. */
+const NOTE_ON_SALE =
+  /\b(?:trim\w*|sell\w*|sold|sale|exit\w*|clos(?:e|ed|ing)|fill(?:ed|s)?|out|plan\w*|wait(?:ing)?|yet)\b|\b(?:do|doing|did|take|taking)\s+(?:it|this|that)\b|^(?:\W*Notes:)?\W*(?:if|when|once|unless)\b/i;
+const TAKEN_BACK =
+  /\b(?:ignore|disregard|typo|wrong|correction|cancel\w*|mistake|scratch|instead|meant|nvm|never\s?mind|hold off|oops|my bad|delete|(?:an?|just|only) (?:plan|idea)|no(?:t my)? trade|actually an? (?:put|call))\b/i;
 
 const SOLD_TOTAL = /\bsold\s+(\d+)\s+of\s+(\d+)\b(?!\/)/gi;
 const STILL_RUNNING = /\b(\d+)\s+still\s+running\b/gi;
@@ -32,12 +50,33 @@ const ADDED_FULL_EXIT =
 /** "Closed XYZ": the words may be in any case, the ticker may not. */
 const ADDED_TICKER_EXIT =
   /\b(?:[Cc]los(?:ed|ing)|CLOSED|[Ee]xit(?:ed|ing)|EXITED)\s+(?:(?:my|the)\s+)?(?:\$[A-Za-z]|[A-Z]{2,5}\b)/;
+/** "Out of principal, risk free runners": the stake is out, the runners are not. */
+const STAKE_OUT =
+  /(?<!\b(?:[Aa]ll|[Ff]ully|[Cc]ompletely|[Ii]'?m|am)\s)\b[Oo]ut of [a-z]+,?\s+(?:and\s+)?(?:with\s+)?risk[\s-]free runners?\b/g;
 const TRIM_WORDS = /\b(?:trimm(?:ed|ing)|trim)\b(?:\s+(?:some|half|most))?|\brunners? only\b/gi;
 const KEEPS_SOME =
   /\b(?:still|hold(?:ing)?|keep(?:ing)?|kept|runners?|(?<!(?:nothing|none)\s)left|leaving|half|partials?|some|most|except|besides|but|minus|swinging|riding)\b/i;
 
 /** The card without its "Close or trim" line, whose "or" is not a doubt. */
 export const withoutCloseOrTrim = (text: string): string => text.replace(CLOSE_OR_TRIM, ' ');
+
+/**
+ * The part of the text in which a word such as "can", "next" or "?" casts doubt
+ * on the sale. A Trimming card with a price states a sale that was made, so its
+ * notes count only where they are about that sale.
+ */
+export function openToDoubt(text: string): string {
+  const words = withoutCloseOrTrim(text).replace(STOP_NOTE, ' ');
+  const isPricedTrim = /Value:.*\d/.test(words.match(TRIMMING_CARD)?.[0] ?? '');
+  return isPricedTrim ? words.replace(TRIMMING_NOTES, notesOnSale) : words;
+}
+
+const notesOnSale = (notes: string): string =>
+  notes
+    .replace(STAKE_OUT, ' ')
+    .split(/(?<=[.!?])\s+|\n+/)
+    .filter((sentence) => NOTE_ON_SALE.test(sentence))
+    .join('\n');
 
 const isUpdate = (text: string): boolean => withoutCloseOrTrim(text) !== text;
 
@@ -60,10 +99,13 @@ export function readCard(text: string, occurredAt: Date): ExitReading | UnclearR
     return unclear('says fully out, but also that some is left');
   }
 
-  if (!isFullExit && (ADDED_FULL_EXIT.test(words) || ADDED_TICKER_EXIT.test(words)))
+  if (TAKEN_BACK.test(words)) return unclear('may take back what the card says');
+
+  const besideStake = words.replace(STAKE_OUT, ' ');
+  if (!isFullExit && (ADDED_FULL_EXIT.test(besideStake) || ADDED_TICKER_EXIT.test(besideStake)))
     return unclear('adds a full exit to a card that says otherwise');
 
-  const reading = readTarget(words, occurredAt);
+  const reading = readTarget(withMarkedTickers(words), occurredAt);
   if ('problem' in reading) return unclear(reading.problem);
   if (reading.target.kind === 'ticker') return unclear('is laid out like a card, but names no contract');
   return {
@@ -72,6 +114,9 @@ export function readCard(text: string, occurredAt: Date): ExitReading | UnclearR
     soldTotal,
   };
 }
+
+const withMarkedTickers = (words: string): string =>
+  CONTRACT_SLOTS.reduce((text, slot) => text.replace(slot, '$1$$$2'), words);
 
 const isSameTotal = (a: SoldTotal, b: SoldTotal | null): boolean =>
   a.totalSoldSoFar === b?.totalSoldSoFar && a.totalSize === b.totalSize;

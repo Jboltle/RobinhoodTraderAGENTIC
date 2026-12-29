@@ -60,8 +60,8 @@ const SAME_DAY = /\b0\s?DTE\b/gi;
 const VAGUE_DATE =
   /\b(?:[1-9]\d*\s?DTE|(?:mon|tues|wednes|thurs|fri)days?|fri|tomorrow|(?:this|next) (?:week|month)|eow|week(?:ly|lies)|month(?:ly|lies)|leaps?)\b/i;
 
-/** "Trimming XYZ 100 C 1.16" writes the expiration with a dot. */
-const DOTTED_DATE_CARD = /^(\s*Trimming \$?[A-Z]{1,6} \d+(?:\.\d+)? [CP] \d{1,2})\.(\d{1,2})\s*$/gm;
+/** "Trimming XYZ 100 C 1.16" or "1-16". */
+const UNSLASHED_DATE_CARD = /^(\s*Trimming \$?[A-Z]{1,6} \d+(?:\.\d+)? [CP] \d{1,2})[.-](\d{1,2})\s*$/gm;
 
 /** A bare one-letter ticker is too easily a word, so it needs its cashtag. */
 const NAMED_TICKER = /^(?:\$([A-Za-z]{1,6})|([A-Z]{2,5}))(?![\w.])/;
@@ -96,7 +96,7 @@ export function readTarget(message: string, occurredAt: Date): TargetReading {
   if (VAGUE_DATE.test(message)) return { problem: 'gives a date in words' };
 
   const { expirations, rest } = extractDates(
-    message.replace(DOTTED_DATE_CARD, '$1/$2').replace(FRACTION, ' '),
+    message.replace(UNSLASHED_DATE_CARD, '$1/$2').replace(FRACTION, ' '),
     newYorkDate(occurredAt)
   );
   const [expiration, ...otherExpirations] = expirations;

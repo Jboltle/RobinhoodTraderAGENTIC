@@ -7,7 +7,7 @@
  * is conditional, negated or planned, is `unclear` and sells nothing.
  */
 import { unclear, type MessageReading } from './messageReading.js';
-import { isCard, readCard, withoutCloseOrTrim } from './readCard.js';
+import { isCard, openToDoubt, readCard } from './readCard.js';
 import { readHandwritten } from './readHandwritten.js';
 import { isTickerWord } from './readTarget.js';
 
@@ -101,7 +101,7 @@ export function readMessage(message: Message): MessageReading {
 
   if (message.isTruncated) return unclear('may be a sale, but is cut off');
   if (message.isRecap) return unclear('looks back at an earlier day');
-  const words = withoutCloseOrTrim(text);
+  const words = openToDoubt(text);
   const doubt = DOUBTS.find(([, pattern]) => pattern.test(words));
   if (doubt) return unclear(doubt[0]);
   if (isAverage) return unclear('both adds and sells');

@@ -4,6 +4,16 @@
  */
 import { describe, expect, it } from 'vitest';
 
+import {
+  CLOSING_TRIM_CARDS,
+  DOUBTFUL_TRIM_NOTES,
+  HARMLESS_TRIM_NOTES,
+  SOLD_ALL_CARDS,
+  SOLD_ALL_PUT_CARD,
+  TRIM_CARDS,
+  trimmingCard,
+  WORD_TICKER_CARDS,
+} from '../__fixtures__/botCards.js';
 import { MISLEADING_MESSAGES } from '../__fixtures__/misleadingMessages.js';
 import type { MessageReading } from '../messageReading.js';
 import { readMessage } from '../readMessage.js';
@@ -115,6 +125,60 @@ describe('readMessage — bot cards', () => {
     ['is an update under a condition', 'If it loses 95:\nClose or Trim & Set SL to BE\nXYZ 100C 2026-01-16'],
   ])('flags a card that %s', (_case, text) => {
     expect(read(text).kind).toBe('unclear');
+  });
+});
+
+describe('readMessage — card layouts seen in the capture', () => {
+  it.each(Object.entries(SOLD_ALL_CARDS))('sells everything on a SOLD ALL card with %s', (_case, card) => {
+    expect(read(card)).toEqual({ kind: 'full_exit', target: XYZ_CALL, soldTotal: null });
+  });
+
+  it('sells everything on a SOLD ALL card for a put', () => {
+    expect(read(SOLD_ALL_PUT_CARD)).toMatchObject({
+      kind: 'full_exit',
+      target: contract('XYZ', 100, 'put', '2026-01-16'),
+    });
+  });
+
+  it.each(Object.entries(TRIM_CARDS))('trims on a TRIM card with %s', (_case, card) => {
+    expect(read(card)).toEqual({
+      kind: 'trim',
+      target: XYZ_CALL,
+      soldTotal: { totalSoldSoFar: 3, totalSize: 15 },
+    });
+  });
+
+  it.each(Object.entries(CLOSING_TRIM_CARDS))('sells everything on a TRIM card that closes with %s', (_case, card) => {
+    expect(read(card)).toMatchObject({ kind: 'full_exit', target: XYZ_CALL });
+  });
+
+  it.each(Object.entries(WORD_TICKER_CARDS))('reads a ticker that is also a word on %s', (_case, [kind, card]) => {
+    expect(read(card)).toMatchObject({ kind, target: contract('NOW', 100, 'call', '2026-01-16') });
+  });
+
+  it.each(HARMLESS_TRIM_NOTES)('trims on a Trimming card with the note %j', (notes) => {
+    expect(read(trimmingCard(notes))).toEqual({ kind: 'trim', target: XYZ_CALL, soldTotal: null });
+  });
+
+  it.each([
+    ['a dashed date and words in the value', { date: '1-16', value: '@around $1.25, there is the first level!!!' }],
+    ['a price range', { value: '@1.20-1.30' }],
+    ['a gain as the value', { value: '@50%' }],
+  ])('trims on a Trimming card with %s', (_case, facts) => {
+    expect(read(trimmingCard('Bought at $0.80', facts))).toMatchObject({ kind: 'trim', target: XYZ_CALL });
+  });
+
+  it.each(DOUBTFUL_TRIM_NOTES)('flags a Trimming card with the note %j', (notes) => {
+    expect(read(trimmingCard(notes))).toMatchObject({ kind: 'unclear' });
+  });
+
+  it.each([
+    ['a Trimming card with no price, which may be a plan', trimmingCard('I want $2.00', { value: 'soon' })],
+    ['a Trimming card with a date that does not exist', trimmingCard('', { date: '13/45' })],
+    ['a stop note about another contract', TRIM_CARDS['one fill and a moved stop']?.replace('high so far', 'XYZ 105C')],
+    ['a stop note with a plan after it', `${TRIM_CARDS['one fill and a moved stop']}\nMight undo this`],
+  ])('flags %s', (_case, card = '') => {
+    expect(read(card)).toMatchObject({ kind: 'unclear' });
   });
 });
 
