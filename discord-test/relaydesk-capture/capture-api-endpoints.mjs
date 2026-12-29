@@ -14,11 +14,29 @@
  * Do not commit files under out/ — they may contain account data.
  */
 
-import { mkdirSync, appendFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
+function loadDotEnv(dir) {
+  const path = join(dir, ".env");
+  if (!existsSync(path)) return;
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith("'") && val.endsWith("'")) || (val.startsWith('"') && val.endsWith('"'))) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] == null || process.env[key] === "") process.env[key] = val;
+  }
+}
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
+loadDotEnv(__dirname);
 const BASE = "https://app.relaydesk.io";
 
 const REST_PATHS = [
@@ -150,13 +168,25 @@ async function captureWebSocket(seconds) {
 async function listenActivity(totalSeconds) {
   const jsonlPath = join(outDir, `relaydesk-signals-${new Date().toISOString().slice(0, 10)}.jsonl`);
   const seen = new Set();
-  const intervalSec = 5;
+  const intervalSec = 30;
   const end = Date.now() + totalSeconds * 1000;
+  let consecutive401 = 0;
 
-  console.log(`Listening: GET /api/activity every ${intervalSec}s for ${totalSeconds}s → ${jsonlPath}`);
+  console.log(
+    `Listening: GET /api/activity every ${intervalSec}s for ${totalSeconds}s (~${Math.round(totalSeconds / 3600)}h) → ${jsonlPath}`,
+  );
 
   while (Date.now() < end) {
     const snap = await fetchEndpoint("/api/activity");
+    if (snap.status === 401) {
+      consecutive401 += 1;
+      if (consecutive401 >= 3) {
+        console.error("Stopping listen: 3 consecutive 401s — set a valid RELAYDESK_BEARER and restart.");
+        break;
+      }
+    } else {
+      consecutive401 = 0;
+    }
     const ids = collectAlertIds(snap.body);
     for (const id of ids) {
       if (seen.has(id)) continue;
@@ -170,12 +200,17 @@ async function listenActivity(totalSeconds) {
       appendFileSync(jsonlPath, line + "\n");
       console.log("[new id]", id);
     }
-    if (snap.status === 200) {
-      appendFileSync(
-        jsonlPath,
-        JSON.stringify({ at: new Date().toISOString(), kind: "activity_poll", status: snap.status, body: snap.body }) +
-          "\n",
-      );
+    appendFileSync(
+      jsonlPath,
+      JSON.stringify({
+        at: new Date().toISOString(),
+        kind: "activity_poll",
+        status: snap.status,
+        body: snap.status === 200 ? snap.body : snap.body?.slice?.(0, 500) ?? snap.body,
+      }) + "\n",
+    );
+    if (snap.status === 401) {
+      console.warn("[activity_poll] 401 — refresh RELAYDESK_BEARER (token expires ~hourly)");
     }
     await new Promise((r) => setTimeout(r, intervalSec * 1000));
   }

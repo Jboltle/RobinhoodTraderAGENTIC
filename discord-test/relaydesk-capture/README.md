@@ -6,9 +6,10 @@ Goal: see **what RelayDesk sends to the browser** when community callouts arrive
 
 ```bash
 cd discord-test/relaydesk-capture
-export RELAYDESK_BEARER='eyJ...'   # Firebase accessToken from logged-in session
+export RELAYDESK_BEARER='eyJ...'   # or copy .env.example → .env
 npm run capture                      # one-shot JSON under out/
-npm run capture:listen               # also poll /api/activity for 120s
+npm run capture:listen               # poll /api/activity every 30s for 2 min
+npm run capture:listen:rth           # same poll for 4h (sparse ~30m callouts)
 ```
 
 Optional: `RELAYDESK_WS_URL` from HAR/`intercept.mjs` for a short WebSocket sample.

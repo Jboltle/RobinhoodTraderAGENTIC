@@ -6,6 +6,7 @@
   "scripts": {
     "capture": "node capture-api-endpoints.mjs",
     "capture:listen": "node capture-api-endpoints.mjs --listen 120",
+    "capture:listen:rth": "node capture-api-endpoints.mjs --listen 14400",
     "intercept": "node intercept.mjs"
   },
   "keywords": [],
