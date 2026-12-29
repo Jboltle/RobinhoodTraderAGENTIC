@@ -36,7 +36,7 @@ export function PositionCard({
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-base font-semibold text-white">{position.ticker}</span>
             <CallerChip caller={caller} authorId={position.authorId} />
-            <MyOutcome decision={decision} />
+            <MyOutcome decision={decision} calledAt={position.openedAt} />
           </div>
           <p className="mt-1 text-sm tabular-nums text-ink-400">{contractLine(position)}</p>
         </div>

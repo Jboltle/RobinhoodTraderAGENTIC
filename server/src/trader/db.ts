@@ -33,7 +33,7 @@
  *   allowed_emails      invite list: an email here gets its users row at first
  *                       sign-in
  */
-import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 import { config } from '../shared/config.js';
@@ -41,7 +41,7 @@ import { createLogger } from '../shared/logger.js';
 import { connectPostgres } from '../shared/postgres.js';
 import {
   TERMINAL_ORDER_STATES,
-  TradeSettingsSchema,
+  SettingsSaveSchema,
   defaultSettings,
   type Callout,
   type Decision,
@@ -180,13 +180,27 @@ export interface StoredRecapInsight {
 
 /** The state a pending-approval row moves to once the user acts on it. */
 export interface ApprovalOutcome {
-  readonly kind: Extract<Decision['kind'], 'submitted' | 'execution_failed' | 'rejected'>;
+  readonly kind: Extract<
+    Decision['kind'],
+    'submitted' | 'execution_failed' | 'rejected' | 'risk_rejected'
+  >;
   readonly code: Decision['code'];
   readonly reason: string;
   /** The submitted order for 'submitted'; the unchanged sized order otherwise. */
   readonly order: Decision['order'];
   readonly approvedAt: string;
 }
+
+/** What a claimed trade says until the broker's answer is saved. */
+export const unknownOrder = (order: SubmittedOrder, approvedAt: string): ApprovalOutcome => ({
+  kind: 'execution_failed',
+  code: 'order_unknown',
+  reason:
+    'Approved, but the broker\'s answer was not saved. The order may have been placed: check your broker account ' +
+    'before placing it again. If it was placed, manage it there: the trader may not sell it when the Caller does.',
+  order,
+  approvedAt,
+});
 
 /** A user identified by a live session token. */
 export interface AuthUser {
@@ -242,9 +256,18 @@ export interface TraderDb {
   // ---- Per-account: accountId always first -----------------------------------
 
   getSettings(accountId: string): Promise<ResolvedTradeSettings>;
+  /** Without `followedCallerIds` the saved list is kept; any other absent field takes its default. */
   saveSettings(accountId: string, settings: TradeSettings): Promise<ResolvedTradeSettings>;
+  /** Write whom the account follows and nothing else. */
+  saveFollowing(accountId: string, followedCallerIds: string[] | null): Promise<ResolvedTradeSettings>;
 
   listDecisions(accountId: string, limit: number): Promise<Decision[]>;
+  /**
+   * What the user is shown, newest first: every trade waiting for approval,
+   * however old, and the `limit` latest others. An answered trade counts from
+   * its answer, so an old one stays listed long enough to show how it ended.
+   */
+  listDecisionsToShow(accountId: string, limit: number): Promise<Decision[]>;
   /** Filled option buys this account still holds, minus the sells that name them. */
   listOpenOptionLots(accountId: string): Promise<OpenOptionLot[]>;
   /** Realized option P&L on sells filled since `since`, from the lot ledger. Negative is a loss. */
@@ -253,15 +276,24 @@ export interface TraderDb {
   /**
    * Move a pending-approval row to its post-approval state, in place.
    *
-   * Scoped to `kind = 'pending_approval'` so it doubles as a compare-and-set:
-   * returns false when the row is already gone or already resolved, which is
-   * what stops a double-click from submitting the same order twice.
+   * For outcomes that send nothing. Scoped to `kind = 'pending_approval'` so it
+   * doubles as a compare-and-set: false when the row is already gone, claimed
+   * or resolved.
    */
   resolvePendingApproval(
     accountId: string,
     messageId: string,
     outcome: ApprovalOutcome
   ): Promise<boolean>;
+  /**
+   * Take a pending trade before `order` goes to the broker. Only one caller
+   * gets true, across every trader process; the others must send nothing.
+   * The row says order_unknown until settleClaimedApproval, so a crash in
+   * between leaves it telling the truth and out of reach of another approve.
+   */
+  claimPendingApproval(accountId: string, messageId: string, order: SubmittedOrder, approvedAt: string): Promise<boolean>;
+  /** Record what the broker answered for a claimed trade. */
+  settleClaimedApproval(accountId: string, messageId: string, outcome: ApprovalOutcome): Promise<void>;
   /** Decisions for the given callouts, keyed by message id. */
   decisionsByMessageId(accountId: string, messageIds: readonly string[]): Promise<Map<string, Decision>>;
   /**
@@ -336,6 +368,8 @@ export interface TraderDb {
    * the entries a ticker-only exit ("out of NBIS") can be closing.
    */
   listCallerEntries(authorId: string, ticker: string, before: Date, limit: number): Promise<Callout[]>;
+  /** The Caller's buy and sell callouts in `ticker` sent before `before`, newest first. */
+  listCallerCallouts(authorId: string, ticker: string, before: Date, limit: number): Promise<Callout[]>;
   /** The stored callout for one message, with its author; null unless it was judged a callout. */
   getMessageParse(messageId: string): Promise<CalloutCard | null>;
 
@@ -467,9 +501,24 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async saveSettings(accountId: string, settings: TradeSettings): Promise<ResolvedTradeSettings> {
-    const payload = TradeSettingsSchema.parse(settings);
-    await this.db.update(accounts).set(payload).where(eq(accounts.id, accountId));
-    return payload;
+    // Drizzle leaves a column out of the UPDATE when its value is undefined.
+    return this.updateSettings(accountId, SettingsSaveSchema.parse(settings));
+  }
+
+  async saveFollowing(accountId: string, followedCallerIds: string[] | null): Promise<ResolvedTradeSettings> {
+    return this.updateSettings(accountId, { followedCallerIds });
+  }
+
+  private async updateSettings(
+    accountId: string,
+    values: Partial<ResolvedTradeSettings>
+  ): Promise<ResolvedTradeSettings> {
+    const [row] = await this.db
+      .update(accounts)
+      .set(values)
+      .where(eq(accounts.id, accountId))
+      .returning(accountColumns);
+    return row ? toSettings(row) : defaultSettings();
   }
 
   async listOpenOptionLots(accountId: string): Promise<ReturnType<typeof openOptionLots>> {
@@ -513,6 +562,26 @@ class DrizzleTraderDb implements TraderDb {
     return rows.map(toDecision);
   }
 
+  async listDecisionsToShow(accountId: string, limit: number): Promise<Decision[]> {
+    const latest = this.db
+      .select({ id: trades.id })
+      .from(trades)
+      .where(and(eq(trades.accountId, accountId), ne(trades.kind, 'pending_approval')))
+      .orderBy(desc(sql`coalesce(${trades.approvedAt}, ${trades.timestamp})`))
+      .limit(limit);
+    const rows = await this.db
+      .select()
+      .from(trades)
+      .where(
+        and(
+          eq(trades.accountId, accountId),
+          or(eq(trades.kind, 'pending_approval'), inArray(trades.id, latest))
+        )
+      )
+      .orderBy(desc(trades.timestamp));
+    return rows.map(toDecision);
+  }
+
   async recordDecision(accountId: string, decision: Decision): Promise<void> {
     // Backstop for the poller claim: one decision per account per message
     // (trades_account_message_uidx) — a second write for the same pair is
@@ -536,6 +605,28 @@ class DrizzleTraderDb implements TraderDb {
     messageId: string,
     outcome: ApprovalOutcome
   ): Promise<boolean> {
+    return this.moveApproval(accountId, messageId, eq(trades.kind, 'pending_approval'), outcome);
+  }
+
+  async claimPendingApproval(
+    accountId: string,
+    messageId: string,
+    order: SubmittedOrder,
+    approvedAt: string
+  ): Promise<boolean> {
+    return this.resolvePendingApproval(accountId, messageId, unknownOrder(order, approvedAt));
+  }
+
+  async settleClaimedApproval(accountId: string, messageId: string, outcome: ApprovalOutcome): Promise<void> {
+    await this.moveApproval(accountId, messageId, eq(trades.code, 'order_unknown'), outcome);
+  }
+
+  private async moveApproval(
+    accountId: string,
+    messageId: string,
+    from: SQL,
+    outcome: ApprovalOutcome
+  ): Promise<boolean> {
     const updated = await this.db
       .update(trades)
       .set({
@@ -549,7 +640,7 @@ class DrizzleTraderDb implements TraderDb {
         and(
           eq(trades.accountId, accountId),
           eq(trades.messageId, messageId),
-          eq(trades.kind, 'pending_approval')
+          from
         )
       )
       .returning({ messageId: trades.messageId });
@@ -818,6 +909,25 @@ class DrizzleTraderDb implements TraderDb {
     before: Date,
     limit: number
   ): Promise<Callout[]> {
+    return this.callerCallouts(authorId, ticker, before, limit, sql`${messages.parse}->>'action' = 'buy'`);
+  }
+
+  async listCallerCallouts(
+    authorId: string,
+    ticker: string,
+    before: Date,
+    limit: number
+  ): Promise<Callout[]> {
+    return this.callerCallouts(authorId, ticker, before, limit);
+  }
+
+  private async callerCallouts(
+    authorId: string,
+    ticker: string,
+    before: Date,
+    limit: number,
+    only?: SQL
+  ): Promise<Callout[]> {
     // ponytail: filters parse jsonb without an index, fine at a few thousand
     // rows. Upgrade path: an index on (author_id, sent_at).
     const rows = await this.db
@@ -828,7 +938,7 @@ class DrizzleTraderDb implements TraderDb {
           eq(messages.authorId, authorId),
           eq(messages.disposition, 'callout'),
           lt(messages.sentAt, before),
-          sql`${messages.parse}->>'action' = 'buy'`,
+          only,
           sql`${messages.parse}->>'ticker' = ${ticker.toUpperCase()}`
         )
       )
@@ -1393,6 +1503,8 @@ function toSettings(row: AccountRecord): ResolvedTradeSettings {
     minConfidence: row.minConfidence,
     regularHoursOnly: row.regularHoursOnly,
     allowLottoTrades: row.allowLottoTrades,
+    buyUnpricedCallouts: row.buyUnpricedCallouts,
+    slippagePct: row.slippagePct,
     followedCallerIds: row.followedCallerIds,
     maxLossPct: row.maxLossPct,
     maxLossUsd: row.maxLossUsd,

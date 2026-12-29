@@ -12,6 +12,8 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as RecapsRouteImport } from './routes/recaps'
 import { Route as PerformanceRouteImport } from './routes/performance'
+import { Route as CallersRouteImport } from './routes/callers'
+import { Route as ActivityRouteImport } from './routes/activity'
 import { Route as IndexRouteImport } from './routes/index'
 
 const SettingsRoute = SettingsRouteImport.update({
@@ -29,6 +31,16 @@ const PerformanceRoute = PerformanceRouteImport.update({
   path: '/performance',
   getParentRoute: () => rootRouteImport,
 } as any)
+const CallersRoute = CallersRouteImport.update({
+  id: '/callers',
+  path: '/callers',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ActivityRoute = ActivityRouteImport.update({
+  id: '/activity',
+  path: '/activity',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
@@ -37,12 +49,16 @@ const IndexRoute = IndexRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/activity': typeof ActivityRoute
+  '/callers': typeof CallersRoute
   '/performance': typeof PerformanceRoute
   '/recaps': typeof RecapsRoute
   '/settings': typeof SettingsRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/activity': typeof ActivityRoute
+  '/callers': typeof CallersRoute
   '/performance': typeof PerformanceRoute
   '/recaps': typeof RecapsRoute
   '/settings': typeof SettingsRoute
@@ -50,20 +66,32 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/activity': typeof ActivityRoute
+  '/callers': typeof CallersRoute
   '/performance': typeof PerformanceRoute
   '/recaps': typeof RecapsRoute
   '/settings': typeof SettingsRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/performance' | '/recaps' | '/settings'
+  fullPaths:
+    '/' | '/activity' | '/callers' | '/performance' | '/recaps' | '/settings'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/performance' | '/recaps' | '/settings'
-  id: '__root__' | '/' | '/performance' | '/recaps' | '/settings'
+  to: '/' | '/activity' | '/callers' | '/performance' | '/recaps' | '/settings'
+  id:
+    | '__root__'
+    | '/'
+    | '/activity'
+    | '/callers'
+    | '/performance'
+    | '/recaps'
+    | '/settings'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  ActivityRoute: typeof ActivityRoute
+  CallersRoute: typeof CallersRoute
   PerformanceRoute: typeof PerformanceRoute
   RecapsRoute: typeof RecapsRoute
   SettingsRoute: typeof SettingsRoute
@@ -92,6 +120,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PerformanceRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/callers': {
+      id: '/callers'
+      path: '/callers'
+      fullPath: '/callers'
+      preLoaderRoute: typeof CallersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/activity': {
+      id: '/activity'
+      path: '/activity'
+      fullPath: '/activity'
+      preLoaderRoute: typeof ActivityRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/': {
       id: '/'
       path: '/'
@@ -104,6 +146,8 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  ActivityRoute: ActivityRoute,
+  CallersRoute: CallersRoute,
   PerformanceRoute: PerformanceRoute,
   RecapsRoute: RecapsRoute,
   SettingsRoute: SettingsRoute,

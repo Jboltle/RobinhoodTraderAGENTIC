@@ -91,6 +91,8 @@ export const accounts = pgTable('accounts', {
   minConfidence: numericAsNumber('min_confidence').notNull().default(0.7),
   regularHoursOnly: boolean('regular_hours_only').notNull().default(true),
   allowLottoTrades: boolean('allow_lotto_trades').notNull().default(false),
+  buyUnpricedCallouts: boolean('buy_unpriced_callouts').notNull().default(false),
+  slippagePct: numericAsNumber('slippage_pct').notNull().default(5),
   /** Null = legacy "follow everyone"; [] = follow no one (the default). */
   followedCallerIds: text('followed_caller_ids').array().default([]),
   maxLossPct: numericAsNumber('max_loss_pct'),

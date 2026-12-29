@@ -14,9 +14,11 @@ import { createLogger } from '../shared/logger.js';
 import type { Decision, SubmittedOrder } from '../shared/types.js';
 import { createFakeDb, fakeTokens } from '../trader/__tests__/fakeDb.js';
 import { TraderEvents } from '../trader/events.js';
+import { STOCK_MIN_TICKS } from '../trader/broker/instrument.js';
 import type { McpRegistry } from '../trader/broker/registry.js';
 import type { UserBroker } from '../trader/broker/types.js';
 import type { RobinhoodMcpClient } from '../trader/robinhood/mcpClient.js';
+import { summarizePendingApproval } from '../trader/pipeline/summarize.js';
 import { buildServer } from '../trader/server.js';
 
 const log = createLogger('dev-server');
@@ -27,6 +29,8 @@ const ACCOUNT_ID = 'dev-account';
 const BUYING_POWER_USD = 25_000;
 const PORTFOLIO_VALUE_USD = 31_480;
 const EQUITY_PRICE = 172.5;
+/** What the trader sets for an unpriced stock buy at EQUITY_PRICE. */
+const EQUITY_QUOTE_LIMIT = 181.12;
 const OPTION_MARK = 2.4;
 
 const db = createFakeDb();
@@ -36,6 +40,8 @@ db.addUser(USER, 'dev-token', ACCOUNT_ID);
 // Broker data now serves only with a stored connection of record; without
 // this the sandbox portfolio/performance would answer 409 "not connected".
 db.seedBrokerTokens(ACCOUNT_ID, fakeTokens('dev-access-token', 'dev-refresh-token'));
+// Two of the seeded trades below are buys with no stated price; Approve refuses those while this is off.
+db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: true });
 
 // A roster to exercise the Following picker. Deliberately more than a handful:
 // the bug this sandbox exists to check is a fresh account copying everyone.
@@ -66,7 +72,7 @@ function seedPending(
   callerIndex: number,
   content: string,
   order: SubmittedOrder,
-  reason: string
+  reason: string = summarizePendingApproval(order)
 ): void {
   const [authorId, authorName] = ROSTER[callerIndex]!;
   const at = minutesAgo(minutes);
@@ -105,13 +111,13 @@ seedPending(
     side: 'buy',
     assetType: 'equity',
     quantity: 4,
-    orderType: 'market',
-    limitPrice: null,
+    orderType: 'limit',
+    limitPrice: EQUITY_QUOTE_LIMIT,
+    limitFromQuote: true,
     option: null,
     orderId: null,
     status: null,
-  },
-  'awaiting approval: buy 4 NVDA at market'
+  }
 );
 
 seedPending(
@@ -143,13 +149,14 @@ seedPending(
     side: 'buy',
     assetType: 'equity',
     quantity: 7,
-    orderType: 'market',
-    limitPrice: null,
+    orderType: 'limit',
+    // Held when the stock was cheaper, so approving it shows a changed limit.
+    limitPrice: 171.15,
+    limitFromQuote: true,
     option: null,
     orderId: null,
     status: null,
-  },
-  'awaiting approval: buy 7 AMD at market'
+  }
 );
 
 // One settled row so the table shows pending trades sorting above history.
@@ -194,6 +201,10 @@ const broker: UserBroker = {
       portfolioValueUsd: PORTFOLIO_VALUE_USD,
     }),
     getMark: async (instrument) => (instrument.kind === 'equity' ? EQUITY_PRICE : OPTION_MARK),
+    getBuyQuote: async (instrument) =>
+      instrument.kind === 'equity'
+        ? { price: EQUITY_PRICE, minTicks: STOCK_MIN_TICKS }
+        : { price: OPTION_MARK, minTicks: null },
     confirmInstrument: async () => {},
     getPositions: async () => [],
     getOrders: async () => null,

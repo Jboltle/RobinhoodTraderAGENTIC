@@ -147,13 +147,20 @@ export type RejectionCode =
   | 'ticker_blocked'
   | 'ticker_not_allowed'
   | 'lotto_blocked'
+  | 'no_stated_price'
   | 'ticker_invalid'
+  | 'no_quote'
+  | 'price_mismatch'
+  | 'own_targets'
+  | 'ambiguous_exit'
   | 'broker_unavailable'
   | 'outside_market_hours'
   | 'daily_cap_reached'
   | 'cooldown_active'
   | 'insufficient_capital'
+  | 'futures_not_enabled'
   | 'daily_loss_limit'
+  | 'order_unknown'
   | 'execution_error'
 
 /** Live trade lifecycle event from the trader's `stage` SSE frames. */
@@ -257,6 +264,10 @@ export interface TradeSettings {
   regularHoursOnly: boolean
   /** Take entries the Caller labels a lotto. Off = skipped as lotto_blocked. */
   allowLottoTrades: boolean
+  /** Buy callouts that state no price, at the live price. Off = skipped as no_stated_price. */
+  buyUnpricedCallouts: boolean
+  /** How far above the live price a buy with no stated price may go, in % (0-10). */
+  slippagePct: number
   /** null = follow every Caller including future ones; [] = follow no one. */
   followedCallerIds: string[] | null
   /** Flatten that position at this % drop from entry. null = off. */
@@ -507,6 +518,23 @@ export interface BrokerConnectResult {
   authUrl: string | null
 }
 
+/** A request the trader answered with an error; `code` is set when it named one. */
+export class ApiError extends Error {
+  readonly code: string | undefined
+
+  constructor(message: string, code?: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.code = code
+  }
+}
+
+/** An approve that sent nothing and left the trade waiting; mirrors STILL_PENDING_CODE in server/src/trader/server.ts. */
+const STILL_PENDING_CODE = 'still_pending'
+
+export const isStillPending = (error: unknown): boolean =>
+  error instanceof ApiError && error.code === STILL_PENDING_CODE
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${TRADER_URL}${path}`, {
     ...init,
@@ -516,7 +544,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (res.status === 401) onUnauthorized()
     const body = (await res.json().catch(() => null)) as { error?: string; code?: string } | null
     if (body?.code !== undefined && STALE_PAGE_CODES.has(body.code)) onAccountChanged()
-    throw new Error(body?.error ?? `${init.method ?? 'GET'} ${path} failed: ${res.status}`)
+    throw new ApiError(body?.error ?? `${init.method ?? 'GET'} ${path} failed: ${res.status}`, body?.code)
   }
   return res.json() as Promise<T>
 }

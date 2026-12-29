@@ -37,7 +37,7 @@ import { guardWrites } from '../../broker/writeGuard.js';
 import { drainOnce } from '../../poller.js';
 import type { RobinhoodMcpClient } from '../../robinhood/mcpClient.js';
 import { JevCalloutDecider } from '../decide.js';
-import { contractsForPortion, submitOrder } from '../execute.js';
+import { unitsForPortion, submitOrder } from '../execute.js';
 import { createMessageProcessor, liveCallerContracts, type PipelineDeps } from '../index.js';
 import { ACTIONS, JevError, type Action, type JevVerdict } from '../jev.js';
 import {
@@ -1794,7 +1794,7 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
     [{ kind: 'fraction', value: 1 / 3 } as const, 3, 1],
     [{ kind: 'fraction', value: 0.2 } as const, 12, 2],
   ])('sizes %j of %i held contracts as %i, rounding down', (portion, held, sold) => {
-    expect(contractsForPortion(portion, held)).toBe(sold);
+    expect(unitsForPortion(portion, held)).toBe(sold);
   });
 
   // A read-only deployment's broker refuses the write before any MCP call;

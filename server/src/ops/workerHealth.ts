@@ -1,21 +1,22 @@
 /**
- * Worker health alert: is the ingest worker alive and still reaching its
- * upstream? Reported by the worker process itself. Whether rows are being
- * stored is the other alert, in ingestHealth.ts.
+ * Worker health alert: is the ingest worker alive, reading its upstream and
+ * able to store what it reads? Reported by the worker process itself. Whether
+ * new rows keep arriving is the other alert, in ingestHealth.ts.
  */
 import { createLogger } from '../shared/logger.js';
 import { startHealthReporter, type HealthVerdict } from './healthReporter.js';
 
 const log = createLogger('ops:worker');
 
-/** Ten missed polls at the worker's cadence of one every 30s. */
+/** Must stay longer than the worker's slowest pace, a fetch every 4 minutes outside market hours. */
 export const WORKER_CONTACT_TIMEOUT_MS = 5 * 60 * 1000;
 
 export interface WorkerHealth {
   /**
-   * Call after every read of the upstream that succeeded, whether or not it
-   * carried an event. Never call it on an error or a refused login, nor for
-   * socket traffic while reads are failing: only reads store events.
+   * Call only when a fetch has finished and the database has stored everything
+   * new in it, even if that was nothing. Never call it for a read alone or for
+   * socket traffic: both carry on while the database is locked or refusing
+   * writes, and the check would stay green with nothing being stored.
    */
   markContact(): void;
   stop(): void;
@@ -48,14 +49,14 @@ function judgeWorkerContact(now: Date, startedAt: Date, lastContactAt: Date | nu
     if (!isTimedOut) return null;
     return {
       healthy: false,
-      summary: `Worker has not reached its upstream since it started at ${startedAt.toISOString()}.`,
+      summary: `Worker has not completed a fetch since it started at ${startedAt.toISOString()}.`,
     };
   }
   const latest = lastContactAt.toISOString();
   return {
     healthy: !isTimedOut,
     summary: isTimedOut
-      ? `Worker is running but has not reached its upstream since ${latest}.`
-      : `Worker is reaching its upstream. Last contact: ${latest}.`,
+      ? `Worker is running but has not completed a fetch since ${latest}.`
+      : `Worker is reading its upstream and storing. Last completed fetch: ${latest}.`,
   };
 }

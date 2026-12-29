@@ -329,7 +329,7 @@ Production configuration lives only in Railway variables; no `.env` file ships i
 
 | Service | Variables |
 | --- | --- |
-| trader + Listener | `SUPABASE_DB_URL`, `RH_TOKENS_VAULT_KEY`, `DISCORD_USER_TOKEN`, `DISCORD_ALLOWED_CHANNEL_IDS`, `DISCORD_ALLOWED_AUTHOR_IDS`, `DISCORD_RECAP_CHANNEL_IDS`, `JEV_API_KEY`, `LLM_MODEL`, `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`), `TRADE_EXECUTION_MODE`, `NODE_ENV=production`; optional `LOG_LEVEL`, `JEV_MODEL`, `DECISION_ENGINE`, `KEEP_ALIVE_URL`, `FILL_LOOKBACK_DAYS`, and `HEALTHCHECKS_INGEST_URL`, `HEALTHCHECKS_WORKER_URL`, `HEALTHCHECKS_NOTICE_URL`, `INGEST_STALE_AFTER_MINUTES` for the [ingest health alerts](docs/ops/ingest-health-alerts.md) |
+| trader + Listener | `SUPABASE_DB_URL`, `RH_TOKENS_VAULT_KEY`, `DISCORD_USER_TOKEN`, `DISCORD_ALLOWED_CHANNEL_IDS`, `DISCORD_ALLOWED_AUTHOR_IDS`, `DISCORD_RECAP_CHANNEL_IDS`, `JEV_API_KEY`, `LLM_MODEL`, `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY`), `TRADE_EXECUTION_MODE`, `NODE_ENV=production`; optional `LOG_LEVEL`, `JEV_MODEL`, `DECISION_ENGINE`, `KEEP_ALIVE_URL`, `FILL_LOOKBACK_DAYS`. Leave the `HEALTHCHECKS_*` variables unset here: the [ingest health alerts](docs/ops/ingest-health-alerts.md) belong on `callout-trader` |
 | dashboard | `API_URL` only. It is read at runtime by `client/server.ts`; nothing is baked into the bundle, and no secret belongs on this service. |
 
 ### Accounts migration (production)
@@ -372,17 +372,56 @@ Every step runs outside market hours with PostgreSQL 18 client tools. To apply a
 6. **Rollback, only before step 7.** The accounts code writes `accounts` alone, so the old columns and `broker_connections` go stale from its first write: old settings, a refresh token Robinhood has retired, a disconnected user still traded for. Stop the trader as in step 1, apply `supabase/rollback/accounts_reverse_copy.sql`, run the first query of step 4 again (no rows), then deploy the previous code with `railway redeploy --service RobinhoodTradingServer --environment production --commit <full SHA of the previous main commit> --yes`. That deploys the commit once without pinning it, and the next push to `main` deploys `main` again, so revert `main` before anything else is merged. Never start the previous code against this database any other way.
 7. **Contract**, once the accounts code will not be rolled back, and before any deploy that can create a second account for a user (until this step a unique index refuses one): stop the trader as in step 1, apply `supabase/migrations/20261111210000_accounts_contract.sql`, then bring the trader back with `railway redeploy --service RobinhoodTradingServer --environment production --from-source --yes`, which builds the head of `main` (60 to 90 seconds on staging until `/health` answers 200). After `railway down` a plain `railway redeploy` or `railway restart` answers `No deployment found for service`. From here there is no rollback: the previous code fails on its first settings read, and the reverse copy refuses to run.
 
+### callout-trader
+
+Railway's `callout-trader` environment holds the version that reads RelayDesk alerts instead of Discord. It deploys from the `relaydesk` branch once CI passes and has its own Postgres. It has no Discord token and no broker or parser keys, and its services never sleep.
+
+It starts with the dashboard and Postgres only, neither with a public address, and the dashboard answers 503 on `/api`. `CALLOUT_TRADER_RUNS` in [`.railway/railway.ts`](.railway/railway.ts) turns on the RelayDesk worker and the trader (`paper_only`, `DECISION_ENGINE=jev`).
+
+It is the only environment the file can be applied to. Run this from an up-to-date `relaydesk` checkout, with a project token for `callout-trader` only in `RAILWAY_TOKEN` and no `RAILWAY_API_TOKEN`:
+
+```bash
+(cd .railway && npm ci)
+railway config plan --environment production       # must be refused; if it prints a plan, the token is too wide: stop
+railway config plan --environment callout-trader   # read it before every apply
+railway config apply --environment callout-trader
+```
+
+- **Never apply a saved plan** (`railway config apply --plan <file>`). It does not run the file, so it gets past the check that protects `production` and `Staging`.
+- **Before the first apply, the environment must be empty:** no services, volumes, deployments, variables (shared ones included) or staged changes. The plan must show a Create line for both `Postgres` and `RobinhoodTraderWebsite`, and `0 to destroy`. A service that already exists gets no Create line and keeps its data, its variables and its public address.
+- **Do not add `--confirm-destructive`** unless you mean to delete what the plan lists. An apply deletes services, and variables on them, that the file leaves out.
+
+To turn on a service, one at a time and the worker first:
+
+1. Apply the tables it needs. If that takes a public database address, the next apply removes it; check that it did.
+2. Turn it on in `CALLOUT_TRADER_RUNS`, merge, then plan and apply. A service that is off does not exist yet, so its variables cannot be set earlier. The first start fails without them, which is harmless.
+3. Set each variable below. This form keeps the value off the command line: `railway variable set <NAME> --stdin --skip-deploys --service <service> --environment callout-trader`. The plan does not warn about one that was never set.
+4. Start it: `railway redeploy --service <service> --environment callout-trader --from-source --yes`. For the trader, check that the log says `execution policy` with `paper_only`.
+
+| Variable | Service | Who sets it |
+| --- | --- | --- |
+| `SUPABASE_DB_URL` | trader, worker | The file, as a reference inside `callout-trader` |
+| `API_URL` | dashboard | The same, once the trader is on |
+| `TRADE_EXECUTION_MODE`, `DECISION_ENGINE`, `PORT` | trader | The file, as fixed values |
+| `NODE_ENV` | trader, worker | The file, as a fixed value |
+| `RH_TOKENS_VAULT_KEY` | trader | The owner: a new one from `openssl rand -hex 32`, **never production's** |
+| `JEV_API_KEY` | trader | The owner: a separate key, **never production's**. The trader does not start without it |
+| `LLM_MODEL` | trader, worker | Anyone; it is not a secret |
+| `RELAYDESK_FIREBASE_API_KEY`, `RELAYDESK_FIREBASE_REFRESH_TOKEN` | worker | The owner, from a signed-in RelayDesk tab. The refresh token is a login |
+| `HEALTHCHECKS_WORKER_URL`, `HEALTHCHECKS_NOTICE_URL` | worker | The owner, from Healthchecks.io. Treat them as secrets |
+
+An apply deletes any variable set by hand that the file does not list, so add it to the file first. To pause a service, use `railway down --service <service> --environment callout-trader`; turning it off in the file deletes it with its variables.
+
 ### Staging
 
 Railway's `Staging` environment is production without the Listener: the trader, the dashboard and its own Postgres, under the same service names, deploying from the `staging` branch. A change is merged to `staging`, checked there, then merged to `main`.
 
-Both environments are described in one file, [`.railway/railway.ts`](.railway/railway.ts) (Railway infrastructure as code). Railway does not read it during deploys, so committing it deploys nothing; it changes Railway only through `railway config apply`. Secrets stay in Railway (`preserve()` in the file).
+All three environments (`production`, `Staging` and [`callout-trader`](#callout-trader)) are described in one file, [`.railway/railway.ts`](.railway/railway.ts) (Railway infrastructure as code). Railway does not read it during deploys, so committing it deploys nothing; it changes Railway only through `railway config apply`, which the file refuses for `production` and `Staging` whatever the token. For any other environment name it throws an error. Secrets stay in Railway (`preserve()` in the file).
 
 ```bash
 (cd .railway && npm ci)                        # the `railway` SDK that evaluates the file
 railway config plan --environment production   # must always report no changes
-railway config plan --environment Staging      # what applying the file would change on staging
-railway config apply --environment Staging     # staging only; production is never applied from the file
+railway config plan --environment Staging      # how staging differs from the file
 ```
 
 What keeps staging apart from production:
@@ -430,7 +469,7 @@ cd server && SUPABASE_DB_URL=postgresql://postgres@127.0.0.1:54342/staging TRADE
 
 ## Risk controls
 
-Per user, not per environment. Each user owns one row in `settings`, edited from the dashboard's Settings page; the defaults below live in `TradeSettingsSchema` ([`server/src/shared/types.ts`](server/src/shared/types.ts)) and are the only source. There is no env or file layer behind them.
+Per user, not per environment. Each user owns one row in `settings`, edited from the dashboard's Settings page (whom it follows can also be changed on the Callers page, so a settings save that leaves the followed list out keeps it); the defaults below live in `TradeSettingsSchema` ([`server/src/shared/types.ts`](server/src/shared/types.ts)) and are the only source. There is no env or file layer behind them.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
@@ -444,12 +483,18 @@ Per user, not per environment. Each user owns one row in `settings`, edited from
 | `minConfidence` | 0.7 | Drop callouts the LLM rates below this confidence |
 | `regularHoursOnly` | `true` | Reject orders outside US/Eastern 09:30–16:00 weekdays |
 | `allowLottoTrades` | `false` | Take entries the Caller labels a lotto. Off skips them as `lotto_blocked`; exits of a lotto already held always go through |
+| `buyUnpricedCallouts` | `false` | Buy callouts that state no price, at the live price. Off skips them as `no_stated_price`; exits always go through |
+| `slippagePct` | 5 | How far above the live price a buy with no stated price may go, from 0 to 10%. Priced buys never use it |
 | `followedCallerIds` | `[]` | Which Callers to copy. Empty means nobody, so a new account trades nothing until its owner picks some |
 | `executionMode` | `approval` | This user's own switch: `approval` sizes and parks each trade for a per-row Approve/Reject in the dashboard, `immediate` submits as soon as risk checks pass |
 
-**Sizing has one layer, not two.** Each percentage above is taken directly off buying power — a `medium size` stock callout deploys 2.5%, full stop, with nothing multiplied by anything else. A callout that names no size uses Medium for stock and Small for options. `full` is the per-trade ceiling and everything clamps to it: a callout asking for an explicit $5,000 or 300 shares is trimmed to it, and so is a Small or Medium that a user sets above it, so no callout can ever deploy more than Full.
+**Sizing has one layer, not two.** Each percentage above is taken directly off buying power — a `medium size` stock callout deploys 2.5%, full stop, with nothing multiplied by anything else. A callout that names no size uses Medium for stock and Small for options. A share count, contract count or dollar amount the Caller states on an entry is ignored: only your settings and the size word decide. An exit never sells more than the account holds: it sells the same fraction of your position as the Caller sells of theirs, so 5 of their 10 contracts is half of yours, rounded down. `full` is the per-trade ceiling, and a Small or Medium set above it is trimmed to it. The one exception is an option whose single contract costs more than its size: one contract is still bought if `maxSingleContractPct` allows it.
+
+**A buy with no stated price is skipped unless you turn it on, and is never a market order.** With `buyUnpricedCallouts` off, the default, it is recorded as `no_stated_price` and nothing is sent. With it on, the trader reads a live quote from the account's own broker and places a limit at most `slippagePct` above it, rounded down to a price the broker accepts for that contract ([`server/src/trader/pipeline/unpricedBuy.ts`](server/src/trader/pipeline/unpricedBuy.ts)). Size limits are checked at that limit price. A live quote is a current bid and ask, or the broker's mark when it reports neither: never a last trade, a previous close, a quote with no bid, or one more than 2 minutes old. Without one the buy is skipped as `no_quote`, and so is a buy where no accepted price fits between the live price and your slippage limit; the reason says which. A held one uses your settings as they are when you approve it: it is quoted again, its quantity can shrink to fit the trade's own budget and your size limits at the new price but never grows, the receipt says what changed from the trade you saw, and if you have since turned `buyUnpricedCallouts` off it is not bought. If the quote or your account cannot be read at that moment, nothing is sent and the trade stays pending, so you can approve it again. Exits are unaffected.
 
 `maxTradesPerDay` and `cooldownSeconds` are enforced against the `trades` table rather than an in-process counter, so they hold across restarts. They are checked when the callout arrives, which for an approval-mode trade is not when it is submitted — approving a backlog can therefore outrun the daily cap.
+
+**Approving a trade sends it at most once.** Approve takes the trade in the database before calling the broker, so two tabs, two clicks or two trader processes cannot both send it. Until the broker's answer is saved, the trade reads `order_unknown`. If the trader stops in between, it stays that way and is never sent again: check the broker account to see whether the order was placed.
 
 The one remaining env-level control is `TRADE_EXECUTION_MODE`, a global kill-switch enforced in front of every broker write (`guardWrites` in [`server/src/trader/broker/writeGuard.ts`](server/src/trader/broker/writeGuard.ts), applied to each broker the registry opens) and at the gates that lead to it. It can only tighten: a trader booted in `approval` mode parks every callout-driven trade regardless of the account's own `executionMode` and rejects the dashboard's Approve button with a 409, so no callout ever submits; Max Loss, which the user opted into as protection, still flattens. `read_only` goes further and stops every broker write, Max Loss included — a breach is logged, not sold — which is what a historical replay runs with. `paper_only`, which staging runs with, is `read_only` for every account except a paper one, and `immediate` for that one. Unset means `immediate`: the per-account setting decides. The mode is logged once at boot (`execution policy`).
 

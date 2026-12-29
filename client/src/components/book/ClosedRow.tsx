@@ -52,7 +52,7 @@ export function ClosedRow({
       <span className="w-20 text-right text-xs text-ink-500">
         {position.closedBy ? CLOSED_BY_LABEL[position.closedBy] : ''}
       </span>
-      <MyOutcome decision={decision} />
+      <MyOutcome decision={decision} calledAt={position.openedAt} />
     </li>
   )
 }

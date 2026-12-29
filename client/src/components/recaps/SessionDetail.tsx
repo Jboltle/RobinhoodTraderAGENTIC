@@ -214,7 +214,12 @@ function ClosedTradesTable({
                     </span>
                   </td>
                   <td className={cellClass}>
-                    {trade.tracked && <MyOutcome decision={decisionByMessageId.get(trade.tracked.messageId)} />}
+                    {trade.tracked && (
+                      <MyOutcome
+                        decision={decisionByMessageId.get(trade.tracked.messageId)}
+                        calledAt={trade.tracked.openedAt}
+                      />
+                    )}
                   </td>
                 </tr>
                 {open && trade.tracked && (
