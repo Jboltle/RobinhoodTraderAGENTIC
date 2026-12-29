@@ -1,9 +1,9 @@
 # Spec: RelayDesk Ingest
 
-Status: draft; build is blocked on the feasibility go/no-go below
-Produced by: grilling session, 2026-12-29 (see `CONTEXT.md` for glossary — Callout, Caller, Disposition, Following)
+Status: draft; live orders are blocked on the [go-live gate](#go-live-gate)
+Produced by: grilling session, 2026-12-29, revised the same day after review (see `CONTEXT.md` for glossary — Callout, Caller, Disposition, Following)
 
-> **Payload shapes are unverified.** No RelayDesk response or WebSocket frame has been committed to this repo. Endpoint names, field names and the claim that alerts carry complete trade fields are assumptions until a capture from a signed-in account confirms them. The decisions below are locked; anything that depends on a payload is marked as such.
+> **What is proven.** A signed-in capture on 2026-12-29 showed option **entries** arriving with contract, side and price in fixed fields. It showed **no exit or trim**, and no WebSocket message has ever been captured. Field names and evidence are in the signal shape reference ([#26](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/26)); what is still unanswered is in the feasibility checklist ([#25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25)).
 
 ## Problem Statement
 
@@ -11,94 +11,226 @@ The Discord user token behind the Listener has been invalidated, so no new Messa
 
 ## Solution
 
-Make RelayDesk the only source of callouts, in a **new greenfield repo**. A small worker signs in with a refreshed Firebase token, listens to RelayDesk's WebSocket, and polls its activity API as a backup. Each alert is stored raw, once, as an **Ingest event**. A structured mapper validates the alert and turns it into a **Callout** with no Jev or LLM call. From there the existing risk checks and per-account broker fan-out apply, gated by **Following** exactly as today. An alert that can't be mapped is recorded with a reason and never traded.
+Make RelayDesk the only source of callouts. A small worker signs in with a refreshed Firebase token and reads RelayDesk's activity feed. Each alert is stored raw, once, as an **Ingest event**. A structured mapper turns it into a **Callout**, with no Jev or LLM call, or records why it can't. The trader then writes one work item per account and runs the accounts independently, so a crash or a slow broker affects only the account it happens to.
+
+Following decides who **buys**. Who **sells** depends on who still holds something bought from that Caller. An exit is never dropped silently, however late it arrives.
 
 ### Domain alignment
 
 | RelayDesk / transport | Our language |
 | --- | --- |
-| Activity item or `signalEvents` frame | **Ingest event**: a raw row in `ingest_events`. Not a Message. |
-| Structured trade fields in the payload | Input to the **structured mapper**. Not a Callout until validated. |
+| Activity item | **Ingest event**: a raw row in `ingest_events`. Not a Message. |
+| WebSocket signal frame | A prompt to read the activity feed now. Never stored, never a trade. |
+| Structured trade fields in the item | Input to the **structured mapper**. Not a Callout until validated. |
 | Mapped alert with Disposition `callout` | **Callout**: same meaning as today, an options trade instruction |
-| Author in the payload | **Caller**: Discord author ID when present, else a stable RelayDesk caller ID plus display name |
-| A user's copy-trade selection | **Following**: semantics unchanged |
+| `signalId`, `signalName` | The nearest thing to a **Caller**. We give each Caller our own id. |
+| A user's copy-trade selection | **Following**: whose entries this account buys |
 
-_Avoid_ in the new repo's ingest path: Listener, Message, Jester/Jev, LLM parse.
+_Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
 
 ## User Stories
 
-1. As a trader, I want callouts to reach my broker within seconds of RelayDesk publishing them, so that I get a price close to the Caller's.
+1. As a trader, I want callouts sent to my broker within seconds of reaching our database, so that I get a price close to the Caller's.
 2. As a trader, I want callouts read from structured fields instead of interpreted from text, so that the ticker, strike, expiration and side are the ones that were called.
 3. As a trader, I want to follow Callers (people), so that I never have to configure a bot.
-4. As a trader, I want trades never placed from a Caller I don't follow, enforced on the server, so that it holds while my dashboard is closed.
-5. As a trader, I want my activity feed to show what RelayDesk surfaced, filtered by Following, so that my feed reflects my selection.
-6. As a trader, I want an alert that can't be read completely to be skipped with a visible reason, so that my money never follows a guess.
-7. As a trader, I want each alert acted on at most once, even when it arrives over both the WebSocket and the backup poll, so that I never get a double order.
-8. As a trader, I want alerts that arrive too late recorded as missed, so that catching up after downtime never buys at an old price.
-9. As a user, I want a new Caller to appear in my picker after their first ingested alert, so that the roster needs no manual upkeep.
-10. As the operator, I want ingest to run 24/5 on Railway and refresh its own Firebase token, so that it needs neither a headless browser nor an hourly login.
-11. As the operator, I want an alert when ingest goes stale during market hours, so that a silent failure doesn't cost a session.
-12. As the operator, I want the raw JSON kept for every Ingest event, so that I can diagnose and replay when RelayDesk changes its shape.
+4. As a trader, I want buys never placed from a Caller I don't follow, enforced on the server, so that it holds while my dashboard is closed.
+5. As a trader who copies exits, I want a Caller I unfollowed to still close what I bought from them, so that I am not left holding it.
+6. As a trader, I want an alert that can't be read completely, or that states no price, to be skipped with a visible reason, so that my money never follows a guess.
+7. As a trader, I want each alert acted on at most once for my account, even after a crash, so that I never get a double order.
+8. As a trader, I want entries that arrive too late recorded as missed, so that catching up after downtime never buys at an old price.
+9. As a trader, I want to be told about an exit that arrived too late to copy, with a button to sell, so that I never hold a position its Caller has left without knowing.
+10. As a trader, I want another user's slow or broken broker to have no effect on my trades, so that my fills depend only on my own account.
+11. As a trader, I want my activity feed to show what RelayDesk surfaced, filtered by Following, so that my feed reflects my selection.
+12. As a user, I want a new Caller to appear in my picker after their first ingested alert, so that the roster needs no manual upkeep.
+13. As the operator, I want ingest to run 24/5 on Railway and refresh its own Firebase token, so that it needs neither a headless browser nor an hourly login.
+14. As the operator, I want an alert when ingest stops, so that a silent failure doesn't cost a session.
+15. As the operator, I want the raw JSON kept long enough to diagnose and replay when RelayDesk changes its shape.
 
 ## Implementation Decisions
 
-- **RelayDesk is the only source of truth.** No dual ingest and no dedupe against Discord. The new system depends on the subscription, RelayDesk's API stability and its terms.
-- **Greenfield repo, not a retrofit of `messages`.** Copy the `Callout`, `Decision` and settings types, the risk checks, broker adapters and dashboard patterns. Never port `server/listener/`, the `messages` migrations, or the LLM/Jev dependencies of the default processor. This repo stays as a frozen reference; there is no data migration.
-- **The database stays the integration boundary**, as in ADR 0001, with `ingest_events` replacing `messages` as the work queue. The worker only captures; it never maps or trades. The boundary gets its own ADR.
-- **Core tables:**
-  - `ingest_events`: `external_id` (unique), `occurred_at`, `raw` jsonb, and a denormalized Caller label for the UI.
-  - `ingest_verdicts`: Disposition, `parse` (the Callout, present exactly when the Disposition is `callout`), `processed_at`.
-  - `callers`, `users`, `accounts`, `trades` and sessions carry over in concept, with Following still in the settings jsonb.
-- **Idempotency is RelayDesk's `external_id`.** The worker inserts and ignores conflicts, so a reconnect, a redeploy or the same alert on both transports yields one row. This requires the ID to be stable and identical on REST and WebSocket, which the capture must confirm.
-- **No Jev or LLM on the hot path.** A Zod-validated `RelayDeskAlert` goes through `mapRelayDeskAlertToCallout(raw)` to a Callout. This is the main latency and accuracy gain. Incomplete or invalid payloads get Disposition `failed` or `missed` with a reason. A text fallback, if ever wanted, is a later spec.
-- **WebSocket first, REST as backup.** The worker subscribes to `signalEvents` and reconnects with a fresh token on disconnect. Polling `GET /api/activity`, with a cursor if the API offers one, fills gaps after a drop or deploy. RelayDesk does not push to our URL: its webhooks are inbound to RelayDesk only.
-- **Auth is a token refresh loop.** The Firebase ID token lasts about an hour. The worker exchanges a refresh token at `securetoken.googleapis.com` every 45–50 minutes and holds the ID token in memory. `RELAYDESK_FIREBASE_REFRESH_TOKEN` lives in Railway secrets; no email or password is stored anywhere. A headless browser is a last resort if refresh is blocked, not the design.
-- **Following is unchanged and server-side.** The gate runs per account before the risk checks, and an unfollowed Caller produces no trade and no per-account record. The default remains `[]` (follow no one). See [0001](0001-caller-following.md).
-- **The UI never talks to RelayDesk.** It reads our Postgres through our API and SSE. An authenticated `GET /api/ingest/events?since=` may expose Ingest events to our own apps. Layout and components belong to spec 0003.
-- **Stale-ingest alerting** uses Healthchecks or logs and fires when no events arrive for N minutes during market hours.
+### Source and capture
 
-### Feasibility gate
+- **RelayDesk is the only source of truth.** No dual ingest and no dedupe against Discord.
+- **The database stays the integration boundary**, as in ADR 0001, with `ingest_events` as the work queue instead of `messages`. The boundary has its own ADR ([#17](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/17)). The worker captures and upserts Callers; it never maps, judges or trades.
+- **Only the activity feed stores events.** The worker ([#31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31)) reads `GET /api/activity` every 30 seconds. A WebSocket signal makes it read at once, never more than once per 5 seconds. Because a frame is never stored, its id does not need to match the feed's. RelayDesk does not push to our URL: its webhooks are inbound to RelayDesk only.
+- **Idempotency is the activity item's `id`**, stored as `external_id` and inserted with `ON CONFLICT DO NOTHING`. If RelayDesk turns out to reuse an id for an entry and its exits, the worker must build a compound id, or the exits are lost as duplicates.
+- **After an outage the worker reads back to the last event it stored.** #31 currently reads back a fixed 24 hours and at most 20 pages, so an exit from a longer outage would never reach us. When the worker cannot close the gap, it records the gap's start and end, the operator is alerted, and every account that copies exits and holds a copied position gets a notice that calls in that period were not seen.
+- **Auth is a token refresh loop** ([#20](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/20)). `RELAYDESK_FIREBASE_REFRESH_TOKEN` lives in Railway secrets; no email or password is stored anywhere. If the login is refused for good, the worker stays up, stops reading and reports unhealthy until it gets a new token.
+- **RelayDesk's URLs, sign-in and field names stay inside the worker and the mapper**, so a change to its API touches one place. The UI never talks to RelayDesk; it reads our Postgres through our API and SSE. Layout and components belong to spec 0003 ([#22](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/22)).
 
-A research-only listener (`listen-signals.mjs`: WebSocket plus poll, writing JSONL, with no database and no trading) runs for one regular session. Results go in `docs/research/relaydesk-feasibility.md`. If any of the first three checks fails, the build stops until a fallback is documented.
+### Data
 
-1. **Coverage**: does every callout visible in RelayDesk's UI appear on REST, WebSocket or both, and how quickly?
-2. **Structure**: do payloads carry ticker, strike, expiration, side, size and a Caller ID without reading text?
-3. **Stability**: is there a stable `external_id` per alert?
-4. **Auth**: can token refresh be automated, or only a manual hourly token?
-5. **Rate limits**: are there `429`s or backoff headers on either transport?
+The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `b1dff6c`.
+
+- **`ingest_events`**: `external_id`, `occurred_at`, `captured_at`, the Caller, `raw` jsonb. Never updated by the trader.
+- **`ingest_verdicts`**: one per event, opened by a trigger on insert. Holds the claim, the Disposition, `parse` (present exactly when it is `callout`), `reason`, and a stable `code` when it is `failed`.
+- **`callers`**: keyed by our own uuid, with the RelayDesk id and the Discord id beside it as separate unique columns. A Caller who gains a Discord id later keeps their followers. No Discord id has been seen in a payload.
+- **`trades`** and **`exit_lots`**: one decision per account per event, and which purchases each sell closes.
+
+Three things this spec needs are not in #23 yet:
+
+- **Account work**: one row per account per event, described [below](#one-work-item-per-account).
+- **Per-Caller settings**: one row per account and Caller, holding only what differs from the account. Spec 0003 defines the fields.
+- **Ingest status**: one row with the time of the worker's last successful read, for the dashboard's "callouts may be delayed" banner.
+
+**Retention (proposed).** `raw` holds Callers' own words. Keep it 90 days for events that no trade or open notice refers to, then delete those events. Events behind a trade stay. List queries never select `raw`.
+
+### Judging an event
+
+The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), read at `4e3825c`. It fails closed, and its first matching rule wins.
+
+| Event | Disposition | Code |
+| --- | --- | --- |
+| No usable id, or wrong types | `failed` | `invalid_alert` |
+| Labelled `management`: about a position the Caller already holds | `failed` | `management_message` |
+| Commentary that names no symbol or contract | `not_callout` | |
+| Any other non-entry, including anything that looks like an exit | `failed` | `unsupported_event` |
+| Entry not labelled the way observed entries are | `failed` | `unrecognized_entry` |
+| Entry with a missing, malformed or contradictory field, or an expired contract | `failed` | `invalid_alert` |
+| **Entry that states no price** | `failed` | `missing_price` |
+| Any other entry | `callout`, a limit buy | |
+
+- **An entry without a price is never bought.** Without one it would be a market order with no cap. The trader checks again and refuses any buy from an Ingest event that has no limit price, so a mapper bug cannot place one. An exit needs no price.
+- **The mapper runs before the age check.** Today a late message is marked `missed` unread, which hides whether it was an exit.
+- **Age is measured from `occurred_at`, never from capture time.** An event whose time can't be read is `failed`: its age is unknown, so it never trades.
+- **Judging makes no broker calls.** Today's price check runs before any account starts and can hold up every later callout. It moves into each account's own work.
+- **Exits are not mapped yet**, because none has been observed. The rules below apply to exits as soon as they are, and to possible exits today.
+
+### Who trades
+
+| Account | Buy | Trim or Sell, account copies exits | Trim or Sell, account uses own exits |
+| --- | --- | --- | --- |
+| Follows the Caller | risk checks, then buy | sell from that Caller's purchases | nothing sold; recorded as `own_targets` |
+| Unfollowed, still holds a purchase from them | nothing | **sell from that Caller's purchases** | nothing |
+| Unfollowed, holds nothing from them | nothing | nothing | nothing |
+
+- "Nothing" means no trade and no record. An Average is never copied.
+- **A copied exit sells only what was bought from that Caller**, and never more than the broker says the account holds. With no such purchase it sells nothing. Today's fallback to the whole position is not carried over.
+- **Following defaults to nobody and is always an explicit list.** "Everyone, including future Callers" is gone.
+- Max Loss and own targets keep running after an unfollow.
+
+### One work item per account
+
+Today one event waits for every account before the next event starts, and a crash part-way through leaves the remaining accounts with no trade and no record. The order is also sent before it is recorded, so the unique key on `trades` prevents a second *record*, not a second *order*. This replaces that.
+
+1. **Judge and plan in one transaction.** Write the verdict, one work row for each account in the table above, and the event's `processed_at`. If any part fails, none of it is saved and the event is judged again. An event is therefore either untouched or fully planned. Accounts whose broker is disconnected or needs a new login still get a row for an exit, because they may still hold the position.
+2. **Run accounts independently.** Each account works through its own rows in event order, one at a time. Different accounts run at the same time, up to a limit per broker. No event waits for another event's accounts. An exit that arrives while its buy is still waiting to be sent cancels that buy.
+3. **Record, then send.** Generate the order's id, and commit the `trades` row, its `exit_lots` and that id **before** calling the broker. Afterwards update the row with the broker's answer. If the commit fails, nothing is sent.
+4. **Claim with an expiry.** A work row is claimed atomically. A claim whose process died expires, and any trader instance can pick the row up.
+
+What happens after a crash or an error depends on how far the row got:
+
+| State | Meaning | On restart or error |
+| --- | --- | --- |
+| Waiting, or claimed with nothing recorded | No order can exist | Run it again from the start |
+| Order recorded, broker's answer unknown | The order **may** exist | Never send it again. Look it up at the broker by our order id and record what is found. If the broker shows it never arrived, a buy is recorded as not sent and an exit becomes a waiting sale, as if it were [late](#when-it-is-more-than-two-minutes-old). If the broker can't settle it, mark it **needs review** and tell the user. |
+| Broker refused, or a risk check rejected it | Final | Record the reason; no retry |
+| Broker unreachable before sending | No order can exist | Retry with backoff until the event is two minutes old, then follow the late rules |
+| Submitted, missed, rejected or nothing to do | Final | Nothing |
+
+- **A timeout while sending counts as "answer unknown", not as a failure.** A crash between recording and sending can therefore lose one order, which the user is told about. That is the price of never sending two.
+- **An order with an unknown answer counts as working** until it is settled. Today's code reads a trade without a broker order id as never sent; that has to change.
+- **The adapters need work first.** Alpaca orders carry no id of ours, and Alpaca requests have no timeout. Robinhood orders carry a random id that is created inside the call and lost with the process. Both must accept a stored id, and each needs a tested way to look an order up by it.
+- **An exit that follows a buy with an unknown answer goes to review with it**, because we cannot say what there is to sell.
+- **Every broker call has a timeout**, so a hung broker blocks its own account only, and only briefly.
+
+Proposed limits, to confirm with a load test: 10-second broker timeout, 20 accounts at once per broker, and 95% of accounts submitted within 10 seconds of the event being stored, measured with 100 accounts of which 5 have a hung broker. The feed adds up to 30 seconds before that when the WebSocket is down. The same rule covers the own-target and Max Loss sweeps, which visit accounts one at a time today.
+
+### When it is more than two minutes old
+
+Age is checked when the event is judged and again just before sending, so time spent queued or retrying counts.
+
+| Late event | What happens |
+| --- | --- |
+| Buy | `missed`. Never bought. |
+| Trim or Sell, account copies exits and holds a purchase from that Caller | The event stays a `callout`. The sale is sized from that Caller's purchases and **waits for the user's approval, whatever their execution mode**, with the Caller, the contract and how late it is. |
+| The same, but the broker is disconnected or needs a new login | The same waiting sale. It says the broker must be reconnected first. |
+| The same, account uses own exits | Nothing sold, the same as for an exit on time |
+| Trim or Sell, account holds nothing from that Caller | Nothing |
+| Possible exit we could not map (`management_message`, `unsupported_event`), on time or late, account copies exits and holds a purchase from that Caller | A notice: "check if this was an exit". One open notice per position, updated by later messages, because most of these will be ordinary updates. |
+
+- **A late exit is never sold automatically.** After an outage it can be hours old, and the price it was called at is gone. The user decides.
+- **Approving reads the position and the price again.** The quantity is cut to what is still open and held, and the late exit's old limit price is not reused.
+- Waiting sales and notices stay until the user acts or the position closes. They show under Needs attention in spec 0003, whether or not the Caller is still followed.
+- The operator is alerted whenever a late exit is recorded, because it means ingest or trading was down or slow.
+
+### Health
+
+Both checks are in [#30](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/30) and use Healthchecks, which also alerts when a crashed process stops reporting.
+
+- **Worker contact**: no successful read of RelayDesk for 5 minutes, at any hour. This is also when the dashboard calls the feed stale.
+- **Ingest freshness**: no new event for 60 minutes of market hours. A quiet room can trip this one, so the threshold is tuned after a week of RelayDesk data.
+
+### Where this is built
+
+New repo or this one is **not decided**. Everything above holds for both. Only this differs:
+
+| | New repo | This repo |
+| --- | --- | --- |
+| Schema | #23's files become its first migrations | New migrations add the ingest, work and `exit_lots` tables, and change `callers`, `accounts` and `trades`. #23's files cannot be applied as they are: they create tables that already exist. |
+| `messages` and the Listener | Never ported | Kept as history. The Listener and the `messages` poller are switched off before RelayDesk trades, so there is one source, and every Message still unprocessed is finished or marked first. |
+| Jev and the LLM parser | Not ported | Left in place, unused by this path |
+| Existing positions | None | Bought from Callers known by Discord id. Match each to its RelayDesk Caller before cutover, or no copied exit will close it. |
+| Existing Following lists | None | Hold Discord ids, and some old rows mean "everyone". Match them or ask users to choose again; never guess. |
+| ADR 0001 and 0002 | Stay with this repo | Superseded for ingest by the ADR in #17 |
+
+The worker and mapper live in `server/src/relaydesk/` and depend on neither choice.
+
+### Go-live gate
+
+This gate blocks **live orders**, not code. #25 tracks the evidence; each row needs a pass there.
+
+| Check | Needed | If it fails |
+| --- | --- | --- |
+| Coverage | Every entry visible in RelayDesk reaches us within two minutes | No-go: there is no second source |
+| Entries | Each one maps fully or is refused with a reason. A missing size is fine: it is sized as `small`. | Those callouts are skipped |
+| Averages | An Average can be told apart from a new entry | Owner decides; see Open questions |
+| Exits | Trims and Sells arrive in a form we can map | Own exits only: `exitMode: 'ladder'` **and** Max Loss on every account. The ladder alone never closes a loser. This changes the product, so the owner decides. |
+| Stability | One permanent id per event, and entries don't change after they appear | Build a compound id; decide how to treat edits |
+| Caller identity | One RelayDesk signal is one Caller | Map signals to Callers by hand |
+| Auth and rate limits | A full session with unattended refresh and no `429` | Not suitable for 24/5 |
+| Permission | Covers automatic trading, other users' accounts and the community's callouts | No-go for whatever it does not cover |
 
 ## Testing Decisions
 
 - Tests assert external behavior only: payloads in, trades and DB writes out, never internal call order.
-- **Fixtures come from real captures**, sanitized of tokens, account data and personal details, and stored under `server/src/relaydesk/__fixtures__/`. Hand-written payloads don't count as evidence of RelayDesk's shape.
-- **Mapper seam (new)**: unit tests over the fixtures. Complete alert → the expected Callout; missing or malformed contract field → no Callout and a reason; unknown extra fields → tolerated.
-- **Processor seam (existing pattern)**: the pipeline driven with a fake DB and fake broker. Cases: followed Caller → trade path proceeds; unfollowed or `[]` → no trade and no per-account record; stale alert → `missed`, no trade; unmappable alert → `failed`, no trade; no LLM or Jev call in any case.
-- **Ingest seam**: the same `external_id` delivered twice, including once per transport, yields one row and one fan-out. A dropped WebSocket followed by a poll recovers the missed alert.
-- **Auth seam**: refresh runs before expiry, and a rejected token triggers one refresh and a retry, against a fake token endpoint.
-- Parity with the Listener is not tested, because the Listener can no longer run. A manual spot check against RelayDesk's UI during capture stands in for it.
+- **Captures are never committed, in whole or in part, sanitized or not.** This repo is public and captures hold paid-room content. Fixtures use invented values in shapes that were actually observed. A shape nobody has observed, such as an exit, gets no fixture file; a test that needs one builds it inline and says it is a guess.
+- **Mapper seam**: one test per row of the judging table. A priced entry gives the expected limit buy; an entry with a null or absent price gives `missing_price`; unknown extra fields are tolerated.
+- **Ingest seam**: the same item read twice gives one event. A WebSocket signal causes a read and stores nothing itself. After an outage longer than 24 hours, either every event since the last one stored is read, or the gap is recorded and reported.
+- **Who trades**: one test per cell of the table, through the pipeline with a fake broker. Include an unfollowed account that holds a purchase, one whose position was closed in the broker's app, and two Callers in the same contract.
+- **Crash seam**: stop the trader at each point — before the transaction commits, after planning, after some accounts finish, after the order is recorded, and after the broker accepts it. After a restart every account has exactly one outcome, and the fake broker has received at most one order per account.
+- **Isolation seam**: one account's broker never answers. The other accounts submit within the target, on this event and on the next one.
+- **Unknown answer**: the broker accepts an order but the response is lost. It is found by its id and recorded, not sent again.
+- **Late seam**: a late buy never reaches the broker. A late exit becomes a waiting sale for holders, including on an `immediate` account, one that unfollowed and one whose broker is disconnected. An exit that ages past two minutes while retrying does the same. Approving after a partial close sells only what remains.
+- **No model calls**: no Jev or LLM call happens in any of these cases.
+- Parity with the Listener is not tested, because the Listener can no longer run.
 
 ## Out of Scope
 
-- The Discord Listener, the `messages` table and the webhook resender.
-- Jev or LLM parsing on the production hot path, including a text fallback for incomplete alerts.
+- The Discord Listener, `messages` as a queue, and the webhook resender.
+- Jev or LLM parsing in this path, including a text fallback for incomplete alerts.
 - Dual-source ingest and dedupe against Discord.
 - Rebuilding RelayDesk, or a bot builder of any kind.
 - Exporting RelayDesk signals to third parties, and outbound webhooks of our own.
-- Storing login passwords in env.
-- Dashboard layout and components (spec 0003).
+- Copied exits for stocks. Callouts are options only.
+- Dashboard layout and components, and the per-Caller settings form (spec 0003).
 
 ## Further Notes
 
-**Open questions, not settled in the session:**
+**Open questions for the owner:**
 
-- **Exits.** The mapper needs to tell a Buy, Average, Trim and Sell apart, and to know a Trim's size. Whether RelayDesk alerts carry that is unknown. Shipping entries alone would open positions that no Caller exit closes, leaving only Max Loss and the user's own trim ladder, so this needs a decision before live trading.
-- **Caller identity.** If payloads carry no Discord author ID, existing Following lists won't match the new Caller IDs, and each user has to pick again or be mapped by hand.
-- **Poll cadence.** The session assumed 2–5 seconds. The draft plan in [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16) sets a floor of 30 seconds. At 30 seconds, "within seconds" holds only while the WebSocket is up, and the poll alone uses up to a quarter of today's two-minute staleness window.
-- **Stale threshold.** N is unset. Callouts can be far apart, so silence alone doesn't prove a fault; tracking the last successful poll or socket heartbeat as well would avoid false alarms.
-- **Repo strategy.** #16 describes migrating this repo in place. This spec records the session's greenfield decision, so one of the two documents needs to change.
+- **New repo or this one?** See [Where this is built](#where-this-is-built). The in-place version is drafted in [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16), the new repo in [#24](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/24).
+- **Should a slightly late exit sell by itself?** This spec always asks. The alternative is to sell automatically up to a set age, such as 15 minutes: fewer stranded positions while the user is away, at a price further from the Caller's.
+- **How does a user hear about a late exit with the dashboard closed?** Notifications outside the browser are out of scope in spec 0003, so today they would not. Max Loss, if set, is the only protection until one exists.
+- **What if an Average looks like an entry?** No known field marks one. Suggested until a capture settles it: a repeat entry from the same Caller in a contract the account still holds from them waits for approval.
+- **Is 90 days right for raw events, and what is deleted if permission ends?** Suggested: stop the worker, delete every `raw` payload, and keep our own trades and verdicts.
 
-**Terms of service.** RelayDesk's terms, as quoted in the reference notes in [#12](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/12), restrict reverse engineering, commercial exploitation without authorization and use beyond "personal trading activities". This system reads a private API and fans out to several users' accounts, so the account holder should settle that before the worker runs in production. The same notes point to RelayDesk's partner program and its MCP connector as sanctioned routes.
+**Known limits:**
 
-**Capture tooling** (`parse-har.mjs`, `intercept.mjs`, `poll-activity.mjs`) is in `discord-test/relaydesk-capture/` on #16's branch, not on `main`. `listen-signals.mjs` is not written yet, though `capture-api-endpoints.mjs --listen` there already covers much of it. HAR files and raw captures hold live session tokens and must never be committed.
+- **Edits are not seen.** The first version of an event wins. Whether RelayDesk changes an entry's contract or price after posting it must be answered before live trading.
+- **Lottos are not marked**, so `allowLottoTrades` cannot be enforced on this path.
+- **RelayDesk is a single point of failure.** If it is down, nothing new arrives, exits included. Own targets and Max Loss don't depend on it.
 
-**Next documents:** the feasibility report, the `ingest_events` boundary ADR, a payload appendix to this spec once fixtures exist, and spec 0003 for the dashboard (drafted in #16).
+**Terms and permission** are tracked in #25. Confirm the scope in the gate above before live orders.
+
+**Capture tooling** is the research listener in [#27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27), and the rules for handling captures are in [#19](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/19). Capture output holds session tokens and other people's messages.
