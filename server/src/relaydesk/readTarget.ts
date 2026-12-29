@@ -31,7 +31,7 @@ const NOT_TICKERS = new Set(
   ).split(' ')
 );
 
-const isTickerWord = (word: string): boolean => !NOT_TICKERS.has(word);
+export const isTickerWord = (word: string): boolean => !NOT_TICKERS.has(word);
 
 const CASHTAG = /\$([A-Za-z]{1,6})\b/g;
 const BARE_TICKER = /(?<![\w$])[A-Z]{2,5}(?![\w%])/g;
@@ -63,6 +63,35 @@ const VAGUE_DATE =
 /** "Trimming XYZ 100 C 1.16" writes the expiration with a dot. */
 const DOTTED_DATE_CARD = /^(\s*Trimming \$?[A-Z]{1,6} \d+(?:\.\d+)? [CP] \d{1,2})\.(\d{1,2})\s*$/gm;
 
+/** A bare one-letter ticker is too easily a word, so it needs its cashtag. */
+const NAMED_TICKER = /^(?:\$([A-Za-z]{1,6})|([A-Z]{2,5}))(?![\w.])/;
+/** "1/2" may be a date or half the position. Beside a strike, only the usual fractions are doubtful. */
+const COMMON_FRACTION = /(?<![\d/])(?:1\/[234]|2\/3|3\/4)(?![\d/])/;
+const SMALL_FRACTION = /(?<![\d/])(?:1\/[2-9]|2\/[3-9]|3\/[4-9]|4\/[5-9])(?![\d/])/;
+
+/** Reads text that must name one trade and nothing else: "XYZ", "$XYZ 100C 1/16", "XYZ puts". */
+export function readNamedTrade(text: string, occurredAt: Date): TargetReading {
+  const ticker = text.match(NAMED_TICKER);
+  if (!ticker || (ticker[2] !== undefined && !isTickerWord(ticker[2])))
+    return { problem: 'does not say plainly what was sold' };
+
+  const reading = readTarget(text, occurredAt);
+  if ('problem' in reading) return reading;
+
+  const { rest } = extractDates(text, newYorkDate(occurredAt));
+  const unread = rest
+    .replace(COMPACT_STRIKE, ' ')
+    .replace(SPELLED_STRIKE, ' ')
+    .replace(NAMED_TICKER, ' ')
+    .replace(TYPE_WORD, ' ')
+    .replace(/\bexp\b/i, ' ');
+  if (unread.trim() !== '') return { problem: 'does not say plainly what was sold' };
+
+  const doubtfulDate = reading.target.kind === 'contract' ? COMMON_FRACTION : SMALL_FRACTION;
+  if (doubtfulDate.test(text)) return { problem: 'gives a fraction that may be a date' };
+  return reading;
+}
+
 export function readTarget(message: string, occurredAt: Date): TargetReading {
   if (VAGUE_DATE.test(message)) return { problem: 'gives a date in words' };
 
@@ -90,7 +119,7 @@ export function readTarget(message: string, occurredAt: Date): TargetReading {
 }
 
 /** Every ticker the text may be about. */
-export function readTickers(text: string): Set<string> {
+function readTickers(text: string): Set<string> {
   const explicit = [
     ...[...text.matchAll(CASHTAG)].map(([, ticker = '']) => ticker.toUpperCase()),
     ...readStrikes(text).flatMap(({ ticker }) => ticker ?? []),

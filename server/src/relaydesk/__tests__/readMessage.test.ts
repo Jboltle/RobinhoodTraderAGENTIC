@@ -4,7 +4,9 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { readMessage, type MessageReading } from '../readMessage.js';
+import { MISLEADING_MESSAGES } from '../__fixtures__/misleadingMessages.js';
+import type { MessageReading } from '../messageReading.js';
+import { readMessage } from '../readMessage.js';
 
 const AT = new Date('2026-01-05T15:30:00.000Z');
 
@@ -128,7 +130,13 @@ describe("readMessage — the Caller's own words", () => {
     ['Exit $XYZ', 'full_exit'],
     ['Stopped out on XYZ', 'full_exit'],
     ['FULLY OUT OF XYZ', 'full_exit'],
-    ['Trimmed half of XYZ earlier, now fully out', 'full_exit'],
+    ['Trimmed half XYZ, fully out of XYZ', 'full_exit'],
+    ['XYZ - all out', 'full_exit'],
+    ['Just closed my XYZ position for a small loss', 'full_exit'],
+    ['Sold all my XYZ at 2.50 from 1.25', 'full_exit'],
+    ['Fully out of XYZ, great trade!', 'full_exit'],
+    ['Trimmed XYZ 50%', 'trim'],
+    ['Took half off the table on XYZ', 'trim'],
     ['Trimmed XYZ', 'trim'],
     ['.96 - 1st trim $XYZ', 'trim'],
     ['Sold half my XYZ, holding the rest', 'trim'],
@@ -232,6 +240,94 @@ describe("readMessage — the Caller's own words", () => {
     const reading = read('Might trim XYZ, secret-room-words');
     if (reading.kind !== 'unclear') throw new Error('expected an unclear message');
     expect(reading.problem).not.toContain('secret-room-words');
+  });
+});
+
+describe('readMessage — hand-written messages meant to mislead', () => {
+  describe.each(Object.entries(MISLEADING_MESSAGES))('%s', (_group, [safe, texts]) => {
+    it.each(texts)('sells nothing it should not on %j', (text) => {
+      const reading = read(text);
+      if (!('target' in reading)) return;
+      expect(safe).not.toBe('nothing');
+      if (safe === 'trim only') expect(reading.kind).toBe('trim');
+      if (safe === 'not XYZ') expect(reading.target.ticker).not.toBe('XYZ');
+      if (safe === 'not XYZ 110C') expect(JSON.stringify(reading.target)).not.toContain('110');
+    });
+  });
+
+  it.each([
+    ['a sale and an unrelated remark', 'Fully out of XYZ, wrong room'],
+    ['a sale someone else is quoted on', 'Bob: fully out of XYZ'],
+    ['a sale in quotation marks', '"Fully out of XYZ"'],
+    ['a sale that pings a person', 'Fully out of XYZ, great trade @Bob'],
+    ['a sale with an emoji we do not know', 'Fully out of XYZ 🤔'],
+    ['a sale at a level', 'Closing XYZ at 105'],
+    ['a fraction that could be a date', 'Closed XYZ 1/2'],
+    ['a fraction beside a strike', 'Closed XYZ 100C 1/2'],
+    ['a loss that could be a share', 'Closed XYZ -50%'],
+    ['options sold to open', 'Sold some XYZ puts'],
+    ['contracts sold to open', 'Sold a few XYZ 100P 1/16'],
+    ['a one-letter ticker', 'Fully out of F'],
+    ['a company name', 'Fully out of Tesla'],
+    ['a sale whose ticker is in another clause', 'XYZ here. Trimmed half'],
+    ['an update with no contract', 'Close or trim your ABC, XYZ looks strong'],
+    [
+      'a card with a sale in other words below it',
+      '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 3 of 15\nFully out of Tesla',
+    ],
+  ])('flags %s', (_case, text) => {
+    expect(read(text)).toMatchObject({ kind: 'unclear' });
+  });
+
+  it.each([
+    'Closing my position',
+    'closing it here',
+    'Closing half XYZ',
+    'cut it here',
+    'took the loss on XYZ',
+    'XYZ - out',
+    'Out',
+    "we're out",
+    'Out @ 2.50',
+    'Closed at 2.50',
+    'XYZ position closed up 30%',
+    'Flattened XYZ',
+    'Locked in 30%',
+    'Stop hit on XYZ',
+  ])('flags the possible exit in %j, which is not worded in a known form', (text) => {
+    expect(read(text)).toMatchObject({ kind: 'unclear' });
+  });
+
+  it.each([
+    'XYZ closed above 100 today',
+    'XYZ closed the gap',
+    'Check out XYZ',
+    'Watching XYZ into the close here',
+    'Big sell-off in XYZ',
+    'Way out of the money',
+    'Still in XYZ',
+  ])('finds no sale to flag in %j', (text) => {
+    expect(read(text)).toEqual({ kind: 'no_action' });
+  });
+
+  it.each(['~~Fully out of XYZ~~', '>>> Bob says\nFully out of XYZ'])(
+    'does not read the struck or quoted text in %j',
+    (text) => {
+      expect(read(text)).toEqual({ kind: 'no_action' });
+    }
+  );
+
+  it('reads past a ping of a role or everyone', () => {
+    expect(read('@everyone Fully out of XYZ <@&123>')).toMatchObject({ kind: 'full_exit', target: XYZ });
+  });
+
+  it('returns the running total a Caller types', () => {
+    expect(read('Sold 2 of 5 XYZ')).toEqual({
+      kind: 'trim',
+      target: XYZ,
+      soldTotal: { totalSoldSoFar: 2, totalSize: 5 },
+    });
+    expect(read('Sold 5 of 5 XYZ')).toMatchObject({ kind: 'full_exit', target: XYZ });
   });
 });
 

@@ -17,7 +17,8 @@ import {
   type RelayDeskActivityItem,
   type RelayDeskAlert,
 } from './alert.js';
-import { readMessage, type ExitReading } from './readMessage.js';
+import type { ExitReading } from './messageReading.js';
+import { readMessage } from './readMessage.js';
 
 /** Structured fields are validated, not inferred, so no minConfidence setting may reject them. */
 const STRUCTURED_CONFIDENCE = 1;

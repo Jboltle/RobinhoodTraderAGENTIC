@@ -256,9 +256,14 @@ describe('mapRelayDeskAlertToCallout — messages', () => {
     });
   });
 
+  it('maps a "Close or trim" update to its own kind', () => {
+    const update = message('Close or trim & set SL to breakeven\nXYZ 100C 2026-03-19');
+    expect(mapRelayDeskAlertToCallout(update)).toMatchObject({ kind: 'close_or_trim', target: { kind: 'contract' } });
+  });
+
   it.each([
     ['Fully out of XYZ', 'full_exit'],
-    ['Close or trim & set SL to breakeven\nXYZ', 'close_or_trim'],
+    ['Trimmed half XYZ', 'trim'],
   ])('maps %j to %s of the ticker', (text, kind) => {
     expect(mapRelayDeskAlertToCallout(message(text))).toEqual({
       disposition: 'callout',
@@ -349,7 +354,10 @@ describe('mapRelayDeskAlertToCallout — items RelayDesk marks as needing correc
   it.each([
     ['a trim', management],
     ['a full exit', { ...management, messagePreview: 'Fully out of XYZ' }],
-    ['a "Close or trim" update', { ...management, messagePreview: 'Close or trim & set SL to BE\nXYZ' }],
+    [
+      'a "Close or trim" update',
+      { ...management, messagePreview: 'Close or trim & set SL to BE\nXYZ 100C 2026-03-19' },
+    ],
     ['an unclear exit', { ...management, messagePreview: 'Might trim XYZ' }],
     ['a structured exit', structuredExit],
   ])('fails %s as exit_unmatched, so it is checked but never sold', (_case, item) => {
