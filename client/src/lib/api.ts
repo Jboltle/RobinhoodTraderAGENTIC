@@ -148,6 +148,7 @@ export type RejectionCode =
   | 'ticker_not_allowed'
   | 'lotto_blocked'
   | 'ticker_invalid'
+  | 'no_quote'
   | 'broker_unavailable'
   | 'outside_market_hours'
   | 'daily_cap_reached'

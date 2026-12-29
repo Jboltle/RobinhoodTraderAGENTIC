@@ -35,13 +35,17 @@ import { cancelStops } from '../stops.js';
 import { REVIEW_MIN } from './decide.js';
 import {
   CapitalConstraintError,
-  ParseInconsistencyError,
+  brokerErrorCode,
+  capShares,
   sizeEquityOrder,
   sizeOptionsOrder,
   submitOrder,
+  tradeFailure,
+  type RiskAllow,
 } from './execute.js';
 import { checkRisk, deriveRiskState, startOfDay } from './riskFilter.js';
 import { summarize, summarizePendingApproval } from './summarize.js';
+import { quoteBuyLimit } from './unpricedBuy.js';
 
 const log = createLogger('trader:pipeline');
 
@@ -690,18 +694,28 @@ export async function runForAccount(
         `no open ${symbol} ${optionLabel(callout.option!)} lot from this caller`
       );
     }
-    const quantity =
-      risk.assetType === 'option'
+    const quotedLimit =
+      side === 'buy' && risk.limitPrice === null
+        ? await quoteBuyLimit({ symbol, assetType: risk.assetType, option: callout.option }, broker)
+        : null;
+    const priced: RiskAllow =
+      quotedLimit === null ? risk : { ...risk, orderType: 'limit', limitPrice: quotedLimit };
+    const requested =
+      priced.assetType === 'option'
         ? await sizeOptionsOrder(
             symbol,
             side,
-            risk,
+            priced,
             callout,
             buyingPower,
             broker,
             sellLots?.kind === 'sized' ? sellLots.held : undefined
           )
-        : await sizeEquityOrder(symbol, side, risk, callout, buyingPower, broker);
+        : await sizeEquityOrder(symbol, side, priced, callout, buyingPower, broker);
+    const quantity =
+      quotedLimit !== null && risk.assetType !== 'option'
+        ? capShares(symbol, requested, quotedLimit, buyingPower, risk.portfolioPct)
+        : requested;
     const links = sellLots?.kind === 'sized' ? allocateFifo(sellLots.lots, quantity) : undefined;
 
     const pricedLimit = side === 'sell' && callout.limitPrice !== null;
@@ -710,12 +724,13 @@ export async function runForAccount(
       side,
       assetType: risk.assetType,
       quantity,
-      orderType: pricedLimit ? 'limit' : risk.orderType,
-      limitPrice: pricedLimit ? callout.limitPrice : risk.limitPrice,
+      orderType: pricedLimit ? 'limit' : priced.orderType,
+      limitPrice: pricedLimit ? callout.limitPrice : priced.limitPrice,
       option: risk.assetType === 'option' ? callout.option : null,
       orderId: null,
       status: null,
       ...(links && links.length > 0 ? { lots: links } : {}),
+      ...(quotedLimit === null ? {} : { limitFromQuote: true }),
     };
 
     // Approval is the last gate: everything above has already passed, and the
@@ -759,17 +774,10 @@ export async function runForAccount(
       order,
     });
   } catch (err) {
-    const capital = err instanceof CapitalConstraintError;
-    const inconsistent = err instanceof ParseInconsistencyError;
     return finalize(accountId, deps, {
       ...base,
       ...identity,
-      kind: capital || inconsistent ? 'risk_rejected' : 'execution_failed',
-      code: capital
-        ? 'insufficient_capital'
-        : inconsistent
-          ? 'parse_inconsistent'
-          : brokerErrorCode(err),
+      ...tradeFailure(err),
       reason: errMsg(err),
     });
   }
@@ -982,8 +990,5 @@ async function finalize(accountId: string, deps: PipelineDeps, decision: Decisio
   });
   return decision;
 }
-
-const brokerErrorCode = (err: unknown): 'broker_unavailable' | 'execution_error' =>
-  err instanceof BrokerUnavailableError ? 'broker_unavailable' : 'execution_error';
 
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));

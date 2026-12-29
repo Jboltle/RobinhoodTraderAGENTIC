@@ -12,12 +12,15 @@ import { createLogger } from '../../shared/logger.js';
 import {
   optionLabel,
   type Callout,
+  type Decision,
   type ExitPortion,
   type OptionContract,
   type OrderSide,
+  type ResolvedTradeSettings,
   type RiskCheck,
   type SubmittedOrder,
 } from '../../shared/types.js';
+import { BrokerUnavailableError } from '../broker/errors.js';
 import { instrumentOf } from '../broker/instrument.js';
 import type { Broker, BrokerPosition, PlacedOrder } from '../broker/types.js';
 import { openOptionPosition } from '../lots.js';
@@ -52,9 +55,40 @@ export class ParseInconsistencyError extends Error {
   }
 }
 
+/** Thrown when a buy has neither a stated price nor a usable quote to set one from. */
+export class NoQuoteError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NoQuoteError';
+  }
+}
+
+export const brokerErrorCode = (err: unknown): 'broker_unavailable' | 'execution_error' =>
+  err instanceof BrokerUnavailableError ? 'broker_unavailable' : 'execution_error';
+
+/** How an error from sizing, pricing or placing an order is recorded on the trade. */
+export function tradeFailure(err: unknown): {
+  readonly kind: Extract<Decision['kind'], 'risk_rejected' | 'execution_failed'>;
+  readonly code: NonNullable<Decision['code']>;
+} {
+  if (err instanceof CapitalConstraintError) return { kind: 'risk_rejected', code: 'insufficient_capital' };
+  if (err instanceof ParseInconsistencyError) return { kind: 'risk_rejected', code: 'parse_inconsistent' };
+  if (err instanceof NoQuoteError) return { kind: 'risk_rejected', code: 'no_quote' };
+  return { kind: 'execution_failed', code: brokerErrorCode(err) };
+}
+
+/** Throws when the account has nothing to spend. */
+export function requireBuyingPower(buyingPower: number): void {
+  if (!(buyingPower > 0)) {
+    throw new CapitalConstraintError('buying power is zero — no capital available');
+  }
+}
+
 // Equity limit buys priced below this fraction of the live quote are treated
 // as misparses rather than aggressive orders.
 const EQUITY_LIMIT_MIN_QUOTE_FRACTION = 0.2;
+
+const SHARES_PER_CONTRACT = 100;
 
 /** Resolve the share count for an equity order. Read-only broker calls. */
 export async function sizeEquityOrder(
@@ -109,15 +143,65 @@ export async function sizeEquityOrder(
     quantity = Math.floor(targetNotional / price);
   }
 
-  if (quantity < 1) {
-    const shareCostPct = (price / buyingPower * 100).toFixed(1);
+  requireOneShare(symbol, quantity, price, buyingPower);
+  return quantity;
+}
+
+/** Cut a share count to `maxPct` of buying power. Throws when not even one share fits. */
+export function capShares(
+  symbol: string,
+  shares: number,
+  price: number,
+  buyingPower: number,
+  maxPct: number
+): number {
+  const affordable = Math.floor((buyingPower * maxPct) / 100 / price);
+  const capped = Math.min(shares, affordable);
+  requireOneShare(symbol, capped, price, buyingPower);
+  return capped;
+}
+
+function requireOneShare(symbol: string, shares: number, price: number, buyingPower: number): void {
+  if (shares >= 1) return;
+  const shareCostPct = (price / buyingPower * 100).toFixed(1);
+  throw new CapitalConstraintError(
+    `1 share of ${symbol} costs $${price.toFixed(2)} (${shareCostPct}% of $${buyingPower.toFixed(0)} buying power) ` +
+    `— insufficient capital for target allocation`
+  );
+}
+
+type ContractCaps = Pick<ResolvedTradeSettings, 'maxSingleContractPct' | 'optionsFullPct'>;
+
+/**
+ * Cut a contract count to the options ceiling (optionsFullPct), wherever the
+ * count came from. Throws when one contract alone breaks the single-contract
+ * cap: that prevents tiny but over-weighted positions (e.g. a $3 premium on a
+ * $5,000 account = 6% per contract).
+ */
+export function capContracts(
+  symbol: string,
+  contracts: number,
+  premium: number,
+  buyingPower: number,
+  caps: ContractCaps
+): number {
+  const contractCost = premium * SHARES_PER_CONTRACT;
+  const singleContractPct = (contractCost / buyingPower) * 100;
+  if (singleContractPct > caps.maxSingleContractPct) {
     throw new CapitalConstraintError(
-      `1 share of ${symbol} costs $${price.toFixed(2)} (${shareCostPct}% of $${buyingPower.toFixed(0)} buying power) ` +
-      `— insufficient capital for target allocation`
+      `1 ${symbol} contract costs $${contractCost.toFixed(2)} ` +
+      `(${singleContractPct.toFixed(1)}% of $${buyingPower.toFixed(0)} buying power), ` +
+      `exceeds MAX_SINGLE_CONTRACT_PCT (${caps.maxSingleContractPct}%) — trade skipped`
     );
   }
 
-  return quantity;
+  const hardMax = Math.max(1, Math.floor(buyingPower * caps.optionsFullPct / 100 / contractCost));
+  if (contracts <= hardMax) return contracts;
+  log.warn('capping contracts to hard max', {
+    symbol, requested: contracts, capped: hardMax,
+    hardMaxPct: `${caps.optionsFullPct}%`,
+  });
+  return hardMax;
 }
 
 /** Resolve the contract count for an options order. Read-only broker calls. */
@@ -150,88 +234,57 @@ export async function sizeOptionsOrder(
     }
   }
 
-  // ---- Resolve premium ----------------------------------------------------
-  // limitPrice from the callout takes precedence; otherwise fetch mark price.
-  const premium: number | null =
-    risk.limitPrice !== null
-      ? risk.limitPrice
-      : await broker.getMark(instrumentOf({ symbol, assetType: 'option', option }));
-
-  // Cost in USD to enter one contract (each controls 100 shares).
-  const contractCost = premium !== null ? premium * 100 : null;
-
-  // ---- Gate: is this trade viable at all? ---------------------------------
-  // If we know the cost, reject outright when even 1 contract would exceed
-  // the single-contract cap. This prevents entering tiny but over-weighted
-  // positions (e.g. a $3 premium on a $5,000 account = 6% per contract).
-  if (contractCost !== null) {
-    const singleContractPct = (contractCost / buyingPower) * 100;
-    if (singleContractPct > risk.maxSingleContractPct) {
-      throw new CapitalConstraintError(
-        `1 ${symbol} contract costs $${contractCost.toFixed(2)} ` +
-        `(${singleContractPct.toFixed(1)}% of $${buyingPower.toFixed(0)} buying power), ` +
-        `exceeds MAX_SINGLE_CONTRACT_PCT (${risk.maxSingleContractPct}%) — trade skipped`
-      );
-    }
+  // The pipeline prices an unpriced buy from a live quote before sizing it.
+  const premium = risk.limitPrice;
+  if (premium === null) {
+    throw new NoQuoteError(`no price to size ${symbol} ${optionLabel(option)} from — buy skipped`);
   }
+  const contractCost = premium * SHARES_PER_CONTRACT;
 
-  // ---- Resolve contract count ---------------------------------------------
-  let contracts: number;
+  const contracts = capContracts(
+    symbol,
+    risk.quantityHint ?? budgetedContracts(symbol, option, risk, buyingPower, contractCost),
+    premium,
+    buyingPower,
+    risk
+  );
 
-  if (risk.quantityHint !== null) {
-    // Explicit count from message — accept it, but cap to the hard maximum.
-    contracts = risk.quantityHint;
-  } else if (contractCost !== null) {
-    const notionalBudget = buyingPower * risk.portfolioPct / 100;
-    contracts = Math.floor(notionalBudget / contractCost);
-
-    if (contracts < 1) {
-      // Target budget is smaller than one contract. The viability gate above
-      // already confirmed 1 contract is within the absolute cap, so fall back
-      // to the minimum viable position rather than skipping.
-      log.info('target budget sub-threshold: falling back to 1 contract', {
-        symbol,
-        strike: option.strike,
-        notionalBudget: `$${notionalBudget.toFixed(2)}`,
-        contractCost: `$${contractCost.toFixed(2)}`,
-        portfolioPct: `${risk.portfolioPct.toFixed(2)}%`,
-      });
-      contracts = 1;
-    }
-  } else {
-    // Premium is unknown (market order, quote unavailable) — minimum safe size.
-    log.warn('options premium unknown, defaulting to 1 contract', {
-      symbol, strike: option.strike, expiration: option.expiration,
-    });
-    contracts = 1;
-  }
-
-  // ---- Hard cap: never exceed the options ceiling (optionsFullPct) --------
-  // Applies regardless of whether contracts came from a hint or budget math.
-  if (contractCost !== null) {
-    const hardMax = Math.max(1, Math.floor(buyingPower * risk.optionsFullPct / 100 / contractCost));
-    if (contracts > hardMax) {
-      log.warn('capping contracts to hard max', {
-        symbol, requested: contracts, capped: hardMax,
-        hardMaxPct: `${risk.optionsFullPct}%`,
-      });
-      contracts = hardMax;
-    }
-
-    // Log actual capital allocation for this trade.
-    const actualCost = contracts * contractCost;
-    const actualPct  = (actualCost / buyingPower * 100).toFixed(2);
-    log.info('options position sized', {
-      symbol,
-      contracts,
-      premium: premium?.toFixed(2),
-      totalCost: `$${actualCost.toFixed(2)}`,
-      portfolioAllocation: `${actualPct}%`,
-      buyingPower: `$${buyingPower.toFixed(0)}`,
-    });
-  }
+  const actualCost = contracts * contractCost;
+  const actualPct = (actualCost / buyingPower * 100).toFixed(2);
+  log.info('options position sized', {
+    symbol,
+    contracts,
+    premium: premium.toFixed(2),
+    totalCost: `$${actualCost.toFixed(2)}`,
+    portfolioAllocation: `${actualPct}%`,
+    buyingPower: `$${buyingPower.toFixed(0)}`,
+  });
 
   return contracts;
+}
+
+/**
+ * Contracts the size percentage buys. A budget below one contract still buys
+ * one: capContracts decides whether a single contract is too much.
+ */
+function budgetedContracts(
+  symbol: string,
+  option: OptionContract,
+  risk: RiskAllow,
+  buyingPower: number,
+  contractCost: number
+): number {
+  const notionalBudget = buyingPower * risk.portfolioPct / 100;
+  const contracts = Math.floor(notionalBudget / contractCost);
+  if (contracts >= 1) return contracts;
+  log.info('target budget sub-threshold: falling back to 1 contract', {
+    symbol,
+    strike: option.strike,
+    notionalBudget: `$${notionalBudget.toFixed(2)}`,
+    contractCost: `$${contractCost.toFixed(2)}`,
+    portfolioPct: `${risk.portfolioPct.toFixed(2)}%`,
+  });
+  return 1;
 }
 
 async function sizeOptionExit(

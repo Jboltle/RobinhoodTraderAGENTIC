@@ -76,7 +76,6 @@ export class RobinhoodTools {
 
   /**
    * Fetch the mark price for a single-leg option contract.
-   * Used for market-order options sizing (premium × 100 × contracts = notional).
    * Returns null if the MCP server doesn't advertise the tools, so callers can
    * fall back gracefully rather than throwing.
    */

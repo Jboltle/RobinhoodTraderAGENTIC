@@ -306,6 +306,7 @@ export type RejectionCode =
   | 'ticker_not_allowed'    // ticker missing from a non-empty allowlist
   | 'lotto_blocked'         // entry labelled a lotto and the user has lotto trades off
   | 'ticker_invalid'        // broker has no equity quote for the parsed ticker
+  | 'no_quote'              // the callout states no price and the broker has no quote to set a limit from
   | 'price_mismatch'        // strike or premium sits outside the live-market band, or the contract does not exist
   | 'own_targets'           // account uses its own trim ladder, so this caller trim is not copied
   | 'ambiguous_exit'        // the exit matches more than one of this caller's open lots
@@ -375,6 +376,8 @@ export interface SubmittedOrder {
   readonly quantity: number;
   readonly orderType: OrderType;
   readonly limitPrice: number | null;
+  /** The callout stated no price: the limit came from a live quote and is set again on approval. */
+  readonly limitFromQuote?: boolean;
   /** Populated for options orders; null for equity. */
   readonly option: OptionContract | null;
   /** Robinhood order id (null until the broker accepts the request). */

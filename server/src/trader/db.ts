@@ -179,7 +179,10 @@ export interface StoredRecapInsight {
 
 /** The state a pending-approval row moves to once the user acts on it. */
 export interface ApprovalOutcome {
-  readonly kind: Extract<Decision['kind'], 'submitted' | 'execution_failed' | 'rejected'>;
+  readonly kind: Extract<
+    Decision['kind'],
+    'submitted' | 'execution_failed' | 'rejected' | 'risk_rejected'
+  >;
   readonly code: Decision['code'];
   readonly reason: string;
   /** The submitted order for 'submitted'; the unchanged sized order otherwise. */

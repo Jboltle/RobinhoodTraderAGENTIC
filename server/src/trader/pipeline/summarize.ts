@@ -21,7 +21,10 @@ function describeOrder(order: SubmittedOrder): string {
  * actually being asked to approve.
  */
 export function summarizePendingApproval(order: SubmittedOrder): string {
-  return `Approval required: ${order.side.toUpperCase()} ${describeOrder(order)}. No order submitted.`;
+  const requote = order.limitFromQuote
+    ? ' The callout stated no price, so this limit comes from a live quote and is set from a new quote when you approve.'
+    : '';
+  return `Approval required: ${order.side.toUpperCase()} ${describeOrder(order)}.${requote} No order submitted.`;
 }
 
 /**

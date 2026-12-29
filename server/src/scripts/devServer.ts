@@ -27,6 +27,8 @@ const ACCOUNT_ID = 'dev-account';
 const BUYING_POWER_USD = 25_000;
 const PORTFOLIO_VALUE_USD = 31_480;
 const EQUITY_PRICE = 172.5;
+/** What the trader sets for an unpriced stock buy at EQUITY_PRICE. */
+const EQUITY_QUOTE_LIMIT = 181.13;
 const OPTION_MARK = 2.4;
 
 const db = createFakeDb();
@@ -105,13 +107,14 @@ seedPending(
     side: 'buy',
     assetType: 'equity',
     quantity: 4,
-    orderType: 'market',
-    limitPrice: null,
+    orderType: 'limit',
+    limitPrice: EQUITY_QUOTE_LIMIT,
+    limitFromQuote: true,
     option: null,
     orderId: null,
     status: null,
   },
-  'awaiting approval: buy 4 NVDA at market'
+  `awaiting approval: buy 4 NVDA at $${EQUITY_QUOTE_LIMIT} limit from a live quote`
 );
 
 seedPending(
@@ -143,13 +146,14 @@ seedPending(
     side: 'buy',
     assetType: 'equity',
     quantity: 7,
-    orderType: 'market',
-    limitPrice: null,
+    orderType: 'limit',
+    limitPrice: EQUITY_QUOTE_LIMIT,
+    limitFromQuote: true,
     option: null,
     orderId: null,
     status: null,
   },
-  'awaiting approval: buy 7 AMD at market'
+  `awaiting approval: buy 7 AMD at $${EQUITY_QUOTE_LIMIT} limit from a live quote`
 );
 
 // One settled row so the table shows pending trades sorting above history.

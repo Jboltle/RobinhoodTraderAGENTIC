@@ -37,8 +37,9 @@ import type { ApprovalOutcome, AuthUser, StoredCallout, TraderDb, UnusableAccoun
 import type { TraderEvents } from './events.js';
 import { stillHeld, type OpenOptionLot } from './lots.js';
 import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
-import { submitOrder } from './pipeline/execute.js';
+import { submitOrder, tradeFailure } from './pipeline/execute.js';
 import { summarize } from './pipeline/summarize.js';
+import { needsFreshQuote, requoteHeldBuy } from './pipeline/unpricedBuy.js';
 import {
   DEFAULT_RECAP_WINDOW_DAYS,
   RECAP_WINDOW_DAYS_CHOICES,
@@ -57,6 +58,7 @@ const log = createLogger('trader:server');
 
 const DEFAULT_DECISIONS_LIMIT = 50;
 const DEFAULT_CALLOUTS_LIMIT = 100;
+const APPROVAL_IN_PROGRESS = 'that trade is already being approved';
 /**
  * How far back the performance view looks for the order that opened a
  * position. Deeper than the feed page: a position held for weeks still needs
@@ -401,8 +403,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   // Approving submits exactly the quantity that was sized when the callout
   // arrived: the risk rules already ran then, and re-running them here would
   // mean a trade the user explicitly said yes to could still silently vanish.
+  // The exception is a buy whose callout stated no price: its limit came from a
+  // quote that is old by now, so approveUnpricedBuy quotes and caps it again.
   // The trade-off is that approving a backlog can outrun maxTradesPerDay or
   // reach past the closing bell.
+
+  // The quote and account reads leave time for a second click, so one approval
+  // per trade runs at a time.
+  // ponytail: per process. Upgrade path: claim the row before submitting.
+  const unpricedApprovals = new Set<string>();
 
   fastify.post('/api/trades/:messageId/approve', async (request, reply) => {
     const account = requireAccount(request);
@@ -431,6 +440,22 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const broker = await connectedBrokerTools(deps, account);
     if (broker === null) {
       return reply.status(409).send({ error: notConnectedError(deps, account) });
+    }
+
+    if (needsFreshQuote(pending.order)) {
+      const approvalKey = `${account.id}:${messageId}`;
+      if (unpricedApprovals.has(approvalKey)) {
+        return reply.status(409).send({ error: APPROVAL_IN_PROGRESS });
+      }
+      unpricedApprovals.add(approvalKey);
+      try {
+        const decision = await approveUnpricedBuy(deps, account.id, messageId, broker);
+        return decision === null
+          ? reply.status(404).send({ error: 'no trade awaiting approval for that callout' })
+          : reply.send(decision);
+      } finally {
+        unpricedApprovals.delete(approvalKey);
+      }
     }
 
     const approvedAt = new Date().toISOString();
@@ -484,6 +509,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const pending = await findPendingApproval(deps, account.id, messageId);
     if (pending === null) {
       return reply.status(404).send({ error: 'no trade awaiting approval for that callout' });
+    }
+
+    if (unpricedApprovals.has(`${account.id}:${messageId}`)) {
+      return reply.status(409).send({ error: APPROVAL_IN_PROGRESS });
     }
 
     return reply.send(
@@ -884,6 +913,49 @@ async function parkedOrderStillHeld(
   const lots = stillHeld(order.lots, await deps.db.listOpenOptionLots(accountId));
   const quantity = lots.reduce((sum, link) => sum + link.quantity, 0);
   return quantity < 1 ? null : { ...order, quantity, lots };
+}
+
+/**
+ * Approve a held buy whose callout stated no price: quote it again, apply the
+ * caps at the new price, and record a reason when it can no longer be bought.
+ * Reads the row again because an earlier click may have finished since the
+ * route read it; null when the trade no longer waits for approval.
+ */
+async function approveUnpricedBuy(
+  deps: ServerDeps,
+  accountId: string,
+  messageId: string,
+  broker: Broker
+): Promise<{ decision: Decision } | null> {
+  const pending = await findPendingApproval(deps, accountId, messageId);
+  if (!pending?.order) return null;
+  const held = pending.order;
+  const approvedAt = new Date().toISOString();
+  let outcome: ApprovalOutcome;
+  try {
+    const requoted = await requoteHeldBuy(held, await deps.db.getSettings(accountId), broker);
+    const placed = await submitOrder(requoted, broker);
+    const order = { ...requoted, orderId: placed.orderId, status: placed.status ?? 'submitted' };
+    const cut =
+      order.quantity < held.quantity
+        ? ` Quantity cut from ${held.quantity} to ${order.quantity} to stay within your size limits at the new price.`
+        : '';
+    outcome = {
+      kind: 'submitted',
+      code: null,
+      reason: `Approved — ${summarize(order, null)}${cut}`,
+      order,
+      approvedAt,
+    };
+  } catch (err) {
+    outcome = {
+      ...tradeFailure(err),
+      reason: err instanceof Error ? err.message : String(err),
+      order: held,
+      approvedAt,
+    };
+  }
+  return applyApproval(deps, accountId, messageId, pending, outcome);
 }
 
 /**
