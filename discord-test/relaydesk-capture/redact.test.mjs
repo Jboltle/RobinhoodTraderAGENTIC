@@ -83,6 +83,26 @@ test("keeps contracts and prices written with @", () => {
     "BTO XYZ 500c@1.25.SL 1.00",
     "XYZ 100P@2.Stop 1",
     "XYZ 5/16 100P@0.45each, ping @Caller.name",
+    "XYZ 500c@market.Stop below",
+    "XYZ 500c@market.stop below",
+    "XYZ 500C@MKT.STOP 1",
+    "XYZ 1/18 500c@ask.Stop 1",
+    "XYZ 1/18-500c@ask.Stop 1",
+    "XYZ500c@resistance.stop below",
+    "XYZ 500 calls@2.Stop below",
+    "XYZ 500call@2.stop below",
+    "XYZ 500 puts@open.Will trim",
+    "XYZ@250.Stop below",
+    "XYZ@250.stop below",
+    "XYZ@250.SL 245",
+    "XYZ@market.Stop below",
+    "XYZ@VWAP.SL 1",
+    "XYZ@resistance.stop below",
+    "added@support.Trim half",
+    "avg@2.Trim half",
+    "in@3.Nice",
+    "in@50ish.Nice",
+    "XYZ 500c%40market.Stop below",
   ]) {
     assert.equal(redactText(text), text);
     assert.deepEqual(redact({ messagePreview: text }), { messagePreview: text });
@@ -102,10 +122,43 @@ test("removes emails however they are written", () => {
     "jane.doe@[10.0.0.1]",
     "jane.doe@163.com",
     "jane2c@example.test",
+    "jane.doe2c@163.com",
+    "jane.doe@163.com.Thanks",
+    "jane.doe@example.test.Thanks",
+    "Jane.Doe@Example.Com",
+    "JANE.DOE@EXAMPLE.TEST",
+    "jane.doe@open.com",
+    "jane.doe@market.example.test",
+    "HR@example.co.uk",
+    "jane.doe＠example.test",
+    "jane.doe&#x0040;example.test",
     "jane.doe@mail.xn--exmple-cua.test",
   ]) {
     assert.equal(redactText(`ask ${email} now`), "ask REDACTED now");
   }
+});
+
+test("removes webhook URLs written in less common ways", () => {
+  const url = `https://discord.com/api/webhooks/1/${OPAQUE}`;
+  assertClean(redact({ hookUrl: `https://hooks.example.test/${OPAQUE}`, webhookUrlName: OPAQUE }));
+  assertClean(redactText(`see https://app.relaydesk.io/webhooks-in/${OPAQUE}`));
+  assertClean(redactText(`see https://app.relaydesk.io/webhook?id=${OPAQUE}`));
+  assertClean(redactText(encodeURIComponent(encodeURIComponent(url))));
+  assertClean(redactText(url.replaceAll("/", "\\u002F")));
+});
+
+test("keeps what a webhook delivered and settings that only mention a credential", () => {
+  const body = {
+    webhookPayload: { text: "BTO XYZ 500c@1.25" },
+    webhookMessage: "BTO XYZ",
+    settings: [
+      { name: "Email Alerts", value: 12.5 },
+      { name: "Secret Sauce Alerts", value: "BTO XYZ" },
+    ],
+  };
+  assert.deepEqual(redact(body), body);
+  assertClean(redact({ webhookPayload: { token: OPAQUE, text: `ask ${EMAIL}` } }));
+  for (const name of ["Access Token", "API Key", "Webhook URL", "Session ID"]) assertClean(redact({ name, value: OPAQUE }));
 });
 
 test("removes one-time codes from any URL in text or headers", () => {
@@ -137,7 +190,9 @@ test("removes less common credential shapes", () => {
       sid: OPAQUE,
       "x-auth": OPAQUE,
       "x-csrf": OPAQUE,
+      accessKey: OPAQUE,
       headers: [{ name: "Authorization", value: OPAQUE }],
+      settings: [{ key: "Authorization", value: OPAQUE }],
     }),
   );
   assertClean(redactText(`Authorization: Basic ${OPAQUE}`));
@@ -148,6 +203,7 @@ test("removes less common credential shapes", () => {
   assertClean(redactText(`{"password":"ab\\"${OPAQUE}","x":[`));
   assert.doesNotMatch(redactText('{"password":987654321,"x":['), /987654321/);
   assertClean(redactText(ID_TOKEN.replaceAll(".", "%2E")));
+  assertClean(redactText(`<input type="hidden" name="csrf_token" value="${OPAQUE}">`));
 });
 
 test("keeps harmless fields that resemble credentials", () => {
@@ -186,6 +242,10 @@ test("removes the token from sign-in messages, whatever its field is called", ()
   );
   assertClean(redactSocketMessage(OPAQUE, { isSent: true }));
   assertClean(redactSocketMessage(Buffer.from(`{"token":"${OPAQUE}"}`), { isSent: true }));
+});
+
+test("a message type too large for a JavaScript number does not stop the capture", () => {
+  assert.equal(redactSentBody('{"type":12345678901234567890}'), '{"type":"REDACTED"}');
 });
 
 test("keeps received alerts readable", () => {

@@ -21,7 +21,7 @@ const REFRESH_CREDENTIALS = {
 function fakeFirebase(respond = () => Response.json({ id_token: REFRESHED })) {
   const requests = [];
   const fetchImpl = async (url, init) => {
-    requests.push({ url: String(url), body: String(init.body) });
+    requests.push({ url: String(url), body: String(init.body), redirect: init.redirect });
     return respond();
   };
   return { requests, resolve: (env) => resolveAccessToken(env, { fetchImpl, now: NOW }) };
@@ -34,6 +34,7 @@ test("an expired bearer does not override a refreshed token", async () => {
     {
       url: "https://securetoken.googleapis.com/v1/token?key=invented-key",
       body: "grant_type=refresh_token&refresh_token=invented-refresh",
+      redirect: "error",
     },
   ]);
 });
@@ -84,6 +85,16 @@ test("missing or expired credentials stop the run", async () => {
 test("a failed refresh is an error, not a fallback to the expired bearer", async () => {
   const { resolve } = fakeFirebase(() => Response.json({ error: { message: "TOKEN_EXPIRED" } }, { status: 400 }));
   await assert.rejects(resolve({ RELAYDESK_BEARER: EXPIRED, ...REFRESH_CREDENTIALS }), /400.*TOKEN_EXPIRED/);
+});
+
+test("a failed refresh does not print the credentials it quotes", async () => {
+  for (const message of ["bad invented-refresh", "key invented-key not valid", "next=invented%2Drefresh invented-refresh"]) {
+    const { resolve } = fakeFirebase(() => Response.json({ error: { message } }, { status: 400 }));
+    await assert.rejects(resolve(REFRESH_CREDENTIALS), (err) => {
+      assert.doesNotMatch(err.message, /invented-(?:refresh|key)/);
+      return true;
+    });
+  }
 });
 
 test("shell values win over .env, which wins over secrets.env", (t) => {

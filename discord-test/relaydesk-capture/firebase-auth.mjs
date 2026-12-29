@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
 
 import { REQUEST_TIMEOUT_MS } from "./access-policy.mjs";
-import { redactText } from "./redact.mjs";
+import { redactText, removeSecret } from "./redact.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const ENV_FILES = [".env", "secrets.env"];
@@ -60,12 +60,15 @@ async function refreshIdToken({ apiKey, refreshToken, fetchImpl, timeoutMs }) {
   }
   const res = await fetchImpl(`${FIREBASE_TOKEN_URL}?key=${encodeURIComponent(apiKey)}`, {
     method: "POST",
+    // Following one could send the refresh token to another address.
+    redirect: "error",
     signal: AbortSignal.timeout(timeoutMs),
     body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken }),
   });
   const data = await res.json().catch(() => null);
   if (!res.ok || !data?.id_token) {
-    throw new Error(`Firebase refresh failed (${res.status}): ${redactText(data?.error?.message ?? "no ID token")}`);
+    const reason = [refreshToken, apiKey].reduce(removeSecret, String(data?.error?.message ?? "no ID token"));
+    throw new Error(`Firebase refresh failed (${res.status}): ${redactText(reason)}`);
   }
   return requireUnbroken("The refreshed ID token", data.id_token);
 }

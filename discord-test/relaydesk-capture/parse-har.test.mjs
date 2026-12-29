@@ -98,6 +98,19 @@ test("keeps late signal messages and counts the ones it leaves out", () => {
   assert.match(socket.samples.at(-1).data, /ZZZZ/);
 });
 
+test("a message type too large for a JavaScript number does not stop the summary", () => {
+  const message = { type: "receive", time: 1, opcode: 1, data: '{"type":12345678901234567890}' };
+  const [socket] = summarizeHar({
+    log: {
+      entries: [
+        { _resourceType: "websocket", request: { url: "wss://app.relaydesk.io/ws" }, _webSocketMessages: Array(21).fill(message) },
+      ],
+    },
+  }).websockets;
+  assert.equal(socket.omittedCount, 1);
+  assert.equal(socket.samples[0].data, message.data);
+});
+
 test("does not quote a HAR it cannot parse", () => {
   const brokenPath = join(workDir, "broken.har");
   writeFileSync(brokenPath, `{"token":"${OPAQUE}" oops}`);

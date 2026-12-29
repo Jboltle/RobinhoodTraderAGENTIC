@@ -1,7 +1,7 @@
 /** Enforces ACCESS-POLICY.md. Change both together. */
 
-export const RELAYDESK_ORIGIN = "https://app.relaydesk.io";
-const RELAYDESK_DOMAIN = "relaydesk.io";
+const RELAYDESK_HOST = "app.relaydesk.io";
+export const RELAYDESK_ORIGIN = `https://${RELAYDESK_HOST}`;
 
 export const REQUEST_TIMEOUT_MS = 15_000;
 
@@ -35,13 +35,12 @@ export async function getFromRelayDesk(path, { token, fetchImpl = fetch, timeout
   });
 }
 
-/** The socket is sent the token, so it may only go to RelayDesk over TLS. */
+/** The socket is sent the token, and another company may run RelayDesk's other subdomains. */
 export function resolveSocketUrl(raw) {
   const url = new URL(raw);
-  const isRelayDesk =
-    url.hostname === RELAYDESK_DOMAIN || url.hostname.endsWith(`.${RELAYDESK_DOMAIN}`);
-  if (url.protocol !== "wss:" || !isRelayDesk) {
-    throw new Error(`RELAYDESK_WS_URL must be a wss:// URL on ${RELAYDESK_DOMAIN}`);
+  // `host` includes any port other than the default.
+  if (url.protocol !== "wss:" || url.host !== RELAYDESK_HOST) {
+    throw new Error(`RELAYDESK_WS_URL must start with wss://${RELAYDESK_HOST}/ and have no port`);
   }
   return url.href;
 }

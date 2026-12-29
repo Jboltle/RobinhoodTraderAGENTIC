@@ -37,7 +37,7 @@ function readSocketMessage({ type, time, opcode, data }) {
 
 function isSignalMessage({ type, data }) {
   const message = type === "receive" ? parseJson(String(data ?? "")) : null;
-  return /signal|alert/i.test(message?.event ?? message?.type ?? "");
+  return [message?.event, message?.type].some((name) => typeof name === "string" && /signal|alert/i.test(name));
 }
 
 function sampleSocket(messages) {

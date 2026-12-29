@@ -22,12 +22,12 @@ There is no built-in API key. All three values come from your own signed-in sess
 
 ```bash
 npm run capture     # one-shot JSON under out/
-npm test            # no network or RelayDesk account needed
+npm test            # no network or RelayDesk account needed; the console script's tests use Chrome
 ```
 
-For live capture, use the research listener, `listen-signals.mjs`, from [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27). This script no longer has `--listen`, because it followed `nextCursor` between polls and could miss new alerts. The listener also sends the WebSocket sign-in message. The sample below does not, so it may stay empty.
+For live capture, use the research listener, `listen-signals.mjs`, from [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27). This script no longer has `--listen`, because it followed `nextCursor` between polls and could miss new alerts.
 
-Optional: `RELAYDESK_WS_URL` from HAR/`intercept.mjs` for a short WebSocket sample.
+Optional: set `RELAYDESK_WS_URL` from HAR/`intercept.mjs` for a 15-second WebSocket sample. It must be on `app.relaydesk.io`, because your token is sent there. The sample signs in with a message, as the app does, so alerts that arrive while it runs should appear in it.
 
 ## Option B — `intercept.mjs` (browser + WebSocket while you click)
 
@@ -70,9 +70,13 @@ reverse-api-engineer agent -p "List every API and WebSocket message used on the 
 
 ## What is redacted
 
-`parse-har.mjs`, `intercept.mjs`, `capture-api-endpoints.mjs` and `poll-activity.mjs` remove tokens, API keys, one-time codes, webhook URLs and email addresses from URLs, headers and responses. Request bodies and sent WebSocket messages, including the sign-in message, keep only their field names and message type. The rules match known patterns, so read a capture before you share it.
+`parse-har.mjs`, `intercept.mjs`, `capture-api-endpoints.mjs` and `poll-activity.mjs` remove tokens, API keys, one-time codes, webhook URLs and email addresses from URLs, headers and responses. Request bodies and sent WebSocket messages, including the sign-in message, keep only their field names and message type.
 
-Message text, names, ids, phone numbers and other account data stay, so **never commit a capture or summary**. A HAR file is not redacted at all, and `browser-console-dump.js` removes only the token it used.
+**Read every capture before you share it.** The rules match known patterns and can miss a credential or an email address, such as a value in a response field named only `code` or `session`.
+
+A callout with no space after a full stop, such as `XYZ 500c@market.Stop below`, looks like an email address. When it is unclear, the text is kept, because a lost strike or price cannot be recovered. An email address in a similar form, such as `500c@example.test` or `HR@example.test`, is therefore kept too. An all-lowercase callout such as `swing@support.trim` is still removed.
+
+Message text, names, ids, phone numbers and other account data stay, so **never commit a capture or summary**. A HAR file is not redacted at all, and `browser-console-dump.js` removes only the token it used. That script runs only on `https://app.relaydesk.io`.
 
 ## Legal / ToS
 

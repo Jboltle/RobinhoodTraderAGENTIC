@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 import { getFromRelayDesk, RELAYDESK_ORIGIN, resolveSocketUrl } from "./access-policy.mjs";
 import { readEnv, resolveAccessToken } from "./firebase-auth.mjs";
 import { writeCapture } from "./output.mjs";
-import { parseJson, redact, REDACTED, redactSocketMessage, redactText, redactUrl } from "./redact.mjs";
+import { parseJson, redact, redactSocketMessage, redactText, redactUrl, removeSecret } from "./redact.mjs";
 
 const REST_PATHS = [
   "/api/profile",
@@ -26,19 +26,22 @@ const MAX_TEXT_BODY_CHARS = 50_000;
 const MAX_FRAME_CHARS = 100_000;
 const DEFAULT_WS_SECONDS = 15;
 
-/** The run knows its own token, so it is removed exactly and not only by pattern. */
-const withoutToken = (text, token) => text.replaceAll(token, REDACTED);
+const SAVED_HEADERS = ["content-type", "x-ratelimit-limit", "x-ratelimit-remaining"];
+
+/** The run knows its own token, so it is removed by value and not only by pattern. */
+const redactReply = (text, token) => redactText(removeSecret(text, token));
+
+function readHeader(res, name, token) {
+  const value = res.headers.get(name);
+  return value === null ? null : redactReply(value, token);
+}
 
 async function captureEndpoint(path, options) {
   const res = await getFromRelayDesk(path, options);
-  const text = withoutToken(await res.text(), options.token);
+  const text = removeSecret(await res.text(), options.token);
   return {
     status: res.status,
-    headers: {
-      "content-type": res.headers.get("content-type"),
-      "x-ratelimit-limit": res.headers.get("x-ratelimit-limit"),
-      "x-ratelimit-remaining": res.headers.get("x-ratelimit-remaining"),
-    },
+    headers: Object.fromEntries(SAVED_HEADERS.map((name) => [name, readHeader(res, name, options.token)])),
     body: redact(parseJson(text)) ?? redactText(text).slice(0, MAX_TEXT_BODY_CHARS),
   };
 }
@@ -49,7 +52,7 @@ export async function captureEndpoints(paths, options) {
     try {
       endpoints[path] = await captureEndpoint(path, options);
     } catch (err) {
-      endpoints[path] = { error: redactText(withoutToken(String(err.cause ?? err), options.token)) };
+      endpoints[path] = { error: redactReply(String(err.cause ?? err), options.token) };
     }
   }
   return endpoints;
@@ -60,7 +63,8 @@ export async function captureRest(options) {
   return { capturedAt, base: RELAYDESK_ORIGIN, endpoints: await captureEndpoints(REST_PATHS, options) };
 }
 
-async function captureWebSocket({ wsUrl, token, seconds }) {
+/** `wsUrl` is sent the token, so it must come from `resolveSocketUrl`. */
+export async function captureWebSocket({ wsUrl, token, seconds }) {
   if (!wsUrl) return { skipped: true, reason: "RELAYDESK_WS_URL not set" };
 
   const { default: WebSocket } = await import("ws");
@@ -68,13 +72,17 @@ async function captureWebSocket({ wsUrl, token, seconds }) {
   const record = (kind, details) => frames.push({ at: new Date().toISOString(), kind, ...details });
 
   return new Promise((resolve) => {
-    const socket = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${token}` } });
-    socket.on("open", () => record("open"));
+    const socket = new WebSocket(wsUrl);
+    socket.on("open", () => {
+      record("open");
+      // RelayDesk signs in by message, and sends alerts only when signalEvents is set.
+      socket.send(JSON.stringify({ type: "auth", token, signalEvents: true }));
+    });
     socket.on("message", (data, isBinary) => {
-      const payload = redactSocketMessage(isBinary ? data : withoutToken(data.toString(), token), { isSent: false });
+      const payload = redactSocketMessage(isBinary ? data : removeSecret(data.toString(), token), { isSent: false });
       record("message", { payload: payload.slice(0, MAX_FRAME_CHARS) });
     });
-    socket.on("error", (err) => record("error", { message: redactText(withoutToken(String(err), token)) }));
+    socket.on("error", (err) => record("error", { message: redactReply(String(err), token) }));
     setTimeout(() => {
       socket.terminate();
       resolve({ url: redactUrl(wsUrl), seconds, frames });

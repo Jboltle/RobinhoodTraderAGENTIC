@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 
+import { WebSocketServer } from "ws";
+
 import { getFromRelayDesk, RELAYDESK_ORIGIN, resolveAllowedUrl, resolveSocketUrl } from "./access-policy.mjs";
-import { captureEndpoints, captureRest } from "./capture-api-endpoints.mjs";
+import { captureEndpoints, captureRest, captureWebSocket } from "./capture-api-endpoints.mjs";
 
 const TOKEN = "invented-token";
 
@@ -108,6 +111,20 @@ test("the token never reaches the results, even when a response or error repeats
   assert.doesNotMatch(JSON.stringify(endpoints), /invented-token/);
 });
 
+test("a token repeated in a header, encoded or cut short is removed too", async () => {
+  const [header, payload, signature] = ["eyJhbGciOiJub25lIn0", "eyJzdWIiOiJpbnZlbnRlZCBwZXJzb24ifQ", "invented-signature-value"];
+  const token = [header, payload, signature].join(".");
+  const replies = {
+    "/api/bots": () => new Response("{}", { headers: { "content-type": `text/plain; t=${token}` } }),
+    "/api/profile": () => new Response(`next=${token.replaceAll(".", "%252E")}`),
+    "/api/activity": () => new Response(`next=${header}%252E${payload.slice(0, 20)}…`),
+  };
+  const endpoints = await captureEndpoints(Object.keys(replies), { token, fetchImpl: async (url) => replies[url.pathname]() });
+  const saved = JSON.stringify(endpoints);
+  for (const secret of [payload.slice(0, 20), signature]) assert.ok(!saved.includes(secret), `${secret} left in ${saved}`);
+  assert.match(endpoints["/api/bots"].headers["content-type"], /^text\/plain/);
+});
+
 test("a badly pasted token is not printed", () => {
   for (const script of ["capture-api-endpoints.mjs", "poll-activity.mjs"]) {
     const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL(script, import.meta.url))], {
@@ -128,7 +145,12 @@ function fakeFirebaseStorage(records) {
     return request;
   };
   const store = { getAll: () => respond(records) };
-  return { open: () => respond({ transaction: () => ({ objectStore: () => store }), close() {} }) };
+  const db = {
+    objectStoreNames: { contains: () => true },
+    transaction: () => ({ objectStore: () => store }),
+    close() {},
+  };
+  return { open: () => respond(db) };
 }
 
 test("the pasted console dump signs in with the page's token, stays on the allowlist and hides the token", async () => {
@@ -147,12 +169,49 @@ test("the pasted console dump signs in with the page's token, stays on the allow
   });
   assertAllAllowed(requests);
   assert.ok(requests.every(({ init }) => init.headers.authorization === `Bearer ${TOKEN}`));
+  assert.ok(requests.every(({ init }) => init.redirect === "manual"));
   assert.doesNotMatch(printed.join(), /invented-token/);
 });
 
-test("the token is only sent to a RelayDesk socket over TLS", () => {
+test("the socket sample signs in with a message, as the app does, and hides the token", async (t) => {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  t.after(() => server.close());
+  await once(server, "listening");
+  const upgradeHeaders = [];
+  server.on("connection", (socket, { headers }) => {
+    upgradeHeaders.push(headers);
+    socket.on("message", (data) => {
+      const { type, token, signalEvents } = JSON.parse(data);
+      if (type !== "auth" || token !== TOKEN || !signalEvents) return;
+      socket.send(JSON.stringify({ type: "authenticated", echo: TOKEN }));
+      socket.send(JSON.stringify({ type: "signal_received", symbol: "ZZZZ" }));
+    });
+  });
+  const { frames } = await captureWebSocket({
+    wsUrl: `ws://127.0.0.1:${server.address().port}/ws`,
+    token: TOKEN,
+    seconds: 0.5,
+  });
+  assert.match(JSON.stringify(frames), /signal_received.*ZZZZ/);
+  assert.doesNotMatch(JSON.stringify(frames), /invented-token/);
+  assert.equal(upgradeHeaders[0].authorization, undefined);
+});
+
+test("the token is only sent to the app's own socket", () => {
   assert.equal(resolveSocketUrl("wss://app.relaydesk.io/ws"), "wss://app.relaydesk.io/ws");
-  for (const url of ["ws://app.relaydesk.io/ws", "wss://relaydesk.io.example.test/ws", "wss://notrelaydesk.io/ws"]) {
-    assert.throws(() => resolveSocketUrl(url), /wss:\/\/ URL on relaydesk\.io/, url);
+  assert.equal(resolveSocketUrl("wss://app.relaydesk.io:443/ws"), "wss://app.relaydesk.io/ws");
+  for (const url of [
+    "ws://app.relaydesk.io/ws",
+    "wss://relaydesk.io/ws",
+    "wss://auth.relaydesk.io/anything",
+    "wss://help.relaydesk.io/ws",
+    "wss://a.app.relaydesk.io/ws",
+    "wss://app.relaydesk.io:1/ws",
+    "wss://app.relaydesk.io:8443/ws",
+    "wss://app.relaydesk.io.example.test/ws",
+    "wss://app.relaydesk.io@example.test/ws",
+    "wss://notrelaydesk.io/ws",
+  ]) {
+    assert.throws(() => resolveSocketUrl(url), /wss:\/\/app\.relaydesk\.io/, url);
   }
 });
