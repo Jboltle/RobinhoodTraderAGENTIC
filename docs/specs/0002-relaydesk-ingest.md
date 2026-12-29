@@ -1,6 +1,6 @@
 # Spec: RelayDesk Ingest
 
-Status: draft; live orders are blocked on the [go-live gate](#go-live-gate)
+Status: draft; to be built in a new private repo (owner's decision, 2026-12-29); live orders are blocked on the [go-live gate](#go-live-gate)
 Produced by: grilling session, 2026-12-29, revised the same day after review (see `CONTEXT.md` for glossary — Callout, Caller, Disposition, Following)
 
 > **What is proven.** A signed-in capture on 2026-12-29 showed option **entries** arriving with contract, side and price in fixed fields. It showed **no exit or trim**, and no WebSocket message has ever been captured. Field names and evidence are in the signal shape reference ([#26](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/26)); what is still unanswered is in the feasibility checklist ([#25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25)).
@@ -14,6 +14,8 @@ The Discord user token behind the Listener has been invalidated, so no new Messa
 Make RelayDesk the only source of callouts. A small worker signs in with a refreshed Firebase token and reads RelayDesk's activity feed. Each alert is stored raw, once, as an **Ingest event**. A structured mapper turns it into a **Callout**, with no Jev or LLM call, or records why it can't. The trader then writes one work item per account and runs the accounts independently, so a crash or a slow broker affects only the account it happens to.
 
 Following decides who **buys**. Who **sells** depends on who still holds something bought from that Caller. An exit is never dropped silently, however late it arrives.
+
+All of this is built in a new private repo that starts from a copy of the trader and dashboard in this one, `RobinhoodTraderAGENTIC`. "Today" below means that code as it behaves here; see [Where this is built](#where-this-is-built).
 
 ### Domain alignment
 
@@ -94,7 +96,7 @@ The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), 
 - **The mapper runs before the age check.** Today a late message is marked `missed` unread, which hides whether it was an exit.
 - **Age is measured from `occurred_at`, never from capture time.** An event whose time can't be read is `failed`: its age is unknown, so it never trades.
 - **Judging makes no broker calls.** Today's price check runs before any account starts and can hold up every later callout. It moves into each account's own work.
-- **Exits are not mapped yet**, because none has been observed. The rules below apply to exits as soon as they are, and to possible exits today.
+- **Exits are not mapped yet**, because none has been observed. The rules below apply to exits as soon as they are, and to possible exits already.
 
 ### Who trades
 
@@ -163,18 +165,14 @@ Both checks are in [#30](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/
 
 ### Where this is built
 
-New repo or this one is **not decided**. Everything above holds for both. Only this differs:
+**In a new private repo, and only there.** The owner decided this on 2026-12-29. The file list and the order of work are in the bootstrap plan ([#24](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/24)).
 
-| | New repo | This repo |
-| --- | --- | --- |
-| Schema | #23's files become its first migrations | New migrations add the ingest, work and `exit_lots` tables, and change `callers`, `accounts` and `trades`. #23's files cannot be applied as they are: they create tables that already exist. |
-| `messages` and the Listener | Never ported | Kept as history. The Listener and the `messages` poller are switched off before RelayDesk trades, so there is one source, and every Message still unprocessed is finished or marked first. |
-| Jev and the LLM parser | Not ported | Left in place, unused by this path |
-| Existing positions | None | Bought from Callers known by Discord id. Match each to its RelayDesk Caller before cutover, or no copied exit will close it. |
-| Existing Following lists | None | Hold Discord ids, and some old rows mean "everyone". Match them or ask users to choose again; never guess. |
-| ADR 0001 and 0002 | Stay with this repo | Superseded for ingest by the ADR in #17 |
-
-The worker and mapper live in `server/src/relaydesk/` and depend on neither choice.
+- **This repo gets none of it**: no RelayDesk ingest, no per-account work and no crash fixes. The faults described under [One work item per account](#one-work-item-per-account) stay in its trader.
+- **The fixes land before the first live order.** The copied trader brings the same faults with it.
+- **The database starts empty**, with #23's files as its first migrations. No users, trades, Callers or Following lists are carried over. Users sign in, connect their broker and choose Callers again.
+- **Not copied**: the Listener, `messages`, this repo's migrations, and ADR 0001 and 0002. Jev and the LLM parser come with the first copy, because the trader imports them, and are deleted before the worker is added.
+- **RelayDesk code** (sign-in, worker and mapper) lives in `server/src/relaydesk/`.
+- **One trader per broker account.** The new trader has no record of what this repo bought, so it cannot copy an exit or run own targets for it. Max Loss is different: it reads positions from the broker, so two traders on one account could both sell the same position. An account goes live in the new repo only after its positions from this repo are closed and this repo has stopped trading it.
 
 ### Go-live gate
 
@@ -194,7 +192,7 @@ This gate blocks **live orders**, not code. #25 tracks the evidence; each row ne
 ## Testing Decisions
 
 - Tests assert external behavior only: payloads in, trades and DB writes out, never internal call order.
-- **Captures are never committed, in whole or in part, sanitized or not.** This repo is public and captures hold paid-room content. Fixtures use invented values in shapes that were actually observed. A shape nobody has observed, such as an exit, gets no fixture file; a test that needs one builds it inline and says it is a guess.
+- **Captures are never committed, in whole or in part, sanitized or not.** Captures hold paid-room content, and the rule applies in the new repo even though it is private. Fixtures use invented values in shapes that were actually observed. A shape nobody has observed, such as an exit, gets no fixture file; a test that needs one builds it inline and says it is a guess.
 - **Mapper seam**: one test per row of the judging table. A priced entry gives the expected limit buy; an entry with a null or absent price gives `missing_price`; unknown extra fields are tolerated.
 - **Ingest seam**: the same item read twice gives one event. A WebSocket signal causes a read and stores nothing itself. After an outage longer than 24 hours, either every event since the last one stored is read, or the gap is recorded and reported.
 - **Who trades**: one test per cell of the table, through the pipeline with a fake broker. Include an unfollowed account that holds a purchase, one whose position was closed in the broker's app, and two Callers in the same contract.
@@ -207,6 +205,7 @@ This gate blocks **live orders**, not code. #25 tracks the evidence; each row ne
 
 ## Out of Scope
 
+- Any change to this repo's trader, database or deployment, and moving its data to the new repo.
 - The Discord Listener, `messages` as a queue, and the webhook resender.
 - Jev or LLM parsing in this path, including a text fallback for incomplete alerts.
 - Dual-source ingest and dedupe against Discord.
@@ -219,9 +218,8 @@ This gate blocks **live orders**, not code. #25 tracks the evidence; each row ne
 
 **Open questions for the owner:**
 
-- **New repo or this one?** See [Where this is built](#where-this-is-built). The in-place version is drafted in [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16), the new repo in [#24](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/24).
 - **Should a slightly late exit sell by itself?** This spec always asks. The alternative is to sell automatically up to a set age, such as 15 minutes: fewer stranded positions while the user is away, at a price further from the Caller's.
-- **How does a user hear about a late exit with the dashboard closed?** Notifications outside the browser are out of scope in spec 0003, so today they would not. Max Loss, if set, is the only protection until one exists.
+- **How does a user hear about a late exit with the dashboard closed?** Notifications outside the browser are out of scope in spec 0003, so as specified they would not. Max Loss, if set, is the only protection until one exists.
 - **What if an Average looks like an entry?** No known field marks one. Suggested until a capture settles it: a repeat entry from the same Caller in a contract the account still holds from them waits for approval.
 - **Is 90 days right for raw events, and what is deleted if permission ends?** Suggested: stop the worker, delete every `raw` payload, and keep our own trades and verdicts.
 
