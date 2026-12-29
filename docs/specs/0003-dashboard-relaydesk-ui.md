@@ -562,6 +562,8 @@ New. A row in Positions opens to its purchases, because two Callers can hold the
 +-----------------------------------------------------------------------------+
 ```
 
+When buys from one Caller that copy exits have a different trim %, the position says which one applies, before any trim comes: "Avery's trims sell 50% of all 8. Your buy from 10:02 was saved with 25%." The server works that out with the same function that sizes the trims.
+
 ### Dashboard, My trades
 
 ```text
@@ -653,6 +655,7 @@ Every alert is listed once it has been judged, and falls in exactly one group.
 | A copied [trim](#how-much-a-trim-sells) | as for any sale | the order's state | The usual text, with "Avery trimmed. You sell 25% of the 6 you have left." or "Close or trim update 3 on this trade: 25% of the 6 you have left." |
 | A trim whose share is under one contract | Other | update | "Too small to trim: half a contract is kept for the next one." |
 | A trim when one contract is left | Other | update | "Not trimmed: this is the last one you hold from Avery. It stays until Avery is fully out or one of your own exits sells it." |
+| A trim when [buys keep different exit rules](#when-buys-keep-different-exit-rules) | as for any trim | as for any trim | Own exits on some: "Sold 1 of 4 at 25%. Your other 4 follow your own exits." On the last one that copies: "Not trimmed: this is the last one that copies Avery's exits. Your other 4 follow your own exits." A different trim %: "Sold 4 of 8 at 50%, the trim % of your newest buy." |
 | `not_callout`: a "Sold X of Y" card with the same X as before | Other | update | "Already counted: the Caller sold nothing new." |
 | `submitted`, no fill yet | Trades | the order's state | "Order sent, not filled" |
 | `submitted`, part or fully filled | Trades | the order's state | "Filled 1 of 3 @ $1.10" |
@@ -702,7 +705,7 @@ The first six rows win over the rest. The codes are the mapper's, on [PR #21](ht
 - The drawer shows how the limit came about: "No price from Riley. Live price $1.00, limit $1.05."
 - A callout that has a price, and every exit, is unaffected.
 
-The setting is per account, so the verdict cannot refuse these alerts for everyone. The mapper on PR #21 does that today with `missing_price`. It has to pass the entry on as a callout with no price, and each account then decides.
+The setting is per account, so the verdict cannot refuse these alerts for everyone. The mapper on PR #21 passes them on as callouts marked `unpriced`, and each account then decides.
 
 Names, as in PR #34:
 
@@ -728,7 +731,7 @@ An exit is late when it is more than two minutes old. It is never sold on its ow
 
 An exit we can't match to one trade is never sold by itself and never dropped. It is **flagged** to every broker account that copies that Caller's exits and holds something the message could be about, whether or not the Caller is still followed. This is the one place to act on it: the block on the [Dashboard](#dashboard-exits-to-check), and the same block under Needs attention.
 
-- **What flags one:** a message that looks like a trim or an exit, or an update, that [can't be matched](#exits-from-messages) (`exit_unmatched`); one that may be an exit but can't be read for sure, such as "might trim at 5"; and any other unreadable message that is not labelled an entry. On time or late makes no difference. An exit we can match never does; when late, it is a [waiting sale](#late-exits). So an alert is mapped before its age is checked.
+- **What flags one:** a message that looks like a trim or an exit, or an update, that [can't be matched](#exits-from-messages) (`exit_unmatched`); one that may be an exit but can't be read for sure, such as "might trim at 5"; and any other unreadable message that is not labelled an entry, except one about an open position in which the mapper finds no action (`management_message`), as in PR #18. On time or late makes no difference. An exit we can match never does; when late, it is a [waiting sale](#late-exits). So an alert is mapped before its age is checked.
 - **A gap flags too.** When the worker could not read a period (`ingest_gaps`), exits in it were never seen. Such a notice may have no message, only the gap (`ingest_gap_id`): "We couldn't read RelayDesk from 10:02 to 10:31. Avery may have sold."
 - **It says why:** "Jordan has 2 open SPY trades", "The message names no ticker", "Avery never called this contract", or "This may be an exit."
 - **It lists the positions it could be about**: those in the ticker the message names, or else everything held from that Caller. Each has **Close** and **Trim**, with the rules of [Buttons on an open trade](#buttons-on-an-open-trade).
@@ -841,28 +844,44 @@ However many buys it took, at 25%:
 | After this many trims | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 10 held | 10 | 8 | 6 | 4 | 3 | 3 | 2 | 1 | 1 |
+| 8 held, such as 4 and 4 | 8 | 6 | 5 | 4 | 3 | 2 | 1 | 1 | 1 |
 | 4 held | 4 | 3 | 3 | 2 | 1 | 1 | 1 | 1 | 1 |
 | 2 held | 2 | 2 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 | 1 held | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
-Two buys of one contract each, at 50%: the first trim sells one and keeps one. Later trims sell nothing.
+Two buys of one contract each, at 50%: the first trim sells the older one and keeps the newer. Later trims sell nothing.
 
-- **The part of a contract that can't be sold is kept for the position's next trim**, as with targets. That is why 10 become 4 after three trims: 2.5, then 2 and the half kept, then 1.5 and the half kept. If it would take the last contract, it is dropped.
+**The oldest buy is sold first**, then the next, so the contract that stays is from the newest. With 4 and 4 at 25%, the first three trims sell only from the older 4, and the last contract is one of the newer 4. A trim is one sale, also when it takes from several buys. If it fills only partly, the oldest buy's contracts count as sold first.
+
+- **The part of a contract that can't be sold is kept for the position's next trim**, as with targets. That is why 10 become 4 after three trims: 2.5, then 2 and the half kept, then 1.5 and the half kept. If it would take the last contract, it is dropped. There is one such part per position, and once nothing is left, a new buy starts without one.
 - **A user who holds one contract in total gets nothing from trims.** The setting says so.
-- A trim is one sale, also when its contracts come from several buys. Which buys they come from, and what happens when those buys keep different exit rules, is set by PR #18.
+- **A buy called after the trim is not counted in it.** What fills after a trim gets no second sale for that message. It joins what is left, and the next trim counts it.
 - **The % has no starting value and is required before exits are copied**, for "Copy their exits" and "Both". Without it:
   - trading can't be turned on, and a save that would copy exits without one is refused while trading is on or a position is open;
   - a buy that gets there anyway is refused as `close_or_trim_required`;
   - a trim that comes anyway is flagged. "Fully out" needs no %, and still closes.
 - **The setting says what it does, before it is saved:** that it covers both kinds, that the Caller's number is not used, that up to 53 updates were seen for one trade, that each trim sells again, that all buys of a contract from one Caller count together, and that one contract in total stays.
-- It is above 0 and at most 100. It belongs to the exit rules, so a Caller can have their own, a copy includes it, and a purchase can keep an earlier one.
+- It is above 0 and at most 100. It belongs to the exit rules, so a Caller can have their own, a copy includes it, and a purchase can keep an earlier one. Then [the newest buy decides](#when-buys-keep-different-exit-rules).
 - A trim is matched like any other exit. One we can't match is flagged.
 - **The same message never trims twice.** Each trim saves one record per message and position (`caller_trims`), also when it sold nothing.
 - **A position has at most one waiting sale from copied trims**, both kinds together, on a broker that asks first, when they are late, and while the market is closed. A newer trim replaces it and asks for both shares, worked out one after the other: at 25% of 10, first 2, then 4. Otherwise one trade could put dozens of rows under Needs attention.
   - The old row moves to Did not trade: "Replaced by a newer trim." (`rejected`, code `replaced`).
   - Approving works it out again from what is left. It can become fewer, never more than the user saw. Approving a row that was just replaced is refused, and the drawer shows the new number.
-  - Rejecting drops all of its trims. A "fully out" ends it.
+  - Rejecting drops all of its trims, and the kept part stays as it was. A "fully out" ends it, and so does a position with one contract left.
 - With own exits, trims are ignored, like all of the Caller's exits.
+
+#### When buys keep different exit rules
+
+Two buys of one contract can follow different rules, for example after [Copy settings](#positions-already-open-on-the-destination). These are PR #18's rules:
+
+| The buys | What a trim does | Example |
+| --- | --- | --- |
+| One copies the Caller's exits, the other uses own exits | Only the buys that copy count toward the %, and only they are sold. The contract that stays is one of theirs | 4 and 4 at 25%: sells 1 of 4 |
+| Both copy, with a different trim % | **The newest buy sets the %** for the whole position: the newest one that copies exits and still has contracts | 4 saved at 25% and a newer 4 at 50%: sells 4 of 8, all from the older buy |
+
+- **Only the trim % is shared.** Targets, stops and Max Loss follow each buy's own rules, and a "fully out" closes every buy that copies exits.
+- **So a new buy can change how an older one is trimmed**, although the older one keeps its earlier rules. The [open position](#dashboard-open-position) and the [copy review](#positions-already-open-on-the-destination) both say so.
+- When the newest buy closes first, for example at its own target, the next newest sets the %.
 
 #### "Sold X of Y" is a running total
 
@@ -1121,9 +1140,9 @@ Needed for the decisions above:
 8. **Max Loss per Caller.** It judges a whole broker position at one average price and sells all of it. If two Callers called the same contract, a stop for one would sell both. It has to work per purchase, with [a dollar limit shared](#max-loss-in-dollars) by purchases of the same contract and Caller, and record which ones it sold. Positions with no Caller keep the account's Max Loss.
 9. **Entry rules must not block copied exits.** The ticker lists, minimum confidence and regular-hours filter also apply to sells today, so any of them can leave a position open. They must apply to buys only. An exit that arrives while the market is closed cannot be filled, so it becomes a waiting sale. Age also blocks them: today's code records an exit handled more than 120 s after it was posted as `missed`. It has to become a [waiting sale](#late-exits) instead.
 10. **Two texts in Settings.** Exits says a Caller's full close still closes the rest, which change 4 makes false. Max loss says a stop rests at the broker, which is already false.
-11. **Exits have to be read from messages.** The mapper on PR #21 reads entries only. It has to tell a trim, an exit, an update and an ordinary message apart, and match the first three to one of the Caller's open trades, as under [Exits from messages](#exits-from-messages). Today's parser reads "close or trim" as a plain sell.
+11. **Exits have to be read from messages.** The mapper on PR #21 tells a trim, an exit, an update and an ordinary message apart. What is missing is matching the first three to one of the Caller's open trades, as under [Exits from messages](#exits-from-messages). Today's parser reads "close or trim" as a plain sell.
 12. **Entry size from the user's settings only.** Today a share or contract count in the message replaces the user's percentage, and a dollar amount lowers it. Neither may count for an entry. This is about buying; how much [a Caller's trim](#how-much-a-trim-sells) sells is a separate rule. [PR #35](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/35) does this.
-13. **Callouts with no price.** Today they go out as market orders. They need the [setting](#callouts-with-no-price), the slippage limit, and a mapper that passes them on.
+13. **Callouts with no price.** Today they go out as market orders. They need the [setting](#callouts-with-no-price) and the slippage limit. The mapper on PR #21 passes them on.
 14. **Rules per broker**, and [Copy settings](#copy-settings): see [What must change for this](#what-must-change-for-this). Exit rules are then looked up in this order: the purchase's own, the Caller's, the broker's.
 15. **"Both" and the [close settings](#close-settings)**: the user's own exits are judged together, once per purchase, plus the highest price and a market calendar. **Max Loss keeps a check of its own**, as today, so that a failure in the others can't stop it.
 16. **[Risky callouts](#risky-callouts)** in place of the lotto settings, sized by their whole cost. Today a trade whose budget is under one contract still buys one; a risky one must not.
@@ -1291,6 +1310,7 @@ Today the opposite would happen. Own targets and Max Loss read the settings agai
 - **`exit_rules` is a complete set**: the exit choice, the trim %, targets, Max Loss and all close settings. Off is always written as `0`, or `false` for a switch, never null. Purchases share a [dollar limit](#max-loss-in-dollars) only when their saved rules are identical, so off must not be written in two ways.
 - `exit_rules` wins over the Caller's and the broker's settings. When it is null, the normal case, it means "use the current settings", as today.
 - Such a position says "Keeps its earlier exit rules", with **"Use current settings"**. That warns first when it would sell at once.
+- **The trim % is the exception: a later buy can change it.** Trims follow [the newest buy](#when-buys-keep-different-exit-rules) of a contract from that Caller. When a new buy would copy exits with another trim % than an open purchase keeps, the review says so: "If you buy this again from Riley, the new trim % also applies to these 4."
 - A Caller who is no longer followed after the copy is treated as after any unfollow: their waiting buys are cancelled, and their exits still close what was bought from them, if that purchase copies exits.
 - **A position with no recorded purchase cannot keep old rules**, because there is no row to store them on. Only Max Loss applies to it. If the copied Max Loss would sell one at once, that change is marked RISK, starts unticked and names the position.
 - Other trades waiting for approval keep their size and stay in the list. One thing still follows the copied settings: a waiting buy with no stated price reads `buyUnpricedCallouts` and `slippagePct` when it is approved, as after any edit. The review step says so when one is waiting.
@@ -1313,6 +1333,7 @@ Keeping the old rules has a price: **if the destination had Max Loss off, "off" 
 
 - When a save changes Max Loss, targets, the trim %, a close setting or the exit choice, in Settings, for one Caller or for a group, it names every open purchase that keeps earlier rules and would not get the change. It offers to apply it to each, **in the same save**.
 - Applying writes only the changed fields into that purchase's saved rules.
+- A trim % applied to an older purchase does nothing while a newer buy in that position sets it. The offer says so.
 - An offer starts ticked when the change is stricter and would not sell at once. Otherwise it starts unticked and says why: "sells now".
 - The request lists each one as applied or left. The server answers 409 (`positions_keep_earlier_rules`) if one is missing from both lists, so a stale page can't skip the question.
 - For all other open purchases an edit applies at once, as today. The save names any that it would sell at once.
@@ -1787,7 +1808,7 @@ Names and columns, where another PR has not set them:
 | `caller_settings` | `account_id`, `caller_id` (together the primary key), `updated_at`, and `always_risky boolean not null default false`. All others may be null, which means inherited, and 0 means off: `entry_pct` (never 0), `max_single_contract_pct`, `cooldown_seconds`, `exit_mode`, `trim_levels`, `close_or_trim_pct` (never 0), `max_loss_pct`, `max_loss_usd`, `breakeven_after_target`, `progressive_stop`, `trailing_stop_pct`, `trailing_start`, `time_stop_minutes`, `time_stop_at_minute`, `end_of_day_close_minutes`, `allow_risky_trades`, `risky_max_pct`, `risky_max_usd` |
 | `settings_copies` | `id`, `user_id`, `source_account_id`, `destination_account_id`, `source_version`, `destination_version`, `changes jsonb`, `created_at` |
 | `caller_signals` | `signal_id` (unique), `signal_name`, `risk_label` (`High Risk`, `Speculative`, `unknown` for a feed with no name, or null for none), `is_test`, `caller_id` (null exactly when `is_test` is true), `last_seen_at` |
-| `caller_trims` | one row per event and position (unique), where a position is an account, a Caller and a contract: the share, the contracts sold and the part kept for the next trim |
+| `caller_trims` | one row per event and position (unique), where a position is an account, a Caller and a contract: the %, the contracts sold, the part kept for the next trim, and the sale it belongs to. A waiting trim's row is saved when the message arrives and gets its numbers on approval |
 | `broker_connect_attempts` | `id`, `user_id`, a hash of the session, `account_id` (null for a new one), `broker`, `environment`, a hash of `state`, the encrypted PKCE verifier and client details, `status`, `error_code`, `expires_at`, `used_at` |
 | `missed_exit_notices` | `id`, `account_id`, `caller_id`, `latest_event_id`, `ingest_gap_id`, `message_count`, `opened_at`, `closed_at`; an open one has an event, a gap or both; unique on `(account_id, caller_id)` while `closed_at` is null |
 | `trades`, buys only | adds `open_quantity numeric`, `peak_price numeric` (the highest price seen since the fill), and `exit_rules jsonb`, null by default, holding a complete `ExitRules` with off written as 0 |
@@ -1877,6 +1898,9 @@ A table check sees one row, so the four checks above cover the account's own set
 78. An abandoned first login shows no broker as connected. A failed, abandoned or cancelled reconnect leaves the old login working. After a server restart in the middle, the login can be finished or started again.
 79. A `state` that is wrong, used or older than 10 minutes is refused, as is one finished by another login or session, and a message from another origin does nothing.
 80. PAPER or LIVE comes from the broker, a reconnect to a different account is refused, and no code, `state` or token is in a log.
+81. With 4 and a newer 4 from Avery at 25%, the first trim sells 2 of the older buy, and the contract that stays at the end is from the newer one. If the older buy uses own exits, the trim sells 1 of the newer 4 and nothing of the older.
+82. With 4 saved at 25% and a newer 4 at 50%, a trim sells 4 of 8, and the open position said 50% before it came. Once the newer buy has closed, trims sell 25%.
+83. After a buy fills further, the trim that came before sells nothing more. After a position has closed, a new buy starts with no part kept.
 
 ## Testing Decisions
 
@@ -1887,7 +1911,7 @@ A table check sees one row, so the four checks above cover the account's own set
 - The open quantity is tested against today's `openOptionLots` on the same trades. Both must agree, with one exception: `openOptionLots` ignores every sell without an order id. Ours counts one that is being sent, as PR #18 and the schema do, so that case has a test of its own.
 - The comparison and its risk marks are one pure function, tested as a table with a row per setting and direction. A test fails when a setting is added to `TradeSettingsSchema` without a rule for copying it.
 - The stop, the choice between exits and the risky size are pure functions: rules, purchase and price in, one sale or none out.
-- Trim sizes are one pure function: the contracts left, the part kept and the % in; contracts to sell and the part kept out. The table in this spec is its test.
+- Trim sizes are one pure function: the contracts left, the part kept and the % in; contracts to sell and the part kept out. The table in this spec is its test. A second one picks the buys that count, the % and the buys to sell from, oldest first.
 - Connecting is tested against a fake Robinhood and a fake Alpaca, with the popup, the tab, and a popup closed early.
 - The load tests run against a fake broker and a seeded database, never production.
 - Component tests use the current Vitest and Testing Library setup.
@@ -1914,7 +1938,8 @@ A table check sees one row, so the four checks above cover the account's own set
 - **What a real exit looks like for each Caller.** The matching was tested on captured messages. A Caller who changes how they write can be flagged more often.
 - **What Alpaca's documents leave open:** how long a token lasts and whether it can be renewed, whether PKCE is accepted, and whether we can end access from our side. To check on paper with the registered app.
 - **The popup in Safari, Firefox and on phones.** Copying Robinhood's address from it was tried in Chrome on Linux only, with an invented address.
-- **What a structured exit would look like.** None of the 7,790 captured items is one. If RelayDesk ever sends one under the entry's own id, the ingest worker would drop it as a duplicate.
+- **A buy that shows up late.** PR #18 proposes how to find one, and to ask the user "Is this ours?" when the broker doesn't return our order id. That is not decided, so this spec has no screen for it.
+- **What a structured exit would look like.** None of the 7,790 captured items is one. If RelayDesk ever sends one under the entry's own id, the ingest worker (PR #31) stores it as an event of its own.
 - **RelayDesk's signed-in layout and exit settings.** Both come from public docs and bundle analysis (PRs [#12](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/12), [#15](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/15), [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16)).
 
 ## Open Questions
