@@ -27,8 +27,9 @@ create table public.ingest_events (
   -- while a purchase is still held, and "the same contract again" goes by signal.
   signal_id text,
   -- Filled in from caller_signals by trigger; a value sent with the event is
-  -- ignored. Null for a test signal, or one we have no row for. Nobody can
-  -- follow a null, so such an event never trades.
+  -- ignored. Null for a signal without a Caller, or one we have no row for.
+  -- Nobody can follow a null, so such an event never trades. Set does not mean
+  -- it may be bought: the signal can be a test signal.
   caller_id uuid references public.callers (id),
   -- The signal's name as sent, risk label included. It identifies no one.
   caller_label text,
@@ -70,12 +71,27 @@ create table public.ingest_verdicts (
   -- Null until judged.
   disposition text check (disposition in ('callout', 'not_callout', 'failed', 'missed')),
   -- Why, as a stable code from the mapper ('invalid_alert', 'missing_contract',
-  -- 'missing_caller' for an entry that does not name its signal, ...), for
+  -- 'missing_caller' for an entry that does not name its signal,
+  -- 'renamed_to_test' for one on a test signal that has a Caller, ...), for
   -- counting and filtering. No fixed list: a code missing from one would block
   -- the verdict, and new ones are expected.
   code text check (code <> ''),
   -- Why, in words an operator can act on.
   reason text,
+  -- The ticker of an entry we could not trade, in capitals. The trader fills it
+  -- with the verdict, from the item's symbol: a later exit that names only this
+  -- ticker may mean the trade we missed, and raw can be cleared by then. Null
+  -- when the item has none we can read, for a callout, where parse has it, and
+  -- for an exit: that is not a trade we missed, and must not flag others.
+  ticker text check (ticker = upper(btrim(ticker)) and ticker <> ''),
+  -- The contract a flagged exit names, saved by the trader with the verdict: the
+  -- missed-exit notice shows it, and raw can be cleared by then. symbol and
+  -- option as in trades.order_payload; what could not be read is left out.
+  exit_contract jsonb check (jsonb_typeof(exit_contract) = 'object'),
+  -- When the operator cleared a failed entry, or an exit without a Caller, by
+  -- hand. Ends its alert, and the flagging of later exits that name only the
+  -- entry's ticker (README, "Flow").
+  acknowledged_at timestamptz,
   -- Shape of Callout in server/src/shared/types.ts.
   parse jsonb,
   -- Claim: taken atomically by the trader instance judging the event, so two
@@ -115,6 +131,9 @@ create table public.ingest_verdicts (
 
 create index ingest_verdicts_pending_idx
   on public.ingest_verdicts (ingest_event_id) where processed_at is null;
+-- The alerts that wait for the operator, and the entries that flag a ticker-only exit.
+create index ingest_verdicts_unacknowledged_idx
+  on public.ingest_verdicts (code, ticker) where disposition = 'failed' and acknowledged_at is null;
 
 -- Keeps the queue a small partial index instead of an anti-join over every
 -- event ever captured. Does not fire for a duplicate skipped by ON CONFLICT.
@@ -150,18 +169,29 @@ create trigger ingest_events_set_caller
 
 -- Correcting which Caller a signal belongs to is one update of caller_signals.
 -- Its stored events follow, and their trades and notices with them, or an exit posted from now on would miss what was bought before.
--- The same happens when a signal gets its row after its first events. No trade
+-- The same happens when a signal gets its Caller after its first events. No trade
 -- starts from this: verdicts stay as they are, and an event still waiting for
 -- one is judged by its age like any other (README, "Callers and their signals").
+-- But the holders are told of the exits that had no Caller when judged.
 create function public.caller_signals_move_events()
   returns trigger
   language plpgsql
   set search_path = ''
 as $$
+declare
+  exits_without_caller uuid[];
+  exit_event_id uuid;
 begin
-  -- Waits for events being stored right now, which may have read the old Caller,
-  -- and holds back new ones until this commits.
+  -- Waits for events being stored or judged right now, which may have read the
+  -- old Caller, and holds back new ones until this commits.
   lock table public.ingest_events in share row exclusive mode;
+  exits_without_caller := array(
+    select event.id
+      from public.ingest_events event
+      join public.ingest_verdicts verdict on verdict.ingest_event_id = event.id
+     where event.signal_id = new.signal_id and event.caller_id is null
+       and verdict.disposition = 'failed' and verdict.code = 'exit_unmatched'
+     order by event.listed_at, event.id);
   -- In id order and before the events, as sales do, so the two cannot deadlock.
   perform 1 from public.trades
     where ingest_event_id in (select id from public.ingest_events where signal_id = new.signal_id)
@@ -173,6 +203,9 @@ begin
    where ingest_event_id in (select id from public.ingest_events where signal_id = new.signal_id)
      and caller_id is distinct from new.caller_id;
   set constraints public.trades_event_caller_fkey immediate;
+  foreach exit_event_id in array exits_without_caller loop
+    perform public.open_missed_exit_notices(exit_event_id);
+  end loop;
   return null;
 end;
 $$;
@@ -181,8 +214,8 @@ create trigger caller_signals_new_row
   after insert on public.caller_signals
   for each row when (new.caller_id is not null)
   execute function public.caller_signals_move_events();
--- Not when a signal becomes a test signal: what was bought from it keeps its
--- Caller, so that their exits still close it.
+-- Not when a signal loses its Caller: what was bought from it keeps them, so
+-- that their exits still close it.
 create trigger caller_signals_moved
   after update of caller_id on public.caller_signals
   for each row when (new.caller_id is not null and new.caller_id is distinct from old.caller_id)

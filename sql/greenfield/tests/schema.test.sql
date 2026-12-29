@@ -218,7 +218,7 @@ select pg_temp.assert_refused(
   $$insert into public.caller_signals (signal_id, signal_name, last_seen_at) values ('signal-x', 'X', now())$$,
   'caller_signals_caller_unless_test');
 select pg_temp.assert_refused(
-  $$update public.caller_signals set caller_id = pg_temp.id('c1') where signal_id = 'signal-test'$$,
+  $$update public.caller_signals set is_test = false where signal_id = 'signal-test'$$,
   'caller_signals_caller_unless_test');
 select pg_temp.assert_refused(
   $$update public.caller_signals set risk_label = 'high risk'$$, 'caller_signals_risk_label_check');
@@ -326,12 +326,29 @@ select pg_temp.assert_refused(
   $$update public.ingest_verdicts set disposition = 'recap'$$, 'ingest_verdicts_disposition_check');
 -- An entry without a name on a signal we know: it has a Caller, and still fails.
 update public.ingest_verdicts
-   set disposition = 'failed', code = 'missing_caller', reason = 'the entry does not name its signal'
+   set disposition = 'failed', code = 'missing_caller', reason = 'the entry does not name its signal', ticker = 'XYZ'
  where ingest_event_id = pg_temp.id('e1');
+select pg_temp.assert_refused(
+  format('update public.ingest_verdicts set ticker = %L', ticker), 'ingest_verdicts_ticker_check')
+  from unnest(array['', ' ', 'xyz', 'XYZ ']) ticker;
+create function pg_temp.flags_exit(named text) returns boolean language sql as $$
+  select exists (
+    select from public.ingest_verdicts
+     where disposition = 'failed' and acknowledged_at is null
+       and code in ('missing_caller', 'missing_contract') and (ticker = named or ticker is null)) $$;
+-- The ticker is still known once raw is gone.
+update public.ingest_events set raw = null where id = pg_temp.id('e1');
+select pg_temp.assert(
+  pg_temp.flags_exit('XYZ') and not pg_temp.flags_exit('SPY'), 'an unread entry flags exits in its own ticker');
+update public.ingest_verdicts set ticker = null where ingest_event_id = pg_temp.id('e1');
+select pg_temp.assert(pg_temp.flags_exit('SPY'), 'without a ticker it flags them in any');
+update public.ingest_verdicts set acknowledged_at = now() where ingest_event_id = pg_temp.id('e1');
+select pg_temp.assert(not pg_temp.flags_exit('SPY'), 'until the operator acknowledges it');
 select pg_temp.assert(
   (select caller_id is not null from public.ingest_events where id = pg_temp.id('e1')),
   'the verdict decides that an unnamed entry is not traded, not its Caller');
-update public.ingest_verdicts set disposition = null, code = null, reason = null where ingest_event_id = pg_temp.id('e1');
+update public.ingest_verdicts
+   set disposition = null, code = null, reason = null, acknowledged_at = null where ingest_event_id = pg_temp.id('e1');
 
 update public.ingest_verdicts
    set disposition = 'callout', parse = '{"ticker":"SPY"}', processed_at = now(), claimed_at = null
@@ -664,6 +681,10 @@ select pg_temp.assert_refused(
   $$update public.trades set peak_price = 'NaN' where id = pg_temp.id('d1')$$, 'trades_peak_price_on_buys');
 select pg_temp.assert_refused(
   $$update public.trades set peak_price = 1 where id = pg_temp.id('d4')$$, 'trades_peak_price_on_buys');
+update public.trades set exit_reason = 'expired' where id = pg_temp.id('d4');
+update public.trades set exit_reason = 'exercised' where id = pg_temp.id('d4');
+select pg_temp.assert_refused(
+  $$update public.trades set exit_reason = 'expired' where id = pg_temp.id('d1')$$, 'trades_exit_reason_on_sells');
 update public.trades set exit_reason = 'caller' where id = pg_temp.id('d4');
 select pg_temp.assert_refused(
   $$update public.trades set exit_reason = 'stop' where id = pg_temp.id('d4')$$, 'trades_exit_reason_on_sells');
@@ -815,7 +836,7 @@ select pg_temp.assert(
 select pg_temp.assert_refused(
   $$update public.exit_lots set quantity = 2 where exit_trade_id = pg_temp.id('db'); select pg_temp.check_now()$$,
   'trades_sale_covered');
--- The broker shows that the Max Loss sale ended before this buy filled. Its link
+-- The broker shows that the Max Loss sale's order is older than this buy's fill. Its link
 -- goes and another sale is linked instead, in one step.
 insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload)
 values (pg_temp.id('dc'), pg_temp.id('a1'), pg_temp.id('b1'), 'manual:2', 'sending', 'sale', 'sell', '{"quantity":2}');
@@ -1153,10 +1174,88 @@ select pg_temp.link('8b', '8a', 2);
 select pg_temp.check_now();
 select pg_temp.assert(
   pg_temp.open_quantity('8a') = 0, 'an exit on one signal of a Caller closes what was bought from another');
-update public.caller_signals set is_test = true, caller_id = null where signal_id = 'signal-late';
+
+-- A signal renamed to a test name keeps its Caller and their exits. Its buys stop.
+insert into public.ingest_events (id, external_id, occurred_at, signal_id, raw)
+select pg_temp.id(event), 'evt-' || event, now(), 'signal-late', '{}' from unnest(array['a11', 'a12', 'a13']) event;
+select pg_temp.add_buy('b11', 'a11', 'c2', '{"quantity":1}', 'sending');
+select pg_temp.add_buy('b12', 'a12', 'c2', '{"quantity":1}', 'pending_approval');
+update public.caller_signals set is_test = true where signal_id = 'signal-late';
+insert into public.ingest_events (id, external_id, occurred_at, signal_id, raw) values
+  (pg_temp.id('a14'), 'evt-a14', now(), 'signal-late', '{}');
+select pg_temp.assert(
+  (select caller_id = pg_temp.id('c2') from public.ingest_events where id = pg_temp.id('a14')),
+  'an event on a renamed signal still gets its Caller');
+select pg_temp.assert_refused(
+  format($$select pg_temp.add_buy('b13', 'a13', 'c2', '{"quantity":1}', %L)$$, kind), 'trades_no_buy_from_test_signal')
+  from unnest(array['pending_approval', 'sending', 'submitted']) kind;
+select pg_temp.assert_refused(
+  $$update public.trades set kind = 'sending' where id = pg_temp.id('b12')$$, 'trades_no_buy_from_test_signal');
+update public.trades set kind = 'rejected', code = 'renamed_to_test' where id = pg_temp.id('b12');
+select pg_temp.add_buy('b13', 'a13', 'c2', '{}', 'risk_rejected');
+update public.trades
+   set kind = 'submitted', order_payload = order_payload || '{"status":"filled","filledQuantity":1}'
+ where id = pg_temp.id('b11');
+select pg_temp.assert(pg_temp.open_quantity('b11') = 1, 'the answer for an order sent before the rename is saved');
+select pg_temp.add_sale('b14', 'a14', 'c2', 'sending', '{"quantity":1}');
+select pg_temp.link('b14', 'b11', 1);
+select pg_temp.check_now();
+select pg_temp.assert(pg_temp.open_quantity('b11') = 0, 'an exit posted on a test signal closes what its Caller''s followers hold');
+update public.caller_signals set caller_id = null where signal_id = 'signal-late';
 select pg_temp.assert(
   (select caller_id = pg_temp.id('c2') from public.trades where id = pg_temp.id('8a')),
-  'marking a signal as a test signal leaves what was bought from it with its Caller');
+  'a signal that loses its Caller leaves what was bought from it with them');
+
+-- An exit judged before its signal had a Caller: its holders are told when it
+-- gets one. Only purchases called before the exit that copy exits count.
+update public.missed_exit_notices set closed_at = now() where closed_at is null;
+insert into public.callers (id, name_key, display_name) values (pg_temp.id('c4'), 'newcomer', 'Newcomer');
+insert into public.caller_signals (signal_id, signal_name, caller_id, last_seen_at) values
+  ('signal-c4', 'Newcomer', pg_temp.id('c4'), now());
+insert into public.ingest_events (id, external_id, occurred_at, signal_id, raw)
+select pg_temp.id(event), 'evt-' || event, now() + minutes * interval '1 minute', signal, '{}'
+  from (values ('a01', -9, 'signal-c4'), ('a02', -8, 'signal-c4'), ('a03', 9, 'signal-c4'), ('a04', -7, 'signal-c4'),
+               ('a05', -5, 'signal-new'), ('a06', -4, 'signal-new'), ('a07', -3, 'signal-new')) events (event, minutes, signal);
+select pg_temp.add_buy('b01', 'a01', 'c4', '{"quantity":1,"filledQuantity":1,"status":"filled"}');
+select pg_temp.add_buy('b02', 'a02', 'c4', '{"quantity":1,"filledQuantity":1,"status":"filled"}', 'submitted', 'b4');
+update public.trades set exit_rules = pg_temp.exit_rules('{"exitMode":"ladder"}') where id = pg_temp.id('b02');
+select pg_temp.add_buy('b03', 'a03', 'c4', '{"quantity":1,"filledQuantity":1,"status":"filled"}', 'submitted', 'b5');
+select pg_temp.add_buy('b04', 'a04', 'c4',
+  '{"quantity":1,"filledQuantity":1,"status":"filled","option":{"expiration":"2020-01-17"}}', 'submitted', 'b5');
+update public.ingest_verdicts
+   set disposition = 'failed', reason = 'no Caller yet', processed_at = now(),
+       code = case when ingest_event_id = pg_temp.id('a07') then 'management_message' else 'exit_unmatched' end
+ where ingest_event_id in (pg_temp.id('a05'), pg_temp.id('a06'), pg_temp.id('a07'));
+select public.open_missed_exit_notices(pg_temp.id('a05'));
+select pg_temp.assert(
+  not exists (select from public.missed_exit_notices where closed_at is null), 'an exit without a Caller has no holders to tell');
+insert into public.caller_signals (signal_id, signal_name, caller_id, last_seen_at) values
+  ('signal-new', 'Newcomer — High Risk', pg_temp.id('c4'), now());
+select pg_temp.assert(
+  (select count(*) = 1 and bool_and(account_id = pg_temp.id('b1') and caller_id = pg_temp.id('c4')
+                                    and latest_event_id = pg_temp.id('a06') and message_count = 2)
+     from public.missed_exit_notices where closed_at is null),
+  'when a signal gets its Caller, holders are told of the exits they missed');
+select public.open_missed_exit_notices(pg_temp.id('a05'));
+select pg_temp.assert(
+  (select latest_event_id = pg_temp.id('a06') and message_count = 3 from public.missed_exit_notices where closed_at is null),
+  'an older exit does not hide a newer one');
+
+-- An exit that names a contract tells only the holders of that ticker.
+update public.missed_exit_notices set closed_at = now() where closed_at is null;
+update public.trades set ticker = 'SPY' where id = pg_temp.id('b01');
+update public.ingest_verdicts set code = 'unsupported_event', exit_contract = '{"symbol":"XYZ"}' where ingest_event_id = pg_temp.id('a06');
+select public.open_missed_exit_notices(pg_temp.id('a06'));
+select pg_temp.assert(
+  not exists (select from public.missed_exit_notices where closed_at is null), 'holders of another ticker are not told');
+update public.ingest_verdicts set exit_contract = '{"symbol":"SPY","option":{"strike":500}}' where ingest_event_id = pg_temp.id('a06');
+select public.open_missed_exit_notices(pg_temp.id('a06'));
+select pg_temp.assert(
+  (select count(*) = 1 and bool_and(account_id = pg_temp.id('b1')) from public.missed_exit_notices where closed_at is null),
+  'holders of the named ticker are told, whatever the code');
+select pg_temp.assert_refused(
+  $$update public.ingest_verdicts set exit_contract = 'null' where ingest_event_id = pg_temp.id('a06')$$,
+  'ingest_verdicts_exit_contract_check');
 
 -- Settings per account --------------------------------------------------------
 

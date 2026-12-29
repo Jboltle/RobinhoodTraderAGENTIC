@@ -54,7 +54,10 @@ create table public.trades (
   ticker text,
   action text check (action in ('buy', 'sell')),
   -- SubmittedOrder in server/src/shared/types.ts, kept current by the fill
-  -- monitor. budgetUsd in it caps what an approval may spend.
+  -- monitor. budgetUsd in it caps what an approval may spend. createdAt is when
+  -- the broker created the order and firstFilledAt when it first filled, both
+  -- only ever the broker's times. filledAt is when it last filled, also when it
+  -- filled only in part (README, "The times of an order").
   order_payload jsonb,
   -- OUR id for the order, given to the broker when sending. Known before the
   -- order exists, so a send with no answer can be looked up. Max Loss supplies
@@ -151,7 +154,7 @@ create table public.trades (
       or coalesce(system_key like 'max-loss%', false)
       or coalesce(action = 'sell' and exit_reason in (
            'caller', 'target', 'max_loss', 'breakeven', 'progressive', 'trailing',
-           'time', 'end_of_day', 'manual'), false)
+           'time', 'end_of_day', 'manual', 'expired', 'exercised'), false)
   ),
   -- The last guard against buying at any price. The row is saved before the
   -- order is sent, so a refusal here means nothing is sent. A missing action
@@ -537,6 +540,23 @@ create trigger trades_recalculate_purchases
     or new.order_payload -> 'orderId' is distinct from old.order_payload -> 'orderId'))
   execute function public.trades_recalculate_purchases();
 
+-- Whether the Caller's exits sell this purchase: by its own saved rules, else the
+-- account's settings for that Caller, else the account's.
+create function public.purchase_copies_exits(purchase public.trades)
+  returns boolean
+  language plpgsql
+  stable
+  set search_path = ''
+as $$
+begin
+  return coalesce(
+    purchase.exit_rules ->> 'exitMode',
+    (select exit_mode from public.caller_settings
+      where account_id = purchase.account_id and caller_id = purchase.caller_id),
+    (select exit_mode from public.accounts where id = purchase.account_id)) <> 'ladder';
+end;
+$$;
+
 -- A buy of a contract the account no longer holds from that Caller starts a new
 -- position, so what the last one carried over is dropped. Done here and not when
 -- the last contract is sold, because that sale can be Max Loss, which must not
@@ -557,14 +577,11 @@ begin
      and closed.trim_fraction > 0
      and not exists (
        select from public.trades held
-         join public.accounts account on account.id = held.account_id
-         left join public.caller_settings by_caller
-           on by_caller.account_id = held.account_id and by_caller.caller_id = held.caller_id
         where held.account_id = new.account_id and held.caller_id = new.caller_id and held.id <> new.id
           and held.action = 'buy' and held.not_found_at is null
           and held.order_payload ->> 'symbol' = closed.symbol
           and nullif(held.order_payload -> 'option', 'null') is not distinct from closed.option
-          and coalesce(held.exit_rules ->> 'exitMode', by_caller.exit_mode, account.exit_mode) <> 'ladder'
+          and public.purchase_copies_exits(held)
           and (held.open_quantity > 0 or held.open_quantity is null or public.purchase_may_still_fill(held)));
   return null;
 end;
@@ -575,6 +592,36 @@ create trigger trades_start_position
   for each row
   when (new.action = 'buy' and new.caller_id is not null and new.kind in ('sending', 'submitted'))
   execute function public.trades_start_position();
+
+-- Nothing is bought from a test signal, whatever its Caller and whoever follows
+-- them. Judged when a buy is saved, waits or is approved. An order that may be
+-- out already can always be updated.
+create function public.trades_refuse_test_buy()
+  returns trigger
+  language plpgsql
+  set search_path = ''
+as $$
+begin
+  if tg_op = 'UPDATE' and old.kind in ('sending', 'submitted') then
+    return new;
+  end if;
+  if exists (select from public.ingest_events event
+               join public.caller_signals signal on signal.signal_id = event.signal_id
+              where event.id = new.ingest_event_id and signal.is_test) then
+    raise exception 'event % is from a test signal, which nobody may buy from', new.ingest_event_id
+      using errcode = 'check_violation', constraint = 'trades_no_buy_from_test_signal';
+  end if;
+  return new;
+end;
+$$;
+
+-- A missing action counts as a buy, as in trades_copied_buy_has_limit.
+create trigger trades_refuse_test_buy
+  before insert or update of kind, action, ingest_event_id on public.trades
+  for each row
+  when (new.ingest_event_id is not null and new.action is distinct from 'sell'
+    and new.kind in ('pending_approval', 'sending', 'submitted'))
+  execute function public.trades_refuse_test_buy();
 
 -- Checks on sells --------------------------------------------------------------
 

@@ -61,5 +61,48 @@ create unique index missed_exit_notices_one_open_uidx
 create index missed_exit_notices_event_idx
   on public.missed_exit_notices (latest_event_id);
 
+-- Tells every account that holds a purchase in the ticker this exit names, which
+-- copies this Caller's exits and was called before it. An exit without a readable
+-- ticker may mean any of them. For a possible exit we could not match, once: by
+-- the trader with the verdict, or by caller_signals_move_events when the signal
+-- gets its Caller after the verdict.
+create function public.open_missed_exit_notices(exit_event_id uuid)
+  returns void
+  language plpgsql
+  set search_path = ''
+as $$
+begin
+  -- A signal that is getting its Caller right now does not see an uncommitted
+  -- verdict, nor the verdict its Caller. This makes one wait for the other, and
+  -- the statement below reads after that, so whichever is second opens them.
+  lock table public.ingest_events in row exclusive mode;
+  insert into public.missed_exit_notices (account_id, caller_id, latest_event_id, message_count)
+  select distinct purchase.account_id, exit_event.caller_id, exit_event.id, 1
+    from public.ingest_events exit_event
+    join public.ingest_verdicts verdict on verdict.ingest_event_id = exit_event.id
+    join public.trades purchase on purchase.caller_id = exit_event.caller_id and purchase.action = 'buy'
+    join public.ingest_events entry on entry.id = purchase.ingest_event_id
+   where exit_event.id = exit_event_id
+     and verdict.disposition = 'failed'
+     and coalesce(upper(btrim(purchase.ticker)) = upper(btrim(verdict.exit_contract ->> 'symbol')), true)
+     and entry.listed_at < exit_event.listed_at
+     -- Unknown counts as held, and so does an order that may still fill.
+     and (purchase.open_quantity > 0 or purchase.open_quantity is null or public.purchase_may_still_fill(purchase))
+     -- Compared as text: a damaged date must not stop a signal from being saved.
+     and coalesce(purchase.order_payload -> 'option' ->> 'expiration'
+                    >= to_char(now() at time zone 'America/New_York', 'YYYY-MM-DD'), true)
+     and public.purchase_copies_exits(purchase)
+   order by purchase.account_id
+  on conflict (account_id, caller_id) where closed_at is null do update
+    set message_count = missed_exit_notices.message_count + 1,
+        latest_event_id = case
+          when (select listed_at from public.ingest_events where id = missed_exit_notices.latest_event_id)
+             > (select listed_at from public.ingest_events where id = excluded.latest_event_id)
+          then missed_exit_notices.latest_event_id
+          else excluded.latest_event_id
+        end;
+end;
+$$;
+
 alter table public.account_work enable row level security;
 alter table public.missed_exit_notices enable row level security;

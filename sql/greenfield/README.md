@@ -33,6 +33,22 @@ A bad link on a Max Loss sale is dropped with a warning. A Max Loss sale is coun
 
 When Max Loss takes over another exit's unanswered sale, it **updates that row** and reuses its order id. A second row for the same order is refused, and would count the contracts twice. The takeover clears `not_found_at` and sets `resent_at`, whether or not the user was asked about that sale or declined. Use a short `lock_timeout` here too, and leave `kind` and `exit_reason` alone until the broker has answered: changing `kind` waits for locked purchases, and a misspelled reason is refused.
 
+**On contracts with no recorded purchase**, Max Loss sells the broker's position, less what our purchases still hold, less what working sales can still sell, less our own sales without an answer that belong to a purchase:
+
+```sql
+select client_order_id,
+       greatest(order_number(order_payload, 'quantity'),
+                (select sum(quantity) from exit_lots where exit_trade_id = s.id)) as quantity
+  from trades s
+ where account_id = $account and action = 'sell' and kind = 'sending'
+   and order_payload ->> 'symbol' = $symbol
+   and nullif(order_payload -> 'option', 'null') is not distinct from $option
+   and (max_loss_purchase(system_key) is not null
+        or exists (select from exit_lots where exit_trade_id = s.id));
+```
+
+`open_quantity` already counts those contracts as sold, while the broker still holds them. Without this, they look like nobody's, and Max Loss sells another Caller's contracts. Subtract each sale once: if the broker lists it as working, by its `client_order_id`, leave it out here. An unanswered sale of the unrecorded contracts themselves is sent again under its own id. If such a sale did fill, this sells too few until its answer is saved. If the broker cannot settle it, alert the user.
+
 Never let Max Loss wait for `peak_price` either. Save the peak in a statement of its own with a short `lock_timeout`, and judge Max Loss even if that fails.
 
 Never lock a `trades` or `accounts` row with `for update`. Every new trade checks that its account and purchases exist, and waits for that lock. `for no key update` does not have this effect. **An `update` can take that same strong lock:** never put `id`, `account_id`, `ingest_event_id`, `system_key` or `client_order_id` in the `set` list of an update to `trades`, even with the same value.
@@ -59,23 +75,46 @@ update ingest_verdicts
 returning 1;
 ```
 
-3. It maps `raw` to a Callout, then checks its age: the current time minus `occurred_at`, never `captured_at`, because the feed can return old alerts. A late buy is `missed`. A late trim or sell stays a `callout`.
-4. **In one transaction** it saves the verdict, one `account_work` row per account in scope, any notices, and `processed_at`. Put `claimed_by = $instance` in the `where`, so a trader that lost its claim changes nothing. If this transaction fails, **nothing trades**, and the event is judged again.
+3. It looks up the signal's `is_test`. On a [test signal](#callers-and-their-signals), an entry is `failed` with code `renamed_to_test` if the event has a Caller, and everything is `not_callout` if it has none. It maps the rest from `raw` to a Callout, then checks its age: the current time minus `occurred_at`, never `captured_at`, because the feed can return old alerts. A late buy is `missed`. A late trim or sell stays a `callout`.
+4. **In one transaction** it saves the verdict, one `account_work` row per account in scope, any notices, and `processed_at`. Put `claimed_by = $instance` in the `where`, so a trader that lost its claim changes nothing. If this transaction fails, **nothing trades**, and the event is judged again. It **starts** with this statement, for every event, with nulls when there are no counts:
+
+```sql
+update ingest_events set sold_count = $sold, position_count = $of where id = $event returning caller_id;
+```
+
+It waits for a signal that is just getting its Caller, or being moved, and makes that wait for the verdict. Later in the transaction, the same update can deadlock with it. If it returns another Caller than the one the event was judged for, roll back and judge again. The exception is a possible exit judged without a Caller: it stays `exit_unmatched`, sells nothing, and its notices are opened below.
 
 `processed_at` therefore means "planned", not "traded": an event is untouched or fully planned. `missed` needs a `reason`, and `failed` needs a `reason` and a `code`; the database refuses the verdict otherwise. An event that keeps failing must not stop the ones after it.
 
 A buy with no stated price is a `callout` with no code, marked `unpriced` in `parse`. Each account then decides, by `buy_unpriced_callouts` and `slippage_pct`. An account with `trading_enabled` off still gets a work row, and records the buy as `trading_off`.
 
-**An exit we cannot match to one trade sells nothing and is never dropped.** Its verdict is `failed` with code `exit_unmatched` and a `reason`. In the same transaction, every account that holds something from that Caller gets a notice, or its open one is updated:
+**An exit we cannot match to one trade sells nothing and is never dropped.** Its verdict is `failed` with code `exit_unmatched` and a `reason`. In the same transaction, after saving the verdict, open the notices:
 
 ```sql
-insert into missed_exit_notices (account_id, caller_id, latest_event_id, message_count)
-values ($account, $caller, $event, 1)
-on conflict (account_id, caller_id) where closed_at is null do update
-   set latest_event_id = excluded.latest_event_id, message_count = missed_exit_notices.message_count + 1;
+select open_missed_exit_notices($event);
 ```
 
-A possible exit from a signal that has no Caller has no holders to tell, so tell the operator.
+It gives one notice to each account that holds a purchase in the ticker the exit names, from that Caller, that copies their exits and was called before the exit, or updates the open one. Everyone else sees the message only in Activity. If no ticker could be read, any of the Caller's purchases counts. Call it once per event, for every `failed` verdict on a possible exit, whatever its code: `exit_unmatched`, `unsupported_event` or `invalid_time`.
+
+Save the contract the exit names in `exit_contract` with the verdict, before that call: `{"symbol": "SPY", "option": {"optionType": "call", "strike": 500, "expiration": "2027-01-15"}}`, with what could not be read left out. The notice shows it beside the contract the account holds, through `latest_event_id`, also once `raw` is cleared. Leave `ticker` empty on an exit, or it would flag later exits like an entry.
+
+**A possible exit on a signal that has no Caller** has no holders to tell yet. It is `exit_unmatched`, whatever else is wrong with it, and is never judged again. Alert the operator until `acknowledged_at` is set, or the signal gets its row. When that row has a Caller, the database opens the notices in the same transaction. If the trader is saving the verdict at that moment, whichever commits second opens them, so call the function here too.
+
+**An entry we could not read or did not buy for anyone may be the trade that a later exit means.** When its verdict is `failed`, the trader saves the item's `symbol` in `ticker`, trimmed and in capitals, or null if it is missing or blank. An exit that names only a ticker is flagged when this finds a row:
+
+```sql
+select 1 from ingest_verdicts v
+  join ingest_events e on e.id = v.ingest_event_id
+ where v.disposition = 'failed' and v.acknowledged_at is null
+   and (v.code in ('missing_caller', 'missing_contract', 'unrecognized_entry', 'renamed_to_test')
+          and (v.ticker = $ticker or v.ticker is null)
+        or v.code in ('invalid_alert', 'invalid_time', 'needs_correction') and v.ticker = $ticker)
+   and (e.caller_id = $caller or (e.caller_id is null and v.code = 'missing_caller'))
+   and e.listed_at <= $exit_listed_at
+ limit 1;
+```
+
+An entry without a ticker could be in any, and an unnamed one without a Caller could be anyone's, so both count. The last three codes can also be on an ordinary message, which has no ticker, so those count only with one. The operator clears an entry by setting `acknowledged_at`. That ends this, and the alert on `missing_caller` and `renamed_to_test`. Nothing else ends them.
 
 **"Sold X of Y"** goes into `sold_count` and `position_count` on the event, in the verdict's transaction. X is the Caller's running total, so a later card is compared with the highest ones since their trade opened.
 
@@ -130,7 +169,7 @@ It gets `not_found_at` too, but nobody can send it again. The trader keeps looki
 
 Once the order is found, one transaction makes the row an ordinary purchase. That includes the trader that sent it and gets its answer only now. Lock the row, and stop if `not_found_at` is already null. Then:
 
-1. Save the broker's order id, fill and price, and clear `not_found_at`.
+1. Save the broker's order id, fill, price and [times](#the-times-of-an-order), and clear `not_found_at`.
 2. Link the sales that may have sold its contracts, as below.
 3. If the Caller posted a sell in the meantime, and the purchase copies exits, save the last one's event in `missed_sell_event_id`. A trim is not made up for.
 
@@ -141,20 +180,52 @@ select b.id, b.missed_sell_event_id from trades b
  where b.missed_sell_event_id is not null
    and not purchase_may_still_fill(b)
    and not exists (select from trades s
-                    where s.account_id = b.account_id and s.action = 'sell' and s.kind = 'sending'
+                    where s.account_id = b.account_id and s.action = 'sell'
+                      and (s.kind = 'sending' and s.not_found_at is null
+                           or s.kind in ('submitted', 'max_loss_exit') and not order_is_dead(s)
+                              and lower(s.order_payload ->> 'status') is distinct from 'filled'
+                              and s.order_payload ->> 'orderType' is distinct from 'limit')
                       and (max_loss_purchase(s.system_key) = b.id
                            or exists (select from exit_lots l where l.exit_trade_id = s.id and l.entry_trade_id = b.id)));
 ```
 
-In one transaction it locks the purchase, runs the query again for it, saves one sale for what is left as `pending_approval` with its link and the key `exit-rest:<event id>:<purchase id>`, and clears `missed_sell_event_id`. Contracts in an own limit sale that has not filled count as left. With nothing left, it only clears the note.
+In one transaction it locks the purchase, runs the query again for it, saves one sale for what is left as `pending_approval` with its link and the key `exit-rest:<event id>:<purchase id>`, and clears `missed_sell_event_id`. With nothing left, it only clears the note.
+
+So it waits until every sale linked to the buy has ended, a working market sale included, because that can still end with contracts unsold. Two kinds don't hold it up:
+
+- **A limit sale that is still working.** Its unfilled contracts count as left, so add them to `open_quantity`. Approving the sale [cancels it first](#selling).
+- **A sale that seems never to have arrived** (`not_found_at`). It may never get an answer. Its contracts stay taken.
 
 ### Linking sales to a buy
 
 Max Loss or a Close button can sell contracts before we know whose they are. This is why a `manual:` sale may have links for only part of its quantity. Link every purchase that is known when saving one.
 
 - **Whenever a fill is saved for any buy**, link every sale of that contract saved since the buy's row that has contracts without a link: oldest first, up to what the buy filled, in the same transaction. A sale without an answer is linked too.
-- **Leave out** a sale that the broker shows ended before the buy's first fill, and a Max Loss sale whose key names another purchase.
-- **If a linked sale turns out to have ended before that first fill, remove its link** in the transaction that saves the answer, after locking the purchase. In the same transaction, link the other sales again. Otherwise contracts the user still holds show as sold. The database checks the links only at commit, so delete and insert them in any order.
+- **Leave out a sale whose order the broker created before the buy's first fill.** It was sized before the account held any of these contracts, so it can't be selling them, even if it fills later. Compare the sale's `createdAt` with the buy's [`firstFilledAt`](#the-times-of-an-order). Without `firstFilledAt`, use the buy's own `createdAt`, never `filledAt`. If a time is still missing, link the sale. Also leave out a Max Loss sale whose key names another purchase.
+- **If the broker later shows that a linked sale is one of those, remove its link.** A sale without an answer is linked first, and its order can then turn out to be older than the buy's first fill. Do it in the transaction that saves the answer, after locking the purchase, and link the other sales without a link again in the same step. Otherwise contracts the user still holds show as sold. The database checks the links only at commit, so delete and insert them in any order.
+
+### The times of an order
+
+Save three times in `order_payload`, on sales as well as buys. The columns of `trades` have only our own time, `"timestamp"`.
+
+| Field | What it is | If the broker gives no time |
+| --- | --- | --- |
+| `createdAt` | When the broker created the order. It never changes | Leave it empty |
+| `firstFilledAt` | The first fill. It never changes | Leave it empty |
+| `filledAt` | The last fill so far, also when the order filled only in part. It moves on when more fills | When we first saw that fill. On a sale only if that is on the New York day it was sent, else leave it empty |
+
+**The first two are never from our clock,** because they decide which sale took which contracts. `filledAt` dates a sale's profit or loss and starts a buy's time stop.
+
+Two things in today's code are wrong for this. The Robinhood reader falls back to `updated_at` for a missing `created_at`, and the fill monitor sets `filledAt` only once an order has filled completely, to the time it noticed.
+
+### Contracts that expire
+
+Once it is known how a purchase's contracts ended, save one sale with its link and the key `expired:<purchase id>`, `kind` `submitted` and status `filled`:
+
+- **Expired worthless:** `exit_reason` `'expired'` and `averageFillPrice` 0.
+- **Exercised, or expired with a value:** `exit_reason` `'exercised'` and no `averageFillPrice`.
+
+`quantity` and `filledQuantity` are what is still open, and `filledAt` is 16:00 in New York on the day of expiration. No order is sent, so it has no `orderId`. Save it only when every other sale of the purchase has ended: the key allows one row, and contracts that came free later would stay open.
 
 ## Who trades
 
@@ -206,7 +277,8 @@ RelayDesk splits one Caller into up to three signals, one per risk label, and po
 - **`name_key` groups them:** the signal's name without its risk label, in lower case, without spaces and dashes. "Example Alerts — High Risk" gives `examplealerts`.
 - **Only an entry names a signal**, because messages can carry other names. From the first one, the worker saves `callers`, then `caller_signals`, then the events. Until then, and always for a signal without a name, there is no `caller_signals` row. Its events have no Caller, so nobody can follow or trade them.
 - **An entry that doesn't name its signal trades for no one**, now or later, and the operator is alerted. Its verdict is `failed` with code `missing_caller`. Judge that by the entry's own name, not by `caller_id`: if the signal has a row, the trigger still fills in the Caller.
-- **A test signal has `is_test` and no Caller.** What was bought from it before it was marked keeps its Caller, whose exits still close it.
+- **Nothing is bought from a signal with `is_test`.** The database refuses the buy (`trades_no_buy_from_test_signal`), also when it was planned or waiting for approval before the signal was marked. Record the first as `risk_rejected` and the second as `rejected`, both with code `renamed_to_test`.
+- **A signal that was a test signal from the start has no Caller**, so nothing on it counts. **One that is renamed to a test name keeps its Caller.** Only its buys stop, with the verdict `renamed_to_test`. Their exits on it are judged like any other, because a Caller can post all of them there. Alert the operator. If the name was wrong, clearing `is_test` is enough.
 - **The worker never changes the Caller of a signal that has a row**, or it would undo a correction.
 
 ### Correcting the grouping
@@ -217,7 +289,7 @@ Names can mislead, so the grouping is data. One update moves a signal, and its s
 update caller_signals set caller_id = $right_caller where signal_id = $signal;
 ```
 
-The same happens to the earlier events of a signal that gets its row late. **Neither starts a trade.** An event that was judged is not judged or planned again, so an exit it held is not replayed either. One still waiting for its verdict is judged by its age, like any other.
+The same happens to the earlier events of a signal that gets its row late. **Neither starts a trade.** An event that was judged is not judged or planned again, so an exit it held is not replayed either. If it had no Caller until now, its holders [get a notice](#flow). If it is moved from one Caller to another, only the notices that exist move along: check by hand whether the right Caller's holders missed an exit. One still waiting for its verdict is judged by its age, like any other.
 
 A Caller's settings do not move by themselves. In the same transaction, before that update:
 
@@ -251,7 +323,7 @@ update trades set peak_price = $price
  where id = $purchase and (peak_price is null or peak_price < $price);
 ```
 
-Record the peak for every open purchase, whatever is turned on, so a stop turned on later knows the past. `order_payload.filledAt` starts the time stop. Today's fill monitor sets it only once a buy has filled completely, so a buy that filled in part and then ended needs it too.
+Record the peak for every open purchase, whatever is turned on, so a stop turned on later knows the past. [`order_payload.filledAt`](#the-times-of-an-order) starts the time stop, also for a buy that filled in part and then ended.
 
 `accounts.settings_version` goes up with every change to a rule, `caller_settings` included, and not when a broker login is refreshed or trading is switched on or off.
 
@@ -270,12 +342,14 @@ A copied exit, an own exit, an approved sale, a button and Max Loss can all want
 1. Begin, and lock the purchases: `select id from trades where id = any ($purchases) order by id for no key update`. Always in `id` order, or two sales can deadlock.
 2. **In a second statement**, run `update trades set open_quantity = open_quantity where id = any ($purchases)`, then read it. Locking and reading in one statement misses a sale that committed while it waited. The update counts a Max Loss sale that was saved while the purchase was locked, with or without a link; without it, this sale is refused until Max Loss has its answer.
 3. For a target, **now** read which gains `exit_lots.gain_pcts` lists for the purchase, over all its sales and all days. Read before the lock, two traders both sell the target. A listed gain has sold, except for contracts its sale left unsold when it ended: those may be sold again. The database refuses a repeat only on the same day.
-4. Size the sale from those purchases only, and never above what the broker says is held. With nothing open, send nothing. A Close button on a position with no recorded purchase sells the broker's position, less what our purchases still hold, less what working sales can still sell, less our own saved sales without an answer; subtract each sale once. The current code falls back to the whole position; do not port that.
+4. Size the sale from those purchases only, and never above what the broker says is held. With nothing open, send nothing. A Close button on a position with no recorded purchase sells the broker's position, less what our purchases still hold, less what working sales can still sell, less all our saved sales without an answer; subtract each sale once. The current code falls back to the whole position; do not port that.
 5. Save the `trades` row as `sending`, with `exit_lots`, and commit. No lock is ever held during a broker call.
 6. Send only if your own insert created the row, passing `client_order_id`. Set `sent_at`.
 7. Save the broker's answer. A timeout is not a failure: the row stays `sending`.
 
 A buy follows steps 5 to 7 as well, and first locks its `accounts` row with `for share`, so that a settings copy at the same moment either sees the buy or finishes first. Max Loss never takes that lock. An approval saves by changing `pending_approval` to `sending`, and only the request that made that change sends the order.
+
+**Approving a Sell, `exit-rest` included, first cancels the purchases' own limit sales** that have not filled, and waits up to 10 seconds for them to end, like a Sell that is not late. Save their answers, then follow the steps above, so that the size is worked out after that. Otherwise those contracts count as taken, and the approval sells nothing. Approving a trim cancels nothing.
 
 At commit the database refuses a sale whose quantity differs from its links (a `manual:` sale may be larger), or that takes more than a purchase has left. If the fill is unknown it compares with the quantity ordered. Nothing has been sent at that point. It judges new sales only: what the broker did afterwards can always be saved. A cancelled or refused sale counts only what it filled. A sale waiting for approval reserves nothing, and may have no order at all.
 
@@ -347,7 +421,29 @@ returning id, account_id, broker, environment, secrets;
 - **Event id.** `external_id` must be unique per event. If RelayDesk reuses one alert id for the entry and its later trims or exits, the worker has to build a compound id. Otherwise the exits are dropped as duplicates.
 - **Which signals belong together.** RelayDesk does not say, and names can mislead. Check the grouping by hand, and [correct it](#correcting-the-grouping).
 
-`raw` is always set on insert. It can be cleared later on events that trades keep from being deleted. Keep an event while its account work is waiting, and one with a `sold_count` while the Caller's trade is open.
+## Deleting old events
+
+After 90 days, delete the events that nothing needs any more. Their verdicts go with them:
+
+```sql
+delete from ingest_events e
+ using ingest_verdicts v
+ where v.ingest_event_id = e.id and v.processed_at is not null
+   and e.captured_at < now() - interval '90 days'
+   and e.sold_count is null
+   -- These flag later exits, or alert, until the operator clears them.
+   and not (v.disposition = 'failed' and v.acknowledged_at is null
+            and (v.code in ('missing_caller', 'missing_contract', 'unrecognized_entry', 'renamed_to_test')
+                 or v.code in ('invalid_alert', 'invalid_time', 'needs_correction') and v.ticker is not null
+                 or v.code = 'exit_unmatched' and e.caller_id is null
+                    and not exists (select from caller_signals c where c.signal_id = e.signal_id)))
+   and not exists (select from trades t where t.ingest_event_id = e.id)
+   and not exists (select from trades t where t.missed_sell_event_id = e.id)
+   and not exists (select from missed_exit_notices n where n.latest_event_id = e.id)
+   and not exists (select from account_work w where w.ingest_event_id = e.id and w.state = 'waiting');
+```
+
+An event with a `sold_count` stays while the Caller's trade is open, and is deleted once that has closed. `raw` is always set on insert, and can be cleared after 90 days on every event that stays: what is still needed has its own column.
 
 Not included: sign-in (`sessions`, `allowed_emails`), recaps and the tracked-callout book.
 

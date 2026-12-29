@@ -41,13 +41,15 @@ create table public.caller_signals (
   signal_name text not null,
   -- The label in the name; null when it has none.
   risk_label text check (risk_label in ('High Risk', 'Speculative')),
-  -- A test signal repeats real calls. It has no Caller, so nobody can follow it
-  -- and nothing from it trades.
+  -- A test signal repeats real calls, so nothing is bought from it
+  -- (trades_refuse_test_buy). One that was a test signal from the start has no
+  -- Caller. One that is renamed to a test name later keeps its Caller, and their
+  -- exits on it still count: it may be the signal that carries all of them.
   is_test boolean not null default false,
   caller_id uuid references public.callers (id),
   last_seen_at timestamptz not null,
 
-  constraint caller_signals_caller_unless_test check (is_test = (caller_id is null))
+  constraint caller_signals_caller_unless_test check (is_test or caller_id is not null)
 );
 
 create index caller_signals_caller_idx on public.caller_signals (caller_id);
