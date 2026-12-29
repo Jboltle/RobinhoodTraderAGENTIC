@@ -86,12 +86,12 @@ _Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
 - **A new feed of a followed Caller is followed at once.** Whether its risky callouts are bought is up to the [risky settings](#risky-callouts).
 - **The feed still counts for two things**: the risk label, and [another entry in a contract still held](#the-same-contract-again).
 
-RelayDesk doesn't say which feeds belong together. **Proposed:**
+The alerts don't say which feeds belong together. RelayDesk's feed list seems to have links of its own between feeds, which is being checked. **Proposed until then**, except where marked:
 
 - **Feeds with the same name apart from the risk label are one Caller**, ignoring case, spaces and dashes. Every other feed starts as a Caller of its own.
 - **The operator is told about each new feed**, and can move it to another Caller or mark it as a test feed. Moving it changes the Caller on its events, trades, notices, follows and per-Caller settings in one transaction. If both Callers have settings on an account, the ones of the Caller it moves to stay.
 - **A feed with "test" or "testing" as a word in its name when we first see it is a test feed.** It has **no Caller**, so nobody can follow it. Its items are stored and judged `not_callout`: they buy nothing, sell nothing, open no notice and are not shown.
-- **A feed that already has a Caller keeps that Caller if it is renamed to a test name.** Users may still hold trades that its exits close, also trades from the Caller's other feeds:
+- **A feed that already has a Caller keeps that Caller if it is renamed to a test name** (default; the owner was told on 2026-12-29 and hasn't objected)**.** Users may still hold trades that its exits close, also trades from the Caller's other feeds:
   - **Its exits go on as before.**
   - **Its buys are blocked** while it has that name (`is_test`). An entry is `failed` with code `renamed_to_test`. The name is checked again just before any buy from the feed is sent, approvals included. A buy already at the broker stays.
   - **The operator is alerted** that this Caller's feed has a test name and no longer buys. A blocked entry is also an [entry to check](#entries-the-operator-has-to-check), because the Caller may be in a trade that we didn't copy.
@@ -129,12 +129,12 @@ For the rules in this spec it also has:
 - **The feed on each event** (`signal_id`) and the X and Y of a ["Sold X of Y" card](#sold-x-of-y-is-a-running-total) (`sold_count`, `position_count`), because `raw` can be cleared while a purchase is still held.
 - **`close_or_trim_pct`** on `accounts` and `caller_settings`, and `entry_pct` in place of the small, medium and full columns, all with no default.
 - **Trims**: `caller_positions`, with the fraction each position carries, and `caller_trims`, one [record](#how-much-a-trim-sells) per message and position.
-- **Marks on `trades`** for a sale that [seems never to have arrived](#a-sale-that-seems-never-to-have-arrived) and a buy that is [not found yet](#a-buy-that-arrives-late-proposal), with the orders the user said are not ours. The broker's order id is unique per account.
-- **`missed_sell_event_id`** on a late buy: the [Sell still to be made up for](#a-buy-that-arrives-late-proposal).
+- **Marks on `trades`** for a sale that [seems never to have arrived](#a-sale-that-seems-never-to-have-arrived) and a buy that is [not found yet](#a-buy-that-arrives-late), with the orders the user said are not ours. The broker's order id is unique per account.
+- **`missed_sell_event_id`** on a late buy: the [Sell still to be made up for](#a-buy-that-arrives-late).
 
 Not in it yet: `acknowledged_at` on `ingest_verdicts`, and the ticker of an [entry the operator has to check](#entries-the-operator-has-to-check), saved outside `raw`; the contract that a [flagged exit](#which-trade-it-means) names, also outside `raw`; and a feed that has `is_test` on and a Caller, which its check still refuses.
 
-**Retention (proposed).** `raw` holds Callers' own words. Keep it 90 days for events that no trade or open notice refers to, then delete those events. A "Sold X of Y" event stays while the Caller's trade is open, and an [entry the operator has to check](#entries-the-operator-has-to-check) until it is acknowledged. Events behind a trade stay, but their `raw` can be cleared, as when permission ends. List queries never select `raw`.
+**Retention** (default; the owner was told on 2026-12-29 and hasn't objected)**.** `raw` holds Callers' own words. It is kept for 90 days, and longer if a trade uses the event or an open notice refers to it. Other events are then deleted. A "Sold X of Y" event stays while the Caller's trade is open, and an [entry the operator has to check](#entries-the-operator-has-to-check) until it is acknowledged. Events behind a trade stay, but their `raw` can be cleared, as when permission ends. List queries never select `raw`.
 
 ### Judging an event
 
@@ -226,9 +226,9 @@ Of the other 33 follow-up cards, X was the same on 15, Y had grown on 12, and X 
 
 **What flagged means:** nothing is sold. The message is in Activity. Each account that holds a purchase from that Caller that copies exits gets one notice (`missed_exit_notices`) under Needs attention: "check if this was an exit", with Close and Trim for each position it may mean. Only that press sells.
 
-**When the message names a full contract that the Caller never entered** (proposed), it can't mean a trade in another ticker:
+**When the message names a full contract that the Caller never entered**, it can't mean a trade in another ticker:
 
-- **The notice opens only on accounts that hold that ticker**, from that Caller and copying exits. For everyone else the message is only in Activity. An entry posted after the message, or at the same moment, doesn't count as entered.
+- **The notice opens only on accounts that hold that ticker**, from that Caller and copying exits (default; the owner was told on 2026-12-29 and hasn't objected). For everyone else the message is only in Activity. An entry posted after the message, or at the same moment, doesn't count as entered.
 - **The notice names both contracts**, such as "Riley sold XYZ 100C Jan 23. You hold XYZ 100C Jan 16." It lists every contract the account holds in that ticker. For a "Close or trim" update it doesn't say that the Caller sold, because the update is automatic. The contract the message names is saved outside `raw` with the verdict: a flagged exit has no `parse`, and lists never read `raw`.
 - **The trader never picks the nearest contract by itself.** It may be the same trade written differently, or another trade whose entry we never saw.
 
@@ -372,7 +372,7 @@ Decided by the owner on 2026-12-29. What counts is the **feed** (`signalId`), no
 | **From the same feed**, and the account still holds the contract from it | **Waits for the user's approval**, whatever the execution mode |
 | From the same feed, but nothing is held from it any more | Bought, like any other entry |
 
-- **"Still holds"** means that a purchase from that feed in exactly that contract is open, or that a buy of it may still fill: sending, working, or [not found](#a-buy-that-arrives-late-proposal), however many days ago. It is decided per broker account.
+- **"Still holds"** means that a purchase from that feed in exactly that contract is open, or that a buy of it may still fill: sending, working, or [not found](#a-buy-that-arrives-late), however many days ago. It is decided per broker account.
 - **Why it waits:** no field says whether a second entry is an Average or a new trade. An Average is never copied, so the user decides. The waiting buy says so: "Riley called this again. You still hold 2."
 - **If the first buy is "not found"**, the waiting buy says: "Your first buy hasn't shown up, but it may still go through. You could end up with both." On approval the trader looks for the first order once more. If it finds it, nothing is sent: the text now says what the user holds, and they decide again. If the broker can't be read, nothing is sent either.
 - **Two feeds give two purchases.** Each is sized by itself, so together they can cost twice the usual amount. If both feeds are one Caller's, an exit reaches both purchases, and they share a [Max Loss in dollars](#max-loss-in-dollars). This should be rare: all 49 captured pairs less than 20 seconds apart include a test feed, which no longer trades. Every other limit still applies to each buy, such as trades per day and the largest share for one contract.
@@ -512,14 +512,14 @@ What happens after a crash or an error depends on how far the row got:
 | State | Meaning | On restart or error |
 | --- | --- | --- |
 | Waiting, or claimed with nothing recorded | No order can exist | Run it again from the start |
-| Order recorded, broker's answer unknown | The order **may** exist | The trader never sends it again by itself, except for [Max Loss](#never-selling-twice). Look it up at the broker and record what is found. "Not found" counts only after two good reads, both at least 30 seconds after sending, because an order can take time to show up. If it then seems never to have arrived, a buy is ["not found", watched and never sent again](#a-buy-that-arrives-late-proposal), and a sale [waits for approval as the same sale](#a-sale-that-seems-never-to-have-arrived). If the broker can't settle it, mark it **needs review** and tell the user. |
+| Order recorded, broker's answer unknown | The order **may** exist | The trader never sends it again by itself, except for [Max Loss](#never-selling-twice). Look it up at the broker and record what is found. "Not found" counts only after two good reads, both at least 30 seconds after sending, because an order can take time to show up. If it then seems never to have arrived, a buy is ["not found", watched and never sent again](#a-buy-that-arrives-late), and a sale [waits for approval as the same sale](#a-sale-that-seems-never-to-have-arrived). If the broker can't settle it, mark it **needs review** and tell the user. |
 | Broker refused, or a risk check rejected it | Final | Record the reason; no retry |
 | Broker unreachable before sending (a session or connection failure, not a missing quote) | No order can exist | Retry with backoff until the event is two minutes old, then follow the late rules |
 | Submitted, missed, rejected or nothing to do | Final | Nothing |
 
 - **A timeout while sending counts as "answer unknown", not as a failure.** A crash between recording and sending can therefore lose one order, which the user is told about. That is the price of never sending two.
 - **An order with an unknown answer counts as working** until it is settled. Today's code reads a trade without a broker order id as never sent; that has to change.
-- **The adapters need work first.** Both must accept a stored order id, and neither does today. Alpaca orders carry no id of ours. Robinhood orders carry a random one that is created inside the call and lost with the process. Alpaca can look an order up by our id. Robinhood's adapter can't. There, until a buy counts as "not found", an order is matched by contract, side, quantity and limit price if exactly one fits and it was created within 30 seconds of sending. An order found later is matched by our id, or [the user is asked](#a-buy-that-arrives-late-proposal). [Broker behavior](#broker-behavior) has the details.
+- **The adapters need work first.** Both must accept a stored order id, and neither does today. Alpaca orders carry no id of ours. Robinhood orders carry a random one that is created inside the call and lost with the process. Alpaca can look an order up by our id. Robinhood's adapter can't. There, until a buy counts as "not found", an order is matched by contract, side, quantity and limit price if exactly one fits and it was created within 30 seconds of sending. An order found later is matched by our id, or [the user is asked](#a-buy-that-arrives-late). [Broker behavior](#broker-behavior) has the details.
 - **An adapter sends an order once per call and never resends by itself, buys included.** A timeout or an answer it can't read is reported as "unknown". Only the trader decides on a retry. Robinhood's `withRetry` resends after almost any error, up to three times, and reports only the last one. A first send that timed out but arrived can then be hidden behind a later refusal, and the order looks as if it never existed. A resend also skips the [30-second wait](#never-selling-twice), so reporting "unknown" afterwards doesn't make it safe.
 - **"This id was already used" means the order arrived.** Today Robinhood's adapter reports it as a failure. In October that recorded 12 filled orders as failed.
 - **An exit that follows a buy with an unknown answer** sells the other purchases at once, and [waits for that buy](#when-the-fill-is-not-recorded-yet) only until it is found or counts as "not found".
@@ -538,7 +538,9 @@ Its first order may still arrive, for example from a trader that froze before se
 
 A sale that waits because it was late or the market was closed was never sent. It has no order yet, reserves nothing, and can be rejected freely.
 
-#### A buy that arrives late (proposal)
+#### A buy that arrives late
+
+**Decided by the owner on 2026-12-29:** such a buy is never sent twice, and the trader keeps looking for it. If it shows up, the user's exits and Max Loss apply. If the Caller has already sold, the user is asked whether to sell.
 
 After two good reads without a trace, a buy looks as if it was never sent. It can still show up: the broker was slow, or a trader froze before sending and woke up later. If the row were closed, the user would hold contracts with no Caller, no exits and only the account's Max Loss.
 
@@ -597,7 +599,7 @@ A copied exit sells what is still open of that Caller's purchases, and "open" st
 | Ended with nothing filled | Nothing to sell, and the row says so |
 | Broker can't be reached | The row stays open and retries. After two minutes it becomes a waiting sale. |
 | Order's outcome unknown, not two good reads yet | A Sell sells the other purchases now and keeps looking. A Trim doesn't wait: it counts only what has filled. |
-| ["Not found"](#a-buy-that-arrives-late-proposal) | Nothing to sell yet, and the exit is done with this purchase. If the buy arrives later, a waiting sale makes up for a Sell. |
+| ["Not found"](#a-buy-that-arrives-late) | Nothing to sell yet, and the exit is done with this purchase. If the buy arrives later, a waiting sale makes up for a Sell. |
 | Stock at a broker that reports no stock orders (Robinhood) | A sale waiting for approval, sized at the ordered quantity less what we already sold, and never more than the account holds |
 
 - The exit's row is final only when every purchase it depends on is settled or "not found". An exit is never marked done because a fill was late.
@@ -749,11 +751,16 @@ Age is checked when the event is judged and again just before sending, so time s
 | Possible exit we could not match (`exit_unmatched`, `unsupported_event`), on time or late, and the account holds a purchase from that Caller that copies exits | A notice: "check if this was an exit". If the message names a full contract the Caller never entered, [only on accounts that hold that ticker](#which-trade-it-means). One open notice per account and Caller, updated by later messages, because one position can get many. |
 | Possible exit from a [feed we don't know yet](#callers-and-their-feeds) | The operator is alerted. The same notice follows once the feed gets its Caller. |
 
-- **A late exit is never sold automatically.** After an outage it can be hours old, and the price it was called at is gone. The user decides.
+- **A late exit always asks first and is never sold automatically** (owner's decision, 2026-12-29). After an outage it can be hours old, and the price it was called at is gone. The user decides.
 - **Approving reads the position and the price again.** The quantity is cut to what is still open and held, and the late exit's old limit price is not reused.
 - **Approving a Sell, `exit-rest` included, first cancels the purchase's unfilled limit sales**, as a Sell on time does, and is sized after that.
 - Waiting sales and notices stay until the user acts or the position closes. They show under Needs attention in spec 0003, whether or not the Caller is still followed.
 - The operator is alerted whenever a late exit is recorded, because it means ingest or trading was down or slow.
+
+**A late exit that needs an answer is also sent as a text message** (owner's decision, 2026-12-29), so that it is seen with the dashboard closed. It uses the same SMS setup as the [outage alerts](#health), and **is built with that work at the end, not in this build**. Until then only the dashboard shows it. This spec fixes two things:
+
+- **What triggers it:** a sale is saved to wait for approval because its Trim or Sell is more than two minutes old. That includes a Sell made up for after [a late buy](#a-buy-that-arrives-late). An exit on time that waits for another reason sends none, and neither does a "check if this was an exit" notice.
+- **It contains no secrets:** no password, key, token, sign-in link or broker account number.
 
 ### Health
 
@@ -900,7 +907,7 @@ Without test 6 they can cost at most $50.01.
 - **Isolation seam**: one account's broker never answers. The other accounts submit within the target, on this event and on the next one.
 - **Unknown answer**: the broker accepts an order but the response is lost. It is found by its id and recorded, not sent again.
 - **A sale that seems never to have arrived**: approving it reuses the order id, for no more than the first attempt. The first order then arrives, before and after the approval, and one sale fills at a broker that refuses used ids. While it waits, and after a rejection, a target, a stop and a button get none of its contracts, and Max Loss can still take it over. A new id appears only after the broker shows the first order ended or refused it.
-- **A buy that arrives late** (if adopted): the order shows up after 2 minutes, after the close, the next morning and days later, and is found by each of the lookup, an exit, an approval, the user's Yes and the frozen trader that sent it, also by two at once. It becomes one purchase with its exits and Max Loss, and is never bought twice. An unfilled rest is cancelled, also after a crash right after it was found. A Sell in between gives one waiting sale, and a Trim none. Contracts that fill during the cancel are in that sale, also after a crash at each step. A linked market sale that is still working holds that sale up; a resting target and a sale that seems never to have arrived don't. Approving it cancels the resting target and sells those contracts too. A later exit is not held up. After expiry the row ends.
+- **A buy that arrives late**: the order shows up after 2 minutes, after the close, the next morning and days later, and is found by each of the lookup, an exit, an approval, the user's Yes and the frozen trader that sent it, also by two at once. It becomes one purchase with its exits and Max Loss, and is never bought twice. An unfilled rest is cancelled, also after a crash right after it was found. A Sell in between gives one waiting sale, and a Trim none. Contracts that fill during the cancel are in that sale, also after a crash at each step. A linked market sale that is still working holds that sale up; a resting target and a sale that seems never to have arrived don't. Approving it cancels the resting target and sells those contracts too. A later exit is not held up. After expiry the row ends.
 - **Sales before the buy was known**: Max Loss or the Close button sells the contracts first, and that sale is filled, working or unanswered when the buy is found. It is linked, and Max Loss follows it instead of sending another. A sale created before the buy's first fill is not linked, also when it fills in part before the buy and again after it, and those contracts keep their exits. A sale without an answer that turns out to have been created before the buy's first fill loses its link, and another unlinked sale takes its place. A Max Loss sale saved without links during a lock is linked at the next check, only to its own purchase. A Trim or Sell in between takes none of its contracts, and none from another Caller.
 - **The Close button with no recorded purchase**: while a Max Loss sale of another Caller's purchase has no answer, the button sells none of those contracts.
 - **Max Loss with no recorded purchase**: a trim of 1 of a Caller's 2 contracts gets no answer. The account's Max Loss sells neither contract as unrecorded, whether or not the trim arrives later. If the broker's orders can't settle it, the user is alerted.
@@ -920,17 +927,20 @@ Without test 6 they can cost at most $50.01.
 - Exporting RelayDesk signals to third parties, and outbound webhooks of our own.
 - Buying stock from a callout. RelayDesk is assumed to send options only; a stock alert is [refused safely](#if-a-stock-alert-arrives).
 - Dashboard layout and components, and the per-Caller settings form (spec 0003).
+- Sending the [text message about a late exit](#when-it-is-more-than-two-minutes-old). It comes with the SMS setup for the outage alerts.
 
 ## Further Notes
 
+**Defaults the owner was told about** on 2026-12-29 and hasn't objected to. They are not his decisions, and he can still change them:
+
+- Raw events are [kept for 90 days](#data), and longer if a trade uses one.
+- An exit for a contract the Caller never entered [asks only holders of that ticker](#which-trade-it-means) from that Caller.
+- A feed that is [renamed to a test name](#callers-and-their-feeds) keeps its exits, while its buys are blocked.
+
 **Open questions for the owner:**
 
-- **Should a slightly late exit sell by itself?** This spec always asks. The alternative is to sell automatically up to a set age, such as 15 minutes: fewer stranded positions while the user is away, at a price further from the Caller's.
-- **How does a user hear about a late exit with the dashboard closed?** Notifications outside the browser are out of scope in spec 0003, so as specified they would not. Max Loss, if set, is the only protection until one exists.
-- **Is grouping feeds by name right?** Feeds with the same name apart from the risk label count as [one Caller](#callers-and-their-feeds). A feed that is renamed to a test name keeps its Caller and its exits, but no longer buys.
-- **Who should be asked about an exit for a contract the Caller never entered?** Proposed: [only accounts that hold the same ticker](#which-trade-it-means). Asking every holder of that Caller's trades gives more false alarms.
-- **Is the rule for [a buy that arrives late](#a-buy-that-arrives-late-proposal) right?** It is a proposal. Its timing was checked in a model, and the changes that came out of it are in.
-- **Is 90 days right for raw events, and what is deleted if permission ends?** Suggested: stop the worker, delete every `raw` payload, and keep our own trades and verdicts.
+- **Is grouping feeds by name right?** Feeds with the same name apart from the risk label count as [one Caller](#callers-and-their-feeds). If RelayDesk's own links between feeds can be used, they may replace this.
+- **What is deleted if permission ends?** Suggested: stop the worker, delete every `raw` payload, and keep our own trades and verdicts.
 
 **Known limits:**
 
