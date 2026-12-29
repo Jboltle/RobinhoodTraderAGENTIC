@@ -1,0 +1,81 @@
+# RelayDesk callout / signal intercept
+
+Goal: see **what RelayDesk sends to the browser** when community callouts arrive (REST + WebSocket). This is **not** raw Discord; it is RelayDesk’s normalized alerts after their server-side ingest.
+
+The scripts follow [`ACCESS-POLICY.md`](ACCESS-POLICY.md): read-only, and only the endpoints listed there.
+
+## Option A — `capture-api-endpoints.mjs` (REST sweep from terminal)
+
+```bash
+cd discord-test/relaydesk-capture
+npm install
+```
+
+Copy `.env.example` → `.env` and set one of these. Apps secrets do not feed these scripts.
+
+| Set | Good for |
+|-----|----------|
+| `RELAYDESK_BEARER` | About an hour, until the token expires |
+| `RELAYDESK_FIREBASE_API_KEY` and `RELAYDESK_FIREBASE_REFRESH_TOKEN` | Repeat runs: each run gets a new token when the bearer is missing or expired |
+
+There is no built-in API key. All three values come from your own signed-in session; `.env.example` says where to find them.
+
+```bash
+npm run capture     # one-shot JSON under out/
+npm test            # no network or RelayDesk account needed
+```
+
+For live capture, use the research listener, `listen-signals.mjs`, from [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27). This script no longer has `--listen`, because it followed `nextCursor` between polls and could miss new alerts. The listener also sends the WebSocket sign-in message. The sample below does not, so it may stay empty.
+
+Optional: `RELAYDESK_WS_URL` from HAR/`intercept.mjs` for a short WebSocket sample.
+
+## Option B — `intercept.mjs` (browser + WebSocket while you click)
+
+```bash
+cd discord-test/relaydesk-capture
+npm install
+node intercept.mjs
+```
+
+Sign in in the opened Chrome window, visit **Bots**, **Signals**, and **Activity**. When a callout hits (or you load history), press **Ctrl+C**. Inspect `out/relaydesk-capture-*.json`:
+
+- `websocket_in` — real-time `signalEvents` pushes (likely the fastest path)
+- `response` with `/api/activity`, `/api/bots`, `/api/trades`, `/api/signals/...`
+
+## Option C — Chrome DevTools (no install)
+
+1. Log in at [app.relaydesk.io](https://app.relaydesk.io).
+2. **DevTools → Network** → filter `api` or `WS`.
+3. Open **Bots** / **Signals**; watch for WebSocket frames and XHR/fetch.
+4. Right-click → **Save all as HAR with content** (do not share HAR publicly; it contains session tokens).
+5. `node parse-har.mjs <file.har> --out relaydesk-signals-summary.json` writes a summary to `out/`, whatever directory you run it from. Without `--out` it prints the summary instead.
+
+## Option D — `reverse-api-engineer` (client codegen)
+
+If `reverse-api-engineer` is installed and you use Chrome MCP with your existing login:
+
+```bash
+reverse-api-engineer agent -p "List every API and WebSocket message used on the bots and signals pages when callouts and activity load, including URLs, methods, and JSON field names for alerts." -u "https://app.relaydesk.io/bots" --json
+```
+
+## What to look for in the capture
+
+| Pattern | Meaning |
+|---------|---------|
+| `GET /api/bots` | Bot list + config |
+| `GET /api/activity` or `/api/activity/summary` | Inbox-style alert stream |
+| `GET /api/trades` | Fills tied to signals |
+| WebSocket + `signalEvents` | Live alert fan-out |
+| `/api/signals/{id}/history` | Per-signal alert history |
+
+## What is redacted
+
+`parse-har.mjs`, `intercept.mjs`, `capture-api-endpoints.mjs` and `poll-activity.mjs` remove tokens, API keys and email addresses from URLs, headers and bodies, and replace WebSocket sign-in messages whole. Message text, names, ids and account data stay, so **never commit a capture or summary**. A HAR file and the `browser-console-dump.js` output are not redacted at all.
+
+## Legal / ToS
+
+Use captures only for **your account** and your automation research. Re-streaming partner community signals or bypassing RelayDesk billing likely violates their terms.
+
+## Map to this repo
+
+RelayDesk alerts ≈ your trader’s `DiscordEnvelope` / `messages` rows after the Listener. Use captures to compare **field names and timing**.
