@@ -60,6 +60,10 @@ create table public.trades (
   -- by our records. NULL while the broker has not told us what filled, which
   -- must never be read as "nothing to sell".
   open_quantity numeric,
+  -- Buys only: the exit rules this purchase keeps, whatever the settings say
+  -- now. Null, the normal case, means the current settings. When set it is
+  -- complete, and a null inside it means off, not "look further".
+  exit_rules jsonb,
   -- When the user approved or rejected a pending trade.
   approved_at timestamptz,
   "timestamp" timestamptz not null default now(),
@@ -81,6 +85,12 @@ create table public.trades (
   constraint trades_account_client_order_key unique (account_id, client_order_id),
   constraint trades_copied_order_has_id
     check (ingest_event_id is null or kind <> 'sending' or client_order_id is not null),
+  constraint trades_exit_rules_on_buys_complete check (
+    exit_rules is null or coalesce(
+      action = 'buy' and jsonb_typeof(exit_rules) = 'object'
+        and exit_rules ?& array['exitMode', 'trimLevels', 'maxLossPct', 'maxLossUsd'],
+      false)
+  ),
   -- The last guard against buying at any price. The row is saved before the
   -- order is sent, so a refusal here means nothing is sent. A missing action
   -- counts as a buy.

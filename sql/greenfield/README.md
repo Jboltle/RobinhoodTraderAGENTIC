@@ -11,6 +11,7 @@ The starting schema for the new private repo, `callout-trader`. Nothing in this 
 | `20261229200200_ingest.sql` | `ingest_events`, `ingest_verdicts`, `ingest_status`, `ingest_gaps` |
 | `20261229200300_trades.sql` | `trades`, `exit_lots` |
 | `20261229200400_account_work.sql` | `account_work`, `missed_exit_notices` |
+| `20261229200500_settings.sql` | `caller_settings`, `settings_copies` |
 | `20261229200900_access.sql` | none; takes table rights from Supabase's API roles. Keep it last |
 
 Requires PostgreSQL 15 or later and no extensions. It works on plain Postgres and on Supabase.
@@ -68,7 +69,7 @@ returning 1;
 `account_work_one_claim_uidx` refuses a second claim in the same account. Look for an existing `trades` row before doing anything: if there is one, an earlier run already saved this decision.
 
 - **No `trades` row:** no order can exist. Run it from the start.
-- **`sending`:** the order may exist. Look it up at the broker by `client_order_id`, and never send it again. If the broker cannot settle it, set `needs_review_at` and tell the user. It keeps counting as a working order.
+- **`sending`:** the order may exist. Look it up at the broker by `client_order_id`, and never send it again. Only Max Loss may, with the same order id and never a larger quantity. If the broker cannot settle it, set `needs_review_at` and tell the user. It keeps counting as a working order.
 - **Anything else:** finished.
 
 To retry, clear the claim and set `next_attempt_at`. An exit sets the row of a buy it overtook to `cancelled`.
@@ -106,6 +107,22 @@ The database cannot enforce that entries are for followers only, because Followi
 - **Null means the fill is not known yet, never zero.** Before deciding there is nothing to sell, read every such purchase from the broker. If the broker cannot say, the row stays `waiting`. Stock fills must be recorded too; today's fill monitor skips them.
 - An expired contract still shows its quantity. Leave out purchases whose `expiration` has passed in New York.
 - When the broker holds less than our records say, because the user sold in the broker's app, record that sale as a `submitted`, filled sell with its own `system_key` and links. Otherwise the purchase stays open here.
+
+## Which rules apply
+
+Every rule belongs to an account. The exit choice, targets and Max Loss are looked up for each purchase: its own `trades.exit_rules`, then the account's `caller_settings` for that Caller, then `accounts`. `exit_rules` is complete, so when it is set nothing else is read. In `caller_settings` null means "use the account's", and off is `0`. Read all three in one statement, so that a copy made meanwhile is seen whole or not at all.
+
+**Max Loss in dollars** adds up the open purchases of one contract, from one Caller, under the same rules, in one account:
+
+```sql
+select caller_id, order_payload ->> 'symbol' as symbol, order_payload -> 'option' as contract, exit_rules,
+       array_agg(id order by id) as purchases, sum(open_quantity) as open
+  from trades
+ where account_id = $account and open_quantity > 0
+ group by 1, 2, 3, 4;
+```
+
+`accounts.settings_version` goes up with every change to a rule, `caller_settings` included, and not when a broker login is refreshed. "Copy settings" compares both accounts' versions with the ones the user saw, applies the ticked changes, fills `exit_rules` on the open purchases they would affect, and adds one `settings_copies` row, all in one transaction.
 
 ## Selling
 

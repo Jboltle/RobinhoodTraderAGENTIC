@@ -107,6 +107,12 @@ create table public.accounts (
     '[{"gainPct":25,"portionPct":25},{"gainPct":50,"portionPct":25},{"gainPct":75,"portionPct":25},{"gainPct":100,"portionPct":25}]'
     check (jsonb_typeof(trim_levels) = 'array'),
 
+  -- Goes up with every change to a rule of this account, caller_settings
+  -- included, so that a comparison made earlier can be refused as out of date.
+  -- updated_at cannot do that: a broker login refresh changes it too. Kept by
+  -- trigger.
+  settings_version integer not null default 1,
+
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
 
@@ -128,6 +134,32 @@ alter table public.users
 create trigger users_updated_at
   before update on public.users
   for each row execute function public.set_updated_at();
+
+-- A column added later counts as a rule unless it is listed here. Counting one
+-- too many only asks the user to compare again; missing one would let a copy
+-- overwrite a change nobody saw.
+create function public.accounts_bump_settings_version()
+  returns trigger
+  language plpgsql
+  set search_path = ''
+as $$
+declare
+  not_rules constant text[] := array[
+    'id', 'user_id', 'adapter', 'institution', 'external_account_id', 'label', 'is_paper',
+    'needs_reconnect', 'disconnected_at', 'credentials', 'adapter_data',
+    'settings_version', 'created_at', 'updated_at'];
+begin
+  if new.settings_version <> old.settings_version
+     or to_jsonb(new) - not_rules <> to_jsonb(old) - not_rules then
+    new.settings_version := old.settings_version + 1;
+  end if;
+  return new;
+end;
+$$;
+
+create trigger accounts_bump_settings_version
+  before update on public.accounts
+  for each row execute function public.accounts_bump_settings_version();
 
 create trigger accounts_updated_at
   before update on public.accounts

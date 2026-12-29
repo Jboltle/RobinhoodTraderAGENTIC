@@ -19,6 +19,9 @@ create table public.ingest_events (
   -- be judged 'failed', because its age is unknown.
   occurred_at timestamptz,
   captured_at timestamptz not null default now(),
+  -- What Activity is ordered by: an event with no time of its own is listed by
+  -- when we got it, not last, where nobody would see it.
+  listed_at timestamptz not null generated always as (coalesce(occurred_at, captured_at)) stored,
   -- Null when the payload named no Caller we could identify. Nobody can follow
   -- a null, so such an event never trades.
   caller_id uuid references public.callers (id),
@@ -34,11 +37,13 @@ create table public.ingest_events (
   constraint ingest_events_id_caller_key unique (id, caller_id)
 );
 
--- NULLS LAST: descending order would otherwise put events with no time first.
+-- For the worker, which resumes from the newest event RelayDesk dated.
 create index ingest_events_occurred_at_idx
   on public.ingest_events (occurred_at desc nulls last);
-create index ingest_events_caller_occurred_at_idx
-  on public.ingest_events (caller_id, occurred_at desc nulls last);
+-- Activity pages, for everyone and per Caller. The id settles equal times, so
+-- that paging never skips or repeats a row.
+create index ingest_events_listed_at_idx on public.ingest_events (listed_at, id);
+create index ingest_events_caller_listed_at_idx on public.ingest_events (caller_id, listed_at, id);
 -- The stale-ingest alert reads the newest capture once a minute. It cannot use
 -- occurred_at: an event with no readable time still proves ingest is alive.
 create index ingest_events_captured_at_idx

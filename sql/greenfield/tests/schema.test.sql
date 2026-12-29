@@ -130,8 +130,8 @@ select pg_temp.assert(
 insert into public.ingest_events (id, external_id, raw) values
   ('00000000-0000-0000-0000-0000000000e2', 'evt-2', '{"unknown":"shape"}');
 select pg_temp.assert(
-  (select array_agg(external_id order by occurred_at desc nulls last) = '{evt-1,evt-2}' from public.ingest_events),
-  'an event with no readable time or Caller is kept');
+  (select occurred_at is null and listed_at = captured_at from public.ingest_events where external_id = 'evt-2'),
+  'an event with no readable time or Caller is kept, and listed by when we got it');
 
 select pg_temp.assert_refused(
   $$insert into public.ingest_events (external_id, raw) values ('bad', '"text"')$$, 'ingest_events_raw_check');
@@ -449,6 +449,34 @@ select pg_temp.add_sale('83', '23', 'c1', 'sending', '{"quantity":0.300000000000
 select pg_temp.link('83', '81', 0.1), pg_temp.link('83', '82', 0.2);
 select pg_temp.check_now();
 
+-- Exit rules a purchase keeps ---------------------------------------------------
+
+select pg_temp.assert(
+  not exists (select from public.trades where exit_rules is not null), 'a purchase follows the current settings by default');
+select pg_temp.assert_refused(
+  $$update public.trades set exit_rules = '{"exitMode":"caller","trimLevels":[],"maxLossPct":null}' where id = pg_temp.id('d1')$$,
+  'trades_exit_rules_on_buys_complete');
+select pg_temp.assert_refused(
+  $$update public.trades set exit_rules = '{"exitMode":"caller","trimLevels":[],"maxLossPct":null,"maxLossUsd":null}'
+     where id = pg_temp.id('d4')$$,
+  'trades_exit_rules_on_buys_complete');
+
+-- README, "Max Loss in dollars": one contract, one Caller, one set of rules.
+select pg_temp.add_event(event, 'c1') from unnest(array['51', '52', '53']) event;
+select pg_temp.add_event('54', 'c2');
+select pg_temp.add_buy(trade, event, caller, jsonb_build_object(
+         'quantity', 1, 'filledQuantity', 1, 'status', 'filled', 'averageFillPrice', 2, 'symbol', 'NVDA',
+         'option', '{"optionType":"call","strike":150,"expiration":"2099-01-15"}'::jsonb))
+  from (values ('41', '51', 'c1'), ('42', '52', 'c1'), ('43', '53', 'c1'), ('44', '54', 'c2')) buys (trade, event, caller);
+update public.trades set exit_rules = '{"exitMode":"caller","trimLevels":[],"maxLossPct":20,"maxLossUsd":null}'
+ where id = pg_temp.id('43');
+select pg_temp.assert(
+  (select array_agg(purchases order by purchases) = array[1, 1, 2]
+     from (select count(*)::int as purchases from public.trades
+            where account_id = pg_temp.id('b1') and open_quantity > 0 and order_payload ->> 'symbol' = 'NVDA'
+            group by caller_id, order_payload ->> 'symbol', order_payload -> 'option', exit_rules) grouped),
+  'dollar Max Loss can add up one Caller''s purchases of a contract under the same rules');
+
 -- Max Loss --------------------------------------------------------------------
 -- d1 has 2 of 3 left. Nothing refuses the sale's record; it is counted after.
 
@@ -535,6 +563,53 @@ select pg_temp.assert(
   (select count(*) = 2 from public.missed_exit_notices where closed_at is not null and latest_event_id is null),
   'a closed notice lets its old event be deleted');
 
+-- Settings per account --------------------------------------------------------
+
+create function pg_temp.version(account text) returns integer
+  language sql as $$ select settings_version from public.accounts where id = pg_temp.id(account) $$;
+select pg_temp.assert(pg_temp.version('b4') = 1 and pg_temp.version('b5') = 1, 'settings start at version 1');
+update public.accounts
+   set credentials = 'refreshed', adapter_data = '{"a":1}', needs_reconnect = true, disconnected_at = now(), label = 'New name'
+ where id = pg_temp.id('b4');
+select pg_temp.assert(pg_temp.version('b4') = 1, 'a login refresh does not change the version');
+update public.accounts set followed_caller_ids = array[pg_temp.id('c1')] where id = pg_temp.id('b4');
+select pg_temp.assert(pg_temp.version('b4') = 2, 'Following is a setting');
+update public.accounts set slippage_pct = 3, max_loss_pct = 20 where id = pg_temp.id('b4');
+select pg_temp.assert(pg_temp.version('b4') = 3, 'one save is one version');
+update public.accounts set settings_version = 1 where id = pg_temp.id('b4');
+select pg_temp.assert(pg_temp.version('b4') = 4, 'a version never goes back');
+insert into public.caller_settings (account_id, caller_id) values (pg_temp.id('b4'), pg_temp.id('c1'));
+update public.caller_settings set max_loss_pct = 0 where account_id = pg_temp.id('b4');
+select pg_temp.assert(
+  (select num_nonnulls(options_small_pct, options_medium_pct, options_full_pct, options_lotto_pct, max_single_contract_pct,
+                       exit_mode, trim_levels, max_loss_usd, cooldown_seconds, allow_lotto_trades) = 0
+     from public.caller_settings),
+  'a Caller''s settings are inherited until set');
+delete from public.caller_settings where account_id = pg_temp.id('b4');
+select pg_temp.assert(pg_temp.version('b4') = 7, 'adding, changing and removing a Caller''s settings each count');
+select pg_temp.assert(pg_temp.version('b5') = 1, 'another account of the same login is untouched');
+insert into public.caller_settings (account_id, caller_id, exit_mode) values (pg_temp.id('b4'), pg_temp.id('c1'), 'ladder');
+select pg_temp.assert_refused(
+  $$insert into public.caller_settings (account_id, caller_id) values (pg_temp.id('b4'), pg_temp.id('c1'))$$,
+  'caller_settings_pkey');
+select pg_temp.assert_refused(
+  $$update public.caller_settings set max_loss_usd = 'NaN'$$, 'caller_settings_max_loss_usd_check');
+
+insert into public.settings_copies (user_id, source_account_id, destination_account_id, source_version, destination_version, changes)
+  values (pg_temp.id('a1'), pg_temp.id('b4'), pg_temp.id('b5'), 8, 1, '[{"key":"maxLoss","from":null,"to":20}]');
+select pg_temp.assert_refused(
+  $$insert into public.settings_copies (user_id, source_account_id, destination_account_id, source_version, destination_version, changes)
+    values (pg_temp.id('a1'), pg_temp.id('b4'), pg_temp.id('b3'), 1, 1, '[]')$$,
+  'settings_copies_destination_owner_fkey');
+select pg_temp.assert_refused(
+  $$insert into public.settings_copies (user_id, source_account_id, destination_account_id, source_version, destination_version, changes)
+    values (pg_temp.id('a1'), pg_temp.id('b3'), pg_temp.id('b4'), 1, 1, '[]')$$,
+  'settings_copies_source_owner_fkey');
+select pg_temp.assert_refused(
+  $$insert into public.settings_copies (user_id, source_account_id, destination_account_id, source_version, destination_version, changes)
+    values (pg_temp.id('a1'), pg_temp.id('b4'), pg_temp.id('b4'), 1, 1, '[]')$$,
+  'settings_copies_two_accounts');
+
 -- Deletes ---------------------------------------------------------------------
 
 select pg_temp.assert_refused(
@@ -558,6 +633,9 @@ set constraints all deferred;
 -- Access ----------------------------------------------------------------------
 
 -- Granted everything, as a hosted Supabase project does by default.
+select pg_temp.assert(
+  not exists (select from pg_class where relnamespace = 'public'::regnamespace and relkind = 'r' and not relrowsecurity),
+  'every table has RLS on');
 create role greenfield_test_reader;
 grant usage on schema public to greenfield_test_reader;
 grant select on all tables in schema public to greenfield_test_reader;
@@ -569,7 +647,8 @@ select pg_temp.assert(
   and not exists (select from public.ingest_verdicts) and not exists (select from public.trades)
   and not exists (select from public.exit_lots) and not exists (select from public.account_work)
   and not exists (select from public.missed_exit_notices) and not exists (select from public.ingest_status)
-  and not exists (select from public.ingest_gaps),
+  and not exists (select from public.ingest_gaps) and not exists (select from public.caller_settings)
+  and not exists (select from public.settings_copies),
   'a role that is not the owner reads no rows');
 reset role;
 
