@@ -62,7 +62,7 @@ _Avoid_ in the ingest path: Listener, Message, Jester/Jev, LLM parse.
 - **Only the activity feed stores events.** The worker ([#31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31)) reads `GET /api/activity` every 30 seconds. A WebSocket signal makes it read at once, never more than once per 5 seconds. Because a frame is never stored, its id does not need to match the feed's. RelayDesk does not push to our URL: its webhooks are inbound to RelayDesk only.
 - **Idempotency is the activity item's `id`**, stored as `external_id` and inserted with `ON CONFLICT DO NOTHING`. If RelayDesk turns out to reuse an id for an entry and its exits, the worker must build a compound id, or the exits are lost as duplicates.
 - **After an outage the worker reads back to the last event it stored.** The very first run reads back 24 hours. Events are stored oldest first, once the whole stretch has been read. #31 does this as of `9b50c27`. New events wait until the catch-up is done, which can take ten minutes after a long outage, so entries posted meanwhile can be `missed` and exits can end up waiting for approval.
-- **A gap the worker cannot close is stored and alerted.** That happens at 300 pages, at 20,000 events, or when RelayDesk's history ends too soon. #31 only logs `INGEST GAP` today. The worker must save a gap row with the start, the end and the reason (`limit_reached` or `history_ended`), and save it *before* the events that came after the gap. Otherwise a crash in between would hide the gap from the next start. The row alerts the operator until it is acknowledged, and opens a notice on every account that copies exits and holds a copied position: calls in that period were not seen.
+- **A gap the worker cannot close is stored and alerted.** That happens at 300 pages, at 20,000 events, or when RelayDesk's history ends too soon. #31 only logs `INGEST GAP` today. The worker must save a gap row with the start, the end and the reason (`limit_reached` or `history_ended`), and save it *before* the events that came after the gap. Otherwise a crash in between would hide the gap from the next start. The row alerts the operator until it is acknowledged, and opens a notice on every account with an open purchase that copies exits: calls in that period were not seen.
 - **The worker wakes the trader** with `pg_notify` on `ingest_events_captured`, in the same transaction as the rows. The notification carries nothing. The rows are the queue, and the trader also polls, so a lost notification only costs time.
 - **Auth is a token refresh loop** ([#20](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/20)). `RELAYDESK_FIREBASE_REFRESH_TOKEN` lives in Railway secrets; no email or password is stored anywhere. If the login is refused for good, the worker stays up, stops reading and reports unhealthy until it gets a new token.
 - **RelayDesk's URLs, sign-in and field names stay inside the worker and the mapper**, so a change to its API touches one place. The UI never talks to RelayDesk; it reads our Postgres through our API and SSE. Layout and components belong to spec 0003 ([#22](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/22)).
@@ -85,6 +85,8 @@ These are not in #23 yet:
 - **Ingest gaps**: start, end, reason, and when the operator acknowledged it.
 - **Notices**: at most one open per account and Caller, as in spec 0003.
 - **A state for "saved, broker's answer unknown"** on `trades`, called `sending` here. Today such a row reads as submitted.
+- **Our own order id** on `trades` (`client_order_id`), unique per account, and the time of the first send (`sent_at`).
+- **Saved exit rules** (`trades.exit_rules`), **`settings_copies`** and `settings_version` on `accounts`, all defined in spec 0003. See [Which exit rules apply](#which-exit-rules-apply).
 - **`buy_unpriced_callouts` and `slippage_pct`** on `accounts`, and the checks that keep an unbounded buy out of the database. See [Entries with no price](#entries-with-no-price).
 
 **Retention (proposed).** `raw` holds Callers' own words. Keep it 90 days for events that no trade or open notice refers to, then delete those events. Events behind a trade stay, but clearing their `raw`, as when permission ends, needs that column to accept null. List queries never select `raw`.
@@ -100,7 +102,8 @@ The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), 
 | Commentary that names no symbol or contract | `not_callout` | |
 | Any other non-entry, including anything that looks like an exit | `failed` | `unsupported_event` |
 | Entry not labelled the way observed entries are | `failed` | `unrecognized_entry` |
-| Entry with a missing, malformed or contradictory field, or an expired contract | `failed` | `invalid_alert` |
+| Entry that names a symbol but no option contract: stock, or an incomplete option | `failed` | `missing_contract`; #21 returns `invalid_alert` today |
+| Entry with any other missing, malformed or contradictory field, or an expired contract | `failed` | `invalid_alert` |
 | **Entry that states no price** | `callout`, marked `unpriced`; [`failed` until the trader supports it](#entries-with-no-price) | none; `missing_price` while `failed` |
 | Any other entry | `callout`, a limit buy at the stated price | |
 
@@ -111,9 +114,20 @@ The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), 
 - **Judging makes no broker calls.** Today's price check runs before any account starts and can hold up every later callout. It moves into each account's own work.
 - **Exits are not mapped yet**, because none has been observed. The rules below apply to exits as soon as they are, and to possible exits already.
 
+### If a stock alert arrives
+
+**"RelayDesk sends options only" is an assumption.** The capture analysis has not confirmed it. A stock alert must be safe either way:
+
+- **A stock entry is never bought.** It is `failed` with `missing_contract`. The code alerts the operator, because it may mean the assumption is wrong.
+- **A stock exit sells nothing by itself.** It is `failed` like any exit we can't map, and opens a "check if this was an exit" notice on accounts holding a purchase from that Caller that copies exits.
+- **An exit that names a ticker but no contract never sells options on that ticker.** Today such an exit is matched to one of the Caller's recent option entries. That is not carried over.
+- **Planning refuses any RelayDesk callout that is not an option**, so a later mapper change can't start trading stock by accident.
+
+Supporting stock callouts would be a new decision for the owner.
+
 ### Who trades
 
-| Broker account | Buy | Trim or Sell, account copies exits | Trim or Sell, account uses own exits |
+| Broker account | Buy | Trim or Sell, for purchases that copy exits | Trim or Sell, for purchases that use own exits |
 | --- | --- | --- | --- |
 | Follows the Caller | risk checks, then buy | sell from that Caller's purchases | nothing sold; recorded as `own_targets` |
 | Unfollowed, still holds a purchase from them | nothing | **sell from that Caller's purchases** | nothing |
@@ -124,7 +138,36 @@ The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), 
 - **Following defaults to nobody and is always an explicit list.** "Everyone, including future Callers" is gone.
 - **Each row of this table is decided per broker account.** Two accounts under one login are two accounts here: each has its own follows, purchases, daily limits and notices, and a purchase on one never sells on the other.
 - Max Loss and own targets keep running after an unfollow.
-- **Copying settings between brokers** is a button in spec 0003. It changes the target account's settings and nothing else: no purchase, waiting sale or work row moves.
+- Whether exits are copied is a property of each purchase, not of the account. See the next section.
+
+### Which exit rules apply
+
+The exit choice, the targets and Max Loss are looked up **for each purchase**, in this order:
+
+1. the purchase's own `trades.exit_rules`, if set;
+2. the Caller's `caller_settings`;
+3. the broker account's settings in `accounts`.
+
+- **`exit_rules` is a complete set.** It holds `exitMode`, `trimLevels`, `maxLossPct` and `maxLossUsd`. When it is set, all four come from it, and an empty Max Loss in it means off, not "look further". It is empty unless a settings copy filled it.
+- **This applies everywhere**: exits on time, late exits, notices, own targets and Max Loss. An account can hold two purchases from one Caller where only one copies exits. A Trim or Sell then closes only that one, and a notice needs at least one such purchase.
+- **An exit is planned for every account holding a purchase from the Caller.** The rules are looked up when the account's work runs. Notices are the exception: they are decided when the event is planned.
+- **The purchases, `accounts` and `caller_settings` are read in one database snapshot**, by the account's work and by the own-target and Max Loss checks. A settings copy is then seen whole or not at all. Reading them separately could pair the new Max Loss with a purchase read before its old rules were saved, and sell it at once.
+- **Max Loss works per purchase.** Each one is judged by its own rules and its own fill price, and only its contracts are sold. Contracts with no recorded purchase use the account's Max Loss. If the broker holds fewer than our purchases add up to, the newest purchases count as the ones still held, as own targets do today.
+- **If the rules can't be read, Max Loss uses the last complete set it read.** With none, it does not fall back to the account's settings for a purchase that may have its own. It alerts and tries again at the next check.
+
+**"Copy settings" between brokers** is specified in spec 0003 (#22, read at `b6a5249`). In one transaction it writes:
+
+- the ticked settings, on the destination's `accounts` row and in its `caller_settings`;
+- `exit_rules` on each open buy there that the change would affect, holding the rules that applied until then, so the copy can't sell it at once. This includes buys that are waiting, sending or not filled, and leaves rules saved by an earlier copy alone;
+- one `settings_copies` row.
+
+It moves no purchase, waiting sale, work row or notice. It locks the destination's `accounts` row with `for update` first, so a buy saved at the same moment is either seen by the copy or made after it. A buy with no `trades` row yet counts as made after the copy.
+
+Saved rules must not leave a position less protected than its owner thinks (decided on 2026-12-29):
+
+- **A later edit offers to reach them.** Saved rules win over anything changed in Settings afterwards. So when an edit changes the exit choice, targets or Max Loss, it names the positions keeping earlier rules and offers to apply the edit to them too.
+- **A position without Max Loss is named.** If the destination had it off, the copied Max Loss does not cover positions already open there. The copy review lists them.
+- **The live check looks at purchases, not only at the account.** Wherever a live account must have Max Loss, each of its open purchases must have it too, by the rules that apply to that purchase.
 
 ### Entry size
 
@@ -180,8 +223,8 @@ Both settings belong to the broker account, and their names come from [#34](http
 Each connected broker account gets its own row, including two under one login. Today one event waits for every account before the next event starts, and a crash part-way through leaves the remaining accounts with no trade and no record. The order is also sent before it is recorded, so the unique key on `trades` prevents a second *record*, not a second *order*. This replaces that.
 
 1. **Judge and plan in one transaction.** Write the verdict, one work row for each broker account in the table above, and the event's `processed_at`. If any part fails, none of it is saved and the event is judged again. An event is therefore either untouched or fully planned. Accounts whose broker is disconnected or needs a new login still get a row for an exit, because they may still hold the position.
-2. **Run accounts independently.** Each account works through its own rows in event order, one at a time. Different accounts run at the same time, up to a limit per broker, and each broker has its own limit, so a Robinhood outage cannot use up Alpaca's places. Two accounts under one login are independent like any others. No event waits for another event's accounts. An exit that arrives while its buy is still waiting to be sent cancels that buy. Following is read when the event is planned; every other setting is read when the account's row runs.
-3. **Record, then send.** Generate the order's id, and commit the `trades` row as `sending`, with its `exit_lots` and that id, **before** calling the broker. Afterwards update the row with the broker's answer. If the commit fails, nothing is sent. Max Loss is the one exception; see [Selling without selling twice](#selling-without-selling-twice).
+2. **Run accounts independently.** Each account works through its own rows in event order, one at a time. Different accounts run at the same time, up to a limit per broker, and each broker has its own limit, so a Robinhood outage cannot use up Alpaca's places. Two accounts under one login are independent like any others. No event waits for another event's accounts. An exit that arrives while its buy is still waiting to be sent cancels that buy. Following is read when the event is planned. Every other setting is read when the account's row runs, [all in one snapshot](#which-exit-rules-apply).
+3. **Record, then send.** Generate the order's id, and commit the `trades` row as `sending`, with its `exit_lots` and that id, **before** calling the broker. Afterwards update the row with the broker's answer. If the commit fails, nothing is sent. Max Loss is the one exception; see [Max Loss](#max-loss).
 4. **Claim with an expiry.** A work row is claimed atomically. A claim whose process died expires, and any trader instance can pick the row up.
 
 What happens after a crash or an error depends on how far the row got:
@@ -189,14 +232,15 @@ What happens after a crash or an error depends on how far the row got:
 | State | Meaning | On restart or error |
 | --- | --- | --- |
 | Waiting, or claimed with nothing recorded | No order can exist | Run it again from the start |
-| Order recorded, broker's answer unknown | The order **may** exist | Never send it again. Look it up at the broker by our order id and record what is found. If the broker shows it never arrived, a buy is recorded as not sent and an exit becomes a waiting sale, as if it were [late](#when-it-is-more-than-two-minutes-old). If the broker can't settle it, mark it **needs review** and tell the user. |
+| Order recorded, broker's answer unknown | The order **may** exist | Never send it again, except as [Max Loss](#never-selling-twice) does. Look it up at the broker and record what is found. "Not found" counts only after two good reads, both at least 30 seconds after sending, because an order can take time to show up. If it then never arrived, a buy is recorded as not sent and an exit becomes a waiting sale, as if it were [late](#when-it-is-more-than-two-minutes-old). If the broker can't settle it, mark it **needs review** and tell the user. |
 | Broker refused, or a risk check rejected it | Final | Record the reason; no retry |
 | Broker unreachable before sending (a session or connection failure, not a missing quote) | No order can exist | Retry with backoff until the event is two minutes old, then follow the late rules |
 | Submitted, missed, rejected or nothing to do | Final | Nothing |
 
 - **A timeout while sending counts as "answer unknown", not as a failure.** A crash between recording and sending can therefore lose one order, which the user is told about. That is the price of never sending two.
 - **An order with an unknown answer counts as working** until it is settled. Today's code reads a trade without a broker order id as never sent; that has to change.
-- **The adapters need work first.** Alpaca orders carry no id of ours, and Alpaca requests have no timeout. Robinhood orders carry a random id that is created inside the call and lost with the process. Both must accept a stored id, and each needs a tested way to look an order up by it.
+- **The adapters need work first.** Both must accept a stored order id, and neither does today. Alpaca orders carry no id of ours. Robinhood orders carry a random one that is created inside the call and lost with the process. Alpaca can look an order up by our id. Robinhood's adapter can't, so there the order is matched by contract, side, quantity and time. If more than one order fits, it goes to review. [Broker behavior](#broker-behavior) has the details.
+- **"This id was already used" means the order arrived.** Robinhood's adapter retries by itself with the same id, then reports the refusal as a failure. In October that recorded 12 filled orders as failed.
 - **An exit that follows a buy with an unknown answer goes to review with it**, because we cannot say what there is to sell.
 - **Every broker call has a timeout**, so a hung broker blocks its own account only, and only briefly.
 
@@ -209,8 +253,8 @@ A copied exit sells what is still open of that Caller's purchases, and "open" st
 | The purchase, as the broker reports it | The exit |
 | --- | --- |
 | Filled | Record the fill, then sell |
-| Partly filled, rest still working | Cancel the rest, read it again, then sell what filled |
-| Working, nothing filled | Cancel it, then read it again: it may have filled meanwhile. If so, sell; if not, there is nothing to sell. |
+| Partly filled, rest still working | [Cancel the rest](#when-the-buy-has-to-be-cancelled), then sell what filled |
+| Working, nothing filled | [Cancel it](#when-the-buy-has-to-be-cancelled). If it filled meanwhile, sell; if not, there is nothing to sell. |
 | Ended with nothing filled | Nothing to sell, and the row says so |
 | Broker can't be reached | The row stays open and retries. After two minutes it becomes a waiting sale. |
 | Order's outcome unknown | Needs review, together with the exit |
@@ -218,7 +262,23 @@ A copied exit sells what is still open of that Caller's purchases, and "open" st
 
 - The exit's row is final only when every purchase it depends on is settled. An exit is never marked done because a fill was late.
 - Alpaca reports stock orders, so its stock fills are recorded from now on, and its exits sell without asking.
-- Robinhood stock waits for the user because we cannot tell shares this Caller's callout bought from shares the user already had. RelayDesk callouts are options only, so no copied stock purchase exists yet; this row makes sure one can't be missed.
+- Robinhood stock waits for the user because we cannot tell shares this Caller's callout bought from shares the user already had. [No stock entry is bought](#if-a-stock-alert-arrives), so no copied stock purchase should exist. This row covers one that does.
+
+#### When the buy has to be cancelled
+
+**A cancel is only a request.** A broker can accept it and still fill the order. So the result is always read from the order, never taken from the answer to the cancel. The exit waits up to 10 seconds for the buy to end:
+
+| The buy | The exit |
+| --- | --- |
+| Ended: filled, cancelled, expired or rejected | Sells what filled, including anything that filled during the cancel |
+| Still working after 10 seconds, because the cancel was refused, timed out or is still pending | Sells what has filled so far, and keeps cancelling |
+| Fills more after that first sale | One more sale once the buy has ended, for the same share of the new contracts. It goes out by itself while the exit is under two minutes old, and waits for approval after that. |
+| Still working at two minutes | The user is told the order could not be cancelled. The exit stays open until the buy ends, and anything that fills becomes a waiting sale. |
+| Filled quantity can't be read | No sale on a guess. It retries, then becomes a waiting sale at two minutes. |
+
+- Sending a cancel again is safe: it can't buy or sell anything.
+- The second sale has no event of its own, because an event gets one trade per account. Its `system_key` is `exit-rest:<event id>:<purchase id>`, so it can't be created twice.
+- A broker may refuse to sell while our own buy of that contract is still working. The sale is then tried again when the buy ends.
 
 ### Selling without selling twice
 
@@ -228,12 +288,67 @@ A copied exit, an own target, an approved sale and Max Loss can all reach for th
 - **What counts as sold**: every saved sale that is sending, working or filled, *including one with no broker order id yet*. Leaving those out is what lets two sales take the same contracts. A cancelled or failed sale counts only what it filled. A sale waiting for approval reserves nothing, and is sized again when approved.
 - **The database checks it too.** At commit, the live sales linked to a purchase may not exceed what it filled. The check counts Max Loss sales but never refuses one. A purchase whose fill can't be read is checked against its ordered quantity.
 
+### Max Loss
+
 **Nothing may block Max Loss.** It protects the account, so bookkeeping comes second:
 
 1. It does not wait in the account's queue behind other work.
-2. It cancels the account's own unfilled sales of that contract, reads the position again, and sells what the broker says is left. If the cancel or our own records fail, it goes on with the broker's position.
-3. It tries to save its record first, waiting only briefly for a lock. If that fails, it saves without the purchase links. **If that fails too, it sells anyway**, logs an error, alerts the operator and saves the record as soon as it can.
-4. Before each sale, including after a restart, it reads the position and open orders from the broker, so a sale we failed to record is not sent again. A Max Loss sale with an unknown answer is looked up the same way. If the position is still there and no sale is working, it sells again.
+2. It cancels the account's own unfilled sales of that purchase, and waits **at most 5 seconds** for them to end.
+3. It then sells what is free, whatever became of the cancels.
+4. It tries to save its record first, waiting only briefly for a lock. If that fails, it saves without the purchase links. **If that fails too, it sells anyway**, logs an error, alerts the operator and saves the record as soon as it can.
+
+**What is free** is the smaller of two numbers, both from the broker: what is still open of the purchase, and the account's position less everything its working sales could still sell. Open orders are read before the position. A fill between the two reads can then only make it sell too few, and the next check sells the rest.
+
+| The sale being cancelled | Max Loss |
+| --- | --- |
+| Ended | Its unsold contracts are free and are sold now |
+| Filled during the cancel | Those contracts are gone. It sells the rest. |
+| Refused, timed out or can't be read | Its unsold contracts count as taken. Everything else is sold now. The cancel is repeated at every check, 15 seconds apart, and the rest is sold once it is free. The user and the operator are alerted. |
+
+- Selling the taken contracts anyway would be refused, or would sell contracts the account does not have.
+- If the open orders can't be read, every sale our records show as working counts as taken in full.
+- If the position can't be read, nothing is sold, because the safe quantity is unknown. It alerts and tries again at every check.
+
+#### Never selling twice
+
+An order that timed out may exist at the broker before it can be seen there. So "the position is still open and no sale is working" does not prove that the first sale never arrived.
+
+1. **Each sale has one id, which can be worked out again without our database.** Its `system_key` is `max-loss:<purchase id>:<trading day in New York>:<number>`, with the contract in place of the purchase id when there is no recorded purchase. The order id is a UUID v5 made from the account id and that key. Numbers start at 1 each day. Max Loss orders are day orders, so none lasts into the next day.
+2. **After an unknown answer, a retry uses the same id.** It never sells more than the first attempt, and is cut to what is free now. If nothing is held any more, there is no retry.
+3. **"Already used" means the first order arrived.** Max Loss follows that order and does not send another.
+4. **The next number is used only when the broker shows the last order ended** with contracts still held, or clearly refused the first attempt. A retry refused for any other reason proves nothing, because the first order may be what holds the contracts.
+5. **Every sale is marked as closing a position**, so that the broker refuses it instead of opening a short one. Robinhood's adapter does this for options. Alpaca's has to start sending `position_intent: sell_to_close`.
+
+How soon the retry goes out depends on the broker:
+
+| The broker | After an unknown answer |
+| --- | --- |
+| Is proven to refuse a used id | Look the order up once, then retry at once |
+| Is not proven to | Wait 30 seconds. Retry only after two good reads, at least 10 seconds apart, show no such order and an unchanged position. |
+| Is not proven to, and can't list its orders | No automatic retry. The user and the operator are alerted at once. That kind of asset [can't trade live](#go-live-gate) at that broker. |
+
+**Every broker counts as "not proven" until its [test](#broker-tests-before-live-orders) passes.** Either way Max Loss still gets out if the first order never arrived. Without proof, one risk remains: an order that shows up after more than 30 seconds could still sell a second time. Marking the sale as closing should keep that within what the account holds, but it could take contracts from another purchase.
+
+**If the record could not be saved**, the same rules hold:
+
+- While the process runs, it keeps the key in memory. After a restart it works out the same key and id again, starting at number 1. "Already used" then shows that a sale went out, and it follows rule 4 from there.
+- With a broker not proven to refuse a used id, the first Max Loss sale of a contract after a restart also waits for the 30-second check.
+- `system_key` is unique per account, so saving late can't create a second record.
+- Until it is saved, other sales still can't oversell, because they too are capped by the broker's position less its working sales.
+
+#### Broker behavior
+
+Read from the adapters in this repo and the brokers' public docs on 2026-12-29:
+
+| | Robinhood options | Robinhood stock | Alpaca options and stock |
+| --- | --- | --- | --- |
+| Our order id | `ref_id`, sent but random | The same | `client_order_id`, up to 128 characters, not sent today |
+| Refuses a used id | **Seen in production**: `409 Reference ID must be unique` on 17 orders on Oct 12 and 13, when the adapter retried by itself. Not known for older ids. | Not known | [Documented](https://alpaca.markets/learn/how-to-fix-common-trading-api-errors-at-alpaca): `422 client_order_id must be unique`. The guide speaks of active orders, so not known after a fill. |
+| Finding an order by our id | Not in the adapter | No list of stock orders at all | [`GET /v2/orders:by_client_order_id`](https://docs.alpaca.markets/us/reference/getorderbyclientorderid) |
+| Cancelling | Yes, but it refused every cancel of a stop order in production | The adapter only has the options cancel | [Yes](https://docs.alpaca.markets/us/reference/deleteorderbyorderid-1): `204` means requested, `422` no longer possible |
+
+- Alpaca [advises](https://docs.alpaca.markets/docs/working-with-orders) not to resend a timed-out order until its support has confirmed what happened. Only Max Loss departs from that, always with the same id.
+- Alpaca's error code `40010001` covers other mistakes too. The adapter must recognize the message, not only the code.
 
 ### When it is more than two minutes old
 
@@ -242,11 +357,11 @@ Age is checked when the event is judged and again just before sending, so time s
 | Late event | What happens |
 | --- | --- |
 | Buy | `missed`. Never bought. |
-| Trim or Sell, account copies exits and holds a purchase from that Caller, or its fill can't be confirmed | The event stays a `callout`. The sale is sized from that Caller's purchases and **waits for the user's approval, whatever their execution mode**, with the Caller, the contract and how late it is. |
+| Trim or Sell, and the account holds a purchase from that Caller that copies exits, or whose fill can't be confirmed | The event stays a `callout`. The sale is sized from those purchases and **waits for the user's approval, whatever their execution mode**, with the Caller, the contract and how late it is. |
 | The same, but the broker is disconnected or needs a new login | The same waiting sale. It says the broker must be reconnected first. |
-| The same, account uses own exits | Nothing sold, the same as for an exit on time |
+| Trim or Sell, and every purchase held from that Caller uses own exits | Nothing sold, the same as for an exit on time |
 | Trim or Sell, account holds nothing from that Caller | Nothing |
-| Possible exit we could not map (`management_message`, `unsupported_event`), on time or late, account copies exits and holds a purchase from that Caller | A notice: "check if this was an exit". One open notice per account and Caller, updated by later messages, because most of these will be ordinary updates. |
+| Possible exit we could not map (`management_message`, `unsupported_event`), on time or late, and the account holds a purchase from that Caller that copies exits | A notice: "check if this was an exit". One open notice per account and Caller, updated by later messages, because most of these will be ordinary updates. |
 
 - **A late exit is never sold automatically.** After an outage it can be hours old, and the price it was called at is gone. The user decides.
 - **Approving reads the position and the price again.** The quantity is cut to what is still open and held, and the late exit's old limit price is not reused.
@@ -268,7 +383,9 @@ The first two checks are in [#30](https://github.com/Jboltle/RobinhoodTraderAGEN
 - **This repo gets none of it**: no RelayDesk ingest, no per-account work and no crash fixes. The faults described under [One work item per account](#one-work-item-per-account) stay in its trader.
 - **The fixes land before the first live order.** The copied trader brings the same faults with it.
 - **The database starts empty**, with #23's files as its first migrations. No users, trades, Callers or Following lists are carried over. Users sign in, connect their broker and choose Callers again.
-- **Not copied**: the Listener, `messages`, this repo's migrations, and ADR 0001 and 0002. Jev and the LLM parser come with the first copy, because the trader imports them, and are deleted before the worker is added.
+- **Not copied**: the Listener, `messages` and this repo's migrations.
+- **ADR-0001 and ADR-0002 are copied**, as #24's tested copy list has them. They record the design the copied trader comes from. For RelayDesk ingest, #17 applies.
+- **Jev and the LLM parser** come with the first copy, because the trader imports them, and are deleted before the worker is added.
 - **RelayDesk code** (sign-in, worker and mapper) lives in `server/src/relaydesk/`.
 - **One trader per broker account.** The new trader has no record of what this repo bought, so it cannot copy an exit or run own targets for it. Max Loss is different: it reads positions from the broker, so two traders on one account could both sell the same position. An account goes live in `callout-trader` only after its positions from this repo are closed and this repo has stopped trading it.
 
@@ -280,12 +397,30 @@ This gate blocks **live orders**, not code. #25 tracks the evidence; each row ne
 | --- | --- | --- |
 | Coverage | Every entry visible in RelayDesk reaches us within two minutes | No-go: there is no second source |
 | Entries | Each one maps fully or is refused with a reason. Any size in the alert is ignored. | Those callouts are skipped |
+| Options only | Every entry names an option contract | Stock entries stay refused. The owner decides whether to support them. |
 | Averages | An Average can be told apart from a new entry | Owner decides; see Open questions |
 | Exits | Trims and Sells arrive in a form we can map | Own exits only: `exitMode: 'ladder'` **and** Max Loss on every account. The ladder alone never closes a loser. This changes the product, so the owner decides. |
 | Stability | One permanent id per event, and entries don't change after they appear | Build a compound id; decide how to treat edits |
 | Caller identity | One RelayDesk signal is one Caller | Map signals to Callers by hand |
 | Auth and rate limits | A full session with unattended refresh and no `429` | Not suitable for 24/5 |
 | Permission | Covers automatic trading, other users' accounts and the community's callouts | No-go for whatever it does not cover |
+| Broker | The tests below pass for that broker and kind of asset | See below |
+
+#### Broker tests before live orders
+
+These could not be confirmed from code or docs. Alpaca's run on a paper account. **Robinhood has no paper account here**, so its tests need real orders of one cheap contract and the owner's approval first.
+
+| Test | Alpaca paper | Robinhood live | If it fails |
+| --- | --- | --- | --- |
+| Send a used id again: while the order works, after it filled, was cancelled and was refused, an hour later, and with a smaller quantity | Options, stock | Options, stock | The broker stays "not proven": Max Loss waits 30 seconds before a retry. With no list of orders either, that asset can't trade live. |
+| Cut the connection during a send, then time how long the order takes to show up | Options, stock | Options | Raise the 30 seconds above the longest time seen |
+| Time how long the position takes to change after a fill | Options, stock | Options, stock | The same |
+| Sell more than the account holds, and more than is free while another sale works, marked as closing | Options, stock | Options, stock | No-go for that asset: nothing at the broker would stop a second sale |
+| Cancel an order that is working, partly filled, and filling at that moment. Read it until it ends. | Options, stock | Options | No-go if an order can be neither cancelled nor read |
+| Sell while our own buy of the same contract is working | Options | Options | None: the sale waits for the buy to end |
+| Look for our `ref_id` in the order list | Not needed | Options | Keep matching by contract, side, quantity and time |
+
+Alpaca's live service can differ from paper, so its first live order repeats the first test.
 
 ## Testing Decisions
 
@@ -293,16 +428,19 @@ This gate blocks **live orders**, not code. #25 tracks the evidence; each row ne
 - **Captures are never committed, in whole or in part, sanitized or not.** Captures hold paid-room content, and the rule applies in the new repo even though it is private. Fixtures use invented values in shapes that were actually observed. A shape nobody has observed, such as an exit, gets no fixture file; a test that needs one builds it inline and says it is a guess.
 - **Mapper seam**: one test per row of the judging table. A priced entry gives the expected limit buy; an entry with a null or absent price gives a `callout` marked `unpriced` (`missing_price` until the switch), and an unreadable one gives `invalid_alert`; unknown extra fields are tolerated.
 - **Ingest seam**: the same item read twice gives one event. A WebSocket signal causes a read and stores nothing itself. After an outage longer than 24 hours, either every event since the last one stored is read, or a gap row is saved, the operator is alerted and holders get a notice. A crash between the gap and the events after it loses neither. An alert that is hours old but new to us is never bought.
+- **Stock alerts**: a stock entry is `failed` with `missing_contract`, alerts the operator and buys nothing. A stock exit, and an exit with only a ticker, sell nothing while the account holds options on that ticker, and open a notice.
 - **Who trades**: one test per cell of the table, through the pipeline with a fake broker. Include an unfollowed account that holds a purchase, one whose position was closed in the broker's app, and two Callers in the same contract.
 - **Per broker account**: one login with two brokers and one callout. One follows the Caller and buys, the other doesn't and gets no trade. With both following, each uses its own size, limits and no-price setting. With one broker hung, the other still submits on time.
+- **Saved exit rules**: one account, one Caller, two purchases, only the first with `exit_rules`. An exit on time, a late exit, a possible exit, a target and a Max Loss breach each follow the right rules for each purchase. Copying a 20% Max Loss onto a position down 25% sells nothing, including when the copy commits in the middle of a Max Loss check. A later edit reaches that position only if the user accepts the offer. A live account with one open purchase lacking Max Loss fails the live check.
 - **Size**: the same entry with and without a share count, contract count or dollar amount buys the same quantity.
 - **No-price seam**: one unpriced event, one account with the setting off and one with it on, gives one skip and one limit buy within that account's slippage. No quote, a zero quote and a failed quote read each send nothing, on arrival and on approval. After rounding, in either adapter, the limit is never above the maximum and never below the quote; when no price step fits between them, nothing is sent.
 - **No unbounded buy**: hand `submitOrder` a market buy and a limit buy with no price, and insert both as trades. Every one is refused and the fake broker receives nothing.
 - **Crash seam**: stop the trader at each point — before the transaction commits, after planning, after some accounts finish, after the order is recorded, and after the broker accepts it. After a restart every account has exactly one outcome, and the fake broker has received at most one order per account.
 - **Verdict seam**: the verdict can't be saved. No order is sent, and once the database is back each account gets exactly one.
-- **Fill seam**: one test per row of the fill table, including a buy that fills while it is being cancelled.
+- **Fill seam**: one test per row of the fill table, and one per row of the cancel table: refused, timed out, still pending, and filled during the cancel. The contracts sold never exceed the contracts filled, and none are left without a sale.
 - **Two sales at once**: a copied exit, an own target and an approval for the same contracts, run together many times, never send more than the account holds.
-- **Max Loss seam**: with a lock held, with the links refused and with the database down, it still sells once, logs the missing record and saves it later. A restart in between does not sell twice.
+- **Max Loss seam**: with a lock held, with the links refused and with the database down, it still sells, logs the missing record and saves it later. With its own sale refusing to cancel, it sells the free contracts within 5 seconds and the rest once they are free.
+- **Max Loss retry**: the first order times out and is invisible, then arrives late, never arrives, or fills. Run each against a fake broker that refuses used ids and one that doesn't, with and without a restart, and with and without a saved record. The position is closed when the first order never arrived, and never sold beyond what the account holds.
 - **Isolation seam**: one account's broker never answers. The other accounts submit within the target, on this event and on the next one.
 - **Unknown answer**: the broker accepts an order but the response is lost. It is found by its id and recorded, not sent again.
 - **Late seam**: a late buy never reaches the broker. A late exit becomes a waiting sale for holders, including on an `immediate` account, one that unfollowed and one whose broker is disconnected. An exit that ages past two minutes while retrying does the same. Approving after a partial close sells only what remains.
@@ -317,7 +455,7 @@ This gate blocks **live orders**, not code. #25 tracks the evidence; each row ne
 - Dual-source ingest and dedupe against Discord.
 - Rebuilding RelayDesk, or a bot builder of any kind.
 - Exporting RelayDesk signals to third parties, and outbound webhooks of our own.
-- Stock callouts. RelayDesk's are options only; the stock rules above exist so that a stock exit could not be missed if one ever came.
+- Buying stock from a callout. RelayDesk is assumed to send options only; a stock alert is [refused safely](#if-a-stock-alert-arrives).
 - Dashboard layout and components, and the per-Caller settings form (spec 0003).
 
 ## Further Notes
@@ -327,6 +465,7 @@ This gate blocks **live orders**, not code. #25 tracks the evidence; each row ne
 - **Should a slightly late exit sell by itself?** This spec always asks. The alternative is to sell automatically up to a set age, such as 15 minutes: fewer stranded positions while the user is away, at a price further from the Caller's.
 - **How does a user hear about a late exit with the dashboard closed?** Notifications outside the browser are out of scope in spec 0003, so as specified they would not. Max Loss, if set, is the only protection until one exists.
 - **What if an Average looks like an entry?** No known field marks one. Suggested until a capture settles it: a repeat entry from the same Caller in a contract the account still holds from them waits for approval.
+- **Is a Max Loss in dollars per purchase or per contract?** Per purchase, as spec 0003 needs, two purchases of one contract can together lose twice the limit. Suggested: add up the purchases of a contract that come from the same Caller under the same rules.
 - **Is 90 days right for raw events, and what is deleted if permission ends?** Suggested: stop the worker, delete every `raw` payload, and keep our own trades and verdicts.
 
 **Known limits:**
