@@ -153,14 +153,14 @@ export function orderStateLabel(order: SubmittedOrder | null): OrderStateLabel {
   return { text: 'working', tone: 'muted' }
 }
 
-const TONE_CLASS: Record<OrderStateLabel['tone'], string> = {
+export const TONE_CLASS: Record<OrderStateLabel['tone'], string> = {
   gain: 'bg-gain/10 text-gain',
   loss: 'bg-loss/10 text-loss',
   muted: 'bg-ink-700 text-ink-400',
 }
 
 /** "AAPL $150 call 9/26" for options, plain ticker for equities. */
-function contractText(decision: Decision): string {
+export function contractText(decision: Decision): string {
   const ticker = decision.order?.symbol ?? decision.ticker
   if (!ticker) return '—'
   const option = decision.order?.option
@@ -584,7 +584,7 @@ function matchPosition(
   })
 }
 
-function CallerCell({ caller }: { caller: TradeCallerFace | null }) {
+export function CallerCell({ caller }: { caller: TradeCallerFace | null }) {
   if (!caller) return <span className="text-ink-500">—</span>
   return (
     <span className="flex min-w-0 items-center gap-2 font-normal">
@@ -598,7 +598,7 @@ function CallerCell({ caller }: { caller: TradeCallerFace | null }) {
   )
 }
 
-function SideChip({ side }: { side: string }) {
+export function SideChip({ side }: { side: string }) {
   if (side !== 'buy' && side !== 'sell')
     return <span className="text-ink-500">{side}</span>
   const tone = side === 'buy' ? 'bg-gain/10 text-gain' : 'bg-loss/10 text-loss'

@@ -2,6 +2,7 @@ import { expect, test } from 'vitest'
 
 import {
   discordDefaultAvatarUrl,
+  isSameFollowing,
   resolveTradeCaller,
   toggleCaller,
 } from './following'
@@ -52,4 +53,11 @@ test('resolveTradeCaller shows a legacy name with no avatar', () => {
 test('resolveTradeCaller is null when the callout or author is missing', () => {
   expect(resolveTradeCaller('missing', CALLOUTS, ROSTER_BY_ID)).toBeNull()
   expect(resolveTradeCaller('blank', CALLOUTS, ROSTER_BY_ID)).toBeNull()
+})
+
+test('isSameFollowing ignores order and keeps "everyone" apart from any list', () => {
+  expect(isSameFollowing(['1', '2'], ['2', '1'])).toBe(true)
+  expect(isSameFollowing(['1'], ['1', '2'])).toBe(false)
+  expect(isSameFollowing(null, null)).toBe(true)
+  expect(isSameFollowing(null, [])).toBe(false)
 })

@@ -1,0 +1,111 @@
+import { expect, test } from 'vitest'
+
+import type { CalloutItem, Decision, DecisionKind, SubmittedOrder } from '../../lib/api'
+import {
+  buildActivity,
+  categorize,
+  explainActivity,
+  isInScope,
+  matchesSearch,
+  type ActivityCategory,
+} from './activityModel'
+
+const callout = (overrides: Partial<CalloutItem> = {}): CalloutItem => ({
+  messageId: 'm1',
+  channelId: 'c1',
+  channelName: 'alerts',
+  authorId: 'demon',
+  authorName: 'Demon',
+  timestamp: '2026-12-29T15:00:00.000Z',
+  content: 'SPY 600c @ 2.40',
+  embeds: [],
+  parseStatus: 'parsed',
+  parse: { action: 'buy', limitPrice: 2.4 },
+  decision: null,
+  ...overrides,
+})
+
+const decision = (overrides: Partial<Decision> = {}): Decision => ({
+  at: '2026-12-29T15:00:01.000Z',
+  messageId: 'm1',
+  kind: 'submitted',
+  code: null,
+  reason: 'bought 1 SPY',
+  ticker: 'SPY',
+  action: 'buy',
+  order: null,
+  ...overrides,
+})
+
+const order = (status: string): SubmittedOrder => ({
+  symbol: 'SPY',
+  side: 'buy',
+  assetType: 'option',
+  quantity: 1,
+  orderType: 'limit',
+  limitPrice: 2.4,
+  option: { optionType: 'call', strike: 600, expiration: '2027-01-15' },
+  orderId: 'o1',
+  status,
+})
+
+test('each kind of decision falls under one tab', () => {
+  const expected: Record<DecisionKind, ActivityCategory> = {
+    submitted: 'trades',
+    max_loss_exit: 'trades',
+    pending_approval: 'attention',
+    execution_failed: 'attention',
+    parser_error: 'attention',
+    risk_rejected: 'not_traded',
+    rejected: 'not_traded',
+    missed: 'not_traded',
+    not_callout: 'other',
+  }
+  for (const [kind, category] of Object.entries(expected)) {
+    expect(categorize(callout(), decision({ kind: kind as DecisionKind })), kind).toBe(category)
+  }
+})
+
+test('an order the broker refused, and a disconnected broker, need attention', () => {
+  expect(categorize(callout(), decision({ order: order('filled') }))).toBe('trades')
+  expect(categorize(callout(), decision({ order: order('rejected') }))).toBe('attention')
+  expect(
+    categorize(callout(), decision({ kind: 'risk_rejected', code: 'broker_unavailable' })),
+  ).toBe('attention')
+})
+
+test('with no decision the shared verdict places the callout', () => {
+  expect(categorize(callout({ parseStatus: 'not_callout' }), null)).toBe('other')
+  expect(categorize(callout({ parseStatus: 'failed' }), null)).toBe('attention')
+  expect(categorize(callout(), null)).toBe('not_traded')
+})
+
+test('a callout with nothing recorded says so without claiming one cause', () => {
+  const [item] = buildActivity([callout()], new Map())
+  expect(explainActivity(item!)).toContain('did not follow the Caller, or was not connected')
+})
+
+test('Following hides unfollowed Callers and keeps rows with no author', () => {
+  const [demon, bishop, legacy] = buildActivity(
+    [callout(), callout({ authorId: 'bishop' }), callout({ authorId: null })],
+    new Map(),
+  )
+  const shown = (followed: string[] | null) =>
+    [demon!, bishop!, legacy!].map((item) => isInScope(item, 'following', followed))
+  expect(shown(['demon'])).toEqual([true, false, true])
+  expect(shown([])).toEqual([false, false, true])
+  expect(shown(null)).toEqual([true, true, true])
+  // One Caller chosen by name shows whether or not they are followed.
+  expect(isInScope(bishop!, { authorId: 'bishop' }, ['demon'])).toBe(true)
+  expect(isInScope(legacy!, { authorId: 'bishop' }, ['demon'])).toBe(false)
+  expect(isInScope(bishop!, 'all', [])).toBe(true)
+})
+
+test('search covers the Caller, the contract, the message and the reason', () => {
+  const skipped = decision({ kind: 'risk_rejected', reason: 'cooldown still running', order: order('new') })
+  const [item] = buildActivity([callout()], new Map([['m1', skipped]]))
+  for (const hit of ['', ' demon ', 'spy $600', '@ 2.40', 'COOLDOWN']) {
+    expect(matchesSearch(item!, hit), hit).toBe(true)
+  }
+  expect(matchesSearch(item!, 'TSLA')).toBe(false)
+})

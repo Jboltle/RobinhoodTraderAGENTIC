@@ -15,6 +15,27 @@ export function toggleCaller(
     : [...followed, authorId]
 }
 
+/**
+ * Whether a Following view shows something this author posted. `null` is
+ * "follow everyone"; rows stored before author identity was kept have no
+ * author to filter on, so they stay visible.
+ */
+export function isShownToFollower(
+  authorId: string | null,
+  followed: readonly string[] | null,
+): boolean {
+  return followed === null || authorId == null || followed.includes(authorId)
+}
+
+/** Same Callers followed, whatever the order. `null` equals only `null`. */
+export function isSameFollowing(
+  a: readonly string[] | null,
+  b: readonly string[] | null,
+): boolean {
+  if (a === null || b === null) return a === b
+  return a.length === b.length && a.every((id) => b.includes(id))
+}
+
 /** Discord derives which of its 6 default avatars a user gets from their ID. */
 export function discordDefaultAvatarUrl(authorId: string): string {
   // A non-numeric id (malformed input) gets index 0 instead of a BigInt throw.

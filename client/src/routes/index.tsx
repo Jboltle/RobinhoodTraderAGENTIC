@@ -10,13 +10,8 @@ import { ClosedRow } from '../components/book/ClosedRow'
 import { KpiGrid } from '../components/book/KpiGrid'
 import { PeriodToggle } from '../components/book/PeriodToggle'
 import { PositionCard, type Density } from '../components/book/PositionCard'
-import {
-  fetchBook,
-  fetchCallers,
-  fetchCallouts,
-  fetchPortfolio,
-  fetchSettings,
-} from '../lib/api'
+import { CallerScopeSelect } from '../components/callers/CallerScopeSelect'
+import { fetchBook, fetchPortfolio } from '../lib/api'
 import type {
   BookPeriod,
   BookResponse,
@@ -29,10 +24,11 @@ import type {
   TradeSettings,
 } from '../lib/api'
 import { filterByCaller, summarizeBook, type CallerSelection } from '../lib/book'
+import { useCalloutFeed } from '../lib/calloutFeed'
+import { isShownToFollower } from '../lib/following'
 
 export const Route = createFileRoute('/')({ component: Dashboard, ssr: false })
 
-const FEED_POLL_MS = 60_000
 /** Fallback cadence; the SSE `book` frame invalidates this query on every change. */
 const BOOK_POLL_MS = 60_000
 
@@ -43,12 +39,9 @@ const CLOSED_HEADING: Record<BookPeriod, string> = {
 }
 
 function Dashboard() {
-  // No queryFn/polling: both caches are hydrated and kept live by the SSE
-  // stream (lib/stream.ts) — snapshot on connect, pushes thereafter.
-  const decisions = useQuery<Decision[]>({
-    queryKey: ['decisions'],
-    enabled: false,
-  })
+  const { decisions, callouts, settings, callers, decisionByMessageId } = useCalloutFeed()
+  // No queryFn/polling: hydrated and kept live by the SSE stream
+  // (lib/stream.ts) — snapshot on connect, pushes thereafter.
   const performance = useQuery<PerformanceRow[]>({
     queryKey: ['performance'],
     enabled: false,
@@ -59,47 +52,13 @@ function Dashboard() {
     queryKey: ['performance-error'],
     enabled: false,
   })
-  // Every callout the pipeline has recorded, each carrying this user's own
-  // outcome. Polled: the SSE stream carries decisions, not the callouts
-  // themselves, so a message that produced no decision arrives on this query.
-  const callouts = useQuery<CalloutItem[]>({
-    queryKey: ['callouts'],
-    queryFn: fetchCallouts,
-    refetchInterval: FEED_POLL_MS,
-    retry: false,
-  })
-  // Following drives what the feed DISPLAYS; the trade gate is server-side.
-  const settings = useQuery<TradeSettings>({
-    queryKey: ['settings'],
-    queryFn: fetchSettings,
-    retry: false,
-  })
-  const callers = useQuery<Caller[]>({
-    queryKey: ['callers'],
-    queryFn: fetchCallers,
-    retry: false,
-  })
 
   // null (or settings still loading) = show everyone. Callouts stored before
   // author identity was kept (authorId null) stay visible.
   const followedCallerIds = settings.data?.followedCallerIds ?? null
-  const visibleCallouts = (callouts.data ?? []).filter(
-    (c) =>
-      followedCallerIds === null ||
-      c.authorId == null ||
-      followedCallerIds.includes(c.authorId),
+  const visibleCallouts = (callouts.data ?? []).filter((c) =>
+    isShownToFollower(c.authorId, followedCallerIds),
   )
-
-  // This account's outcome per callout message, for the badge on each card.
-  // ponytail: both sources are the most recent page (50 decisions, 100
-  // callouts), so an older open entry can read "not traded" after a busy day.
-  // Upgrade path: a decisions lookup by message ids on /api/book.
-  const decisionByMessageId = useMemo(() => {
-    const map = new Map<string, Decision>()
-    for (const item of callouts.data ?? []) if (item.decision) map.set(item.messageId, item.decision)
-    for (const decision of decisions.data ?? []) map.set(decision.messageId, decision)
-    return map
-  }, [callouts.data, decisions.data])
 
   const pending = (decisions.data ?? []).filter((d) => d.kind === 'pending_approval')
 
@@ -241,22 +200,12 @@ function Book({
     <section className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-3">
         <PeriodToggle value={period} onChange={setPeriod} />
-        <label className="flex items-center gap-2 text-xs text-ink-400">
-          Whose book
-          <select
-            value={selectionKey(selection)}
-            onChange={(e) => setSelection(selectionFromKey(e.target.value))}
-            className="rounded-lg border border-ink-600 bg-ink-800 px-3 py-2 text-sm text-white focus:border-brand focus:outline-none"
-          >
-            <option value="following">Following</option>
-            <option value="all">Everyone</option>
-            {callers.map((caller) => (
-              <option key={caller.authorId} value={`caller:${caller.authorId}`}>
-                {caller.displayName}
-              </option>
-            ))}
-          </select>
-        </label>
+        <CallerScopeSelect
+          label="Whose book"
+          callers={callers}
+          value={selection}
+          onChange={setSelection}
+        />
         {book.isError && (
           <p className="rounded-md bg-warn/10 px-3 py-1.5 text-xs text-warn">
             Book unavailable ({(book.error as Error).message})
@@ -349,12 +298,6 @@ function Book({
     </section>
   )
 }
-
-const selectionKey = (selection: CallerSelection): string =>
-  typeof selection === 'string' ? selection : `caller:${selection.authorId}`
-
-const selectionFromKey = (key: string): CallerSelection =>
-  key === 'following' || key === 'all' ? key : { authorId: key.slice('caller:'.length) }
 
 // =============================================================================
 // Live trade lifecycle banner — driven by `stage` SSE frames (lib/stream.ts)

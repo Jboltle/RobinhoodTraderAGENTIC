@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check } from 'lucide-react'
 
 import {
   disconnectBroker,
@@ -16,6 +15,8 @@ import {
   type TradeSettingsInput,
 } from '../lib/api'
 import { AccountBadge } from '../components/AccountMenu'
+import { CallerAvatar } from '../components/callers/CallerAvatar'
+import { FollowingSummary } from '../components/callers/FollowingSummary'
 import { TrimLadder } from '../components/book/TrimLadder'
 import { ConnectDialog } from '../components/ConnectDialog'
 import {
@@ -29,7 +30,7 @@ import {
   viewedAccountConnected,
   type ListedAccount,
 } from '../lib/accounts'
-import { discordDefaultAvatarUrl, toggleCaller } from '../lib/following'
+import { toggleCaller } from '../lib/following'
 import { saveSettings } from '../lib/settingsSync'
 
 export const Route = createFileRoute('/settings')({
@@ -581,31 +582,10 @@ function CallersSection({
   const roster = callers.data ?? []
   const isFollowed = (authorId: string): boolean =>
     followed === null || followed.includes(authorId)
-  const followedCount = roster.filter((c) => isFollowed(c.authorId)).length
 
   return (
     <FormSection title="Callers">
-      <div className="flex flex-wrap items-center gap-3 text-xs">
-        <span className="text-ink-400">
-          {followed === null
-            ? 'Following everyone — including Callers added later'
-            : `Following ${followedCount} of ${roster.length} Callers`}
-        </span>
-        <button
-          type="button"
-          className="text-brand hover:underline"
-          onClick={() => onChange(roster.map((c) => c.authorId))}
-        >
-          Select all
-        </button>
-        <button
-          type="button"
-          className="text-ink-400 hover:underline"
-          onClick={() => onChange([])}
-        >
-          Clear all
-        </button>
-      </div>
+      <FollowingSummary followed={followed} roster={roster} onChange={onChange} />
       {callers.isPending && (
         <p className="text-sm text-ink-400">Loading Callers…</p>
       )}
@@ -654,18 +634,7 @@ function CallerTile({
       title={followed ? `Unfollow ${caller.displayName}` : `Follow ${caller.displayName}`}
       className="flex w-16 flex-col items-center gap-1.5"
     >
-      <span className="relative">
-        <img
-          src={caller.avatarUrl ?? discordDefaultAvatarUrl(caller.authorId)}
-          alt=""
-          className={`h-14 w-14 rounded-full ${followed ? 'ring-2 ring-brand' : 'grayscale opacity-40'}`}
-        />
-        {followed && (
-          <span className="absolute -right-0.5 -bottom-0.5 flex size-4 items-center justify-center rounded-full bg-brand text-ink-900">
-            <Check className="size-3" />
-          </span>
-        )}
-      </span>
+      <CallerAvatar caller={caller} followed={followed} />
       <span
         className={`w-full truncate text-center text-xs ${followed ? 'text-white' : 'text-ink-400'}`}
       >
