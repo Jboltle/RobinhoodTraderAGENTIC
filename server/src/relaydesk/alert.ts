@@ -2,9 +2,12 @@
  * The RelayDesk wire shape: one `GET /api/activity` item.
  *
  * Field types follow the Dec 29, 2026 capture described in
- * docs/research/relaydesk-signal-shape.md. Only call entries were observed, so
- * everything here fails closed: a trade field that reads differently than
- * expected is a validation error, never a guess.
+ * docs/research/relaydesk-signal-shape.md. Everything here fails closed: a
+ * trade field that reads differently than expected is a validation error, never
+ * a guess.
+ *
+ * `signalId` is left out on purpose. It names a feed, and one Caller has several,
+ * so the Caller comes from the stored event.
  */
 import { z } from 'zod';
 
@@ -69,23 +72,30 @@ const ContractTextSchema = z
 
 export const RELAYDESK_ENTRY_EVENT = 'entry';
 export const RELAYDESK_ENTRY_KIND = 'signal';
-/** Commentary: the Caller's post, in which RelayDesk found no alert. */
-export const RELAYDESK_COMMENTARY_EVENT = 'source_message';
+/** The Caller's own post, in which RelayDesk found no entry. Trims and exits arrive this way. */
+export const RELAYDESK_MESSAGE_EVENT = 'source_message';
+export const RELAYDESK_MESSAGE_KIND = 'source_observation';
+/** RelayDesk's label for a recap of contracts that expired. */
+export const RELAYDESK_RECAP_REASON = 'expiration_recap';
+
+export const RelayDeskMessageSchema = z.object({
+  occurredAt: z.iso.datetime(),
+  messagePreview: z.string(),
+  messagePreviewTruncated: z.boolean(),
+});
 
 /** An activity item announcing a new options position. */
 export const RelayDeskAlertSchema = z
   .object({
     id: ExternalIdSchema,
     eventType: z.literal(RELAYDESK_ENTRY_EVENT),
-    /** The Caller. Required: Following cannot gate an entry nobody called. */
-    signalId: ExternalIdSchema,
     signalName: z.string().nullish(),
     // Aborts, so the expiration check below never sees an unreadable date.
     occurredAt: z.iso.datetime({ abort: true }),
     symbol: z.string().trim().toUpperCase(),
     contract: ContractTextSchema,
     direction: z.string().trim().toLowerCase().pipe(z.enum(OPTION_TYPES)).nullish(),
-    /** Per-contract premium when the alert fired. Without one the mapper refuses the entry. */
+    /** Per-contract premium when the alert fired. Null when the Caller stated none. */
     alertPrice: PriceTextSchema.nullish(),
   })
   .superRefine((alert, ctx) => {

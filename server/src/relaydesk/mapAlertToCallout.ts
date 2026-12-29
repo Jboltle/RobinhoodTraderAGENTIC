@@ -1,17 +1,21 @@
 import { z } from 'zod';
 
-import { CalloutSchema, optionLabel, type Callout } from '../shared/types.js';
+import { CalloutSchema, optionLabel, type Callout, type RiskLabel } from '../shared/types.js';
 import type { MessageDisposition } from '../trader/db.js';
 import {
-  RELAYDESK_COMMENTARY_EVENT,
   RELAYDESK_ENTRY_EVENT,
   RELAYDESK_ENTRY_KIND,
   RELAYDESK_MANAGEMENT_REASON,
+  RELAYDESK_MESSAGE_EVENT,
+  RELAYDESK_MESSAGE_KIND,
+  RELAYDESK_RECAP_REASON,
   RelayDeskActivityItemSchema,
   RelayDeskAlertSchema,
+  RelayDeskMessageSchema,
   type RelayDeskActivityItem,
   type RelayDeskAlert,
 } from './alert.js';
+import { readMessage, type ExitReading } from './readMessage.js';
 
 /** Structured fields are validated, not inferred, so no minConfidence setting may reject them. */
 const STRUCTURED_CONFIDENCE = 1;
@@ -23,28 +27,34 @@ const MAX_REASON_LENGTH = 500;
 export type RelayDeskFailureCode =
   /** A missing, malformed or contradictory field: a real mapping failure. */
   | 'invalid_alert'
-  /** A readable entry that states no price. Traded, it would be a market order with no cap. */
-  | 'missing_price'
+  /** An entry that does not say which contract to buy. */
+  | 'missing_contract'
   /** Labelled an entry, but not the way observed entries are. */
   | 'unrecognized_entry'
-  /** Neither an entry nor plain commentary: a possible exit or trim. */
+  /** Neither an entry nor a message. */
   | 'unsupported_event'
-  /** About a position the Caller already holds: a possible exit, often just an update. */
+  /** A message that may announce a sale, but is conditional, negated, contradictory or unclear. */
+  | 'exit_unmatched'
+  /** RelayDesk says it is about a position the Caller holds, but we find no action in it. */
   | 'management_message';
 
 /**
  * The verdict on one RelayDesk activity item. `missed` is absent: staleness is
- * the poller's call, not the mapper's.
+ * the poller's call, not the mapper's. Nor does it name the Caller: that is on
+ * the stored event, and the trader needs it to match an exit to an open trade.
  */
 export type RelayDeskVerdict =
   | {
       readonly disposition: Extract<MessageDisposition, 'callout'>;
+      readonly kind: 'entry';
       readonly callout: Callout;
-      /** Carries the idempotency key and the Caller, which a Callout does not. */
+      /** Carries the idempotency key and the event time, which a Callout does not. */
       readonly alert: RelayDeskAlert;
     }
+  | (ExitReading & { readonly disposition: Extract<MessageDisposition, 'callout'> })
   | {
       readonly disposition: Extract<MessageDisposition, 'not_callout'>;
+      readonly kind: 'average' | 'no_action';
       readonly reason: string;
     }
   | {
@@ -61,28 +71,9 @@ export function mapRelayDeskAlertToCallout(raw: unknown): RelayDeskVerdict {
   const item = RelayDeskActivityItemSchema.safeParse(raw);
   if (!item.success) return invalidAlert(item.error);
 
-  // Before the entry check, so a management item can never trade whatever its event type.
-  if (item.data.reasonCode === RELAYDESK_MANAGEMENT_REASON) {
-    return failed('management_message', 'message about a position the Caller already holds; possible exit, not traded');
-  }
-  if (item.data.eventType !== RELAYDESK_ENTRY_EVENT) return judgeNonEntry(item.data);
-  if (!isLabelledLikeObservedEntries(item.data)) {
-    const { kind, reasonCode } = item.data;
-    return failed('unrecognized_entry', `entry has kind ${kind ?? 'none'} and reason code ${reasonCode ?? 'none'}`);
-  }
-
-  const alert = RelayDeskAlertSchema.safeParse(raw);
-  if (!alert.success) return invalidAlert(alert.error);
-
-  const { alertPrice } = alert.data;
-  if (alertPrice === null || alertPrice === undefined) {
-    return failed('missing_price', `entry for ${contractLabel(alert.data)} states no price`);
-  }
-
-  const callout = CalloutSchema.safeParse(toEntryCallout(alert.data, alertPrice));
-  if (!callout.success) return invalidAlert(callout.error);
-
-  return { disposition: 'callout', callout: callout.data, alert: alert.data };
+  if (item.data.eventType === RELAYDESK_ENTRY_EVENT) return judgeEntry(raw, item.data);
+  if (isTextMessage(item.data)) return judgeMessage(raw, item.data);
+  return failed('unsupported_event', `unsupported event type ${item.data.eventType ?? 'missing'}`);
 }
 
 const isAbsent = (field: unknown): boolean => field === null || field === undefined;
@@ -90,23 +81,67 @@ const isAbsent = (field: unknown): boolean => field === null || field === undefi
 const isLabelledLikeObservedEntries = ({ kind, reasonCode }: RelayDeskActivityItem): boolean =>
   kind === RELAYDESK_ENTRY_KIND && isAbsent(reasonCode);
 
-/**
- * Only commentary that names nothing tradable is chatter. No capture has shown
- * what an exit or trim looks like, so anything else fails visibly: filed as
- * chatter, it would leave a follower holding with no trace of why.
- */
-function judgeNonEntry({ eventType, symbol, contract }: RelayDeskActivityItem): RelayDeskVerdict {
-  if (eventType === RELAYDESK_COMMENTARY_EVENT && isAbsent(symbol) && isAbsent(contract)) {
-    return { disposition: 'not_callout', reason: 'commentary that names no symbol or contract' };
+/** No message has carried a structured symbol or contract. One that does may be an exit we'd misread from its text. */
+const isTextMessage = ({ kind, eventType, symbol, contract }: RelayDeskActivityItem): boolean =>
+  kind === RELAYDESK_MESSAGE_KIND && eventType === RELAYDESK_MESSAGE_EVENT && isAbsent(symbol) && isAbsent(contract);
+
+function judgeEntry(raw: unknown, item: RelayDeskActivityItem): RelayDeskVerdict {
+  if (!isLabelledLikeObservedEntries(item)) {
+    const { kind, reasonCode } = item;
+    return failed('unrecognized_entry', `entry has kind ${kind ?? 'none'} and reason code ${reasonCode ?? 'none'}`);
   }
-  return failed('unsupported_event', `unsupported event type ${eventType ?? 'missing'}`);
+
+  if (isAbsent(item.contract)) {
+    const subject = typeof item.symbol === 'string' ? `entry for ${item.symbol}` : 'entry';
+    return failed('missing_contract', `${subject} names no contract, so it does not say what to buy`);
+  }
+
+  const alert = RelayDeskAlertSchema.safeParse(raw);
+  if (!alert.success) return invalidAlert(alert.error);
+
+  const callout = CalloutSchema.safeParse(toEntryCallout(alert.data));
+  if (!callout.success) return invalidAlert(callout.error);
+
+  return { disposition: 'callout', kind: 'entry', callout: callout.data, alert: alert.data };
+}
+
+function judgeMessage(raw: unknown, { reasonCode }: RelayDeskActivityItem): RelayDeskVerdict {
+  const message = RelayDeskMessageSchema.safeParse(raw);
+  if (!message.success) return invalidAlert(message.error);
+
+  const reading = readMessage({
+    text: message.data.messagePreview,
+    occurredAt: new Date(message.data.occurredAt),
+    isTruncated: message.data.messagePreviewTruncated,
+    isRecap: reasonCode === RELAYDESK_RECAP_REASON,
+  });
+  switch (reading.kind) {
+    case 'trim':
+    case 'full_exit':
+    case 'close_or_trim':
+      return { disposition: 'callout', ...reading };
+    case 'average':
+      return { disposition: 'not_callout', kind: 'average', reason: 'the Caller averaged into a position; never copied' };
+    case 'unclear':
+      return failed('exit_unmatched', `message ${reading.problem}; possible exit, not traded`);
+    case 'no_action':
+      // Our patterns may not know the wording, so a message RelayDesk files under positions is never dropped silently.
+      return reasonCode === RELAYDESK_MANAGEMENT_REASON
+        ? failed(
+            'management_message',
+            'message about a position the Caller already holds, with no action we can read; possible exit, not traded'
+          )
+        : { disposition: 'not_callout', kind: 'no_action', reason: 'message that announces no trade' };
+  }
 }
 
 const contractLabel = ({ contract }: RelayDeskAlert): string => `${contract.ticker} ${optionLabel(contract.option)}`;
 
-function toEntryCallout(alert: RelayDeskAlert, limitPrice: number): z.input<typeof CalloutSchema> {
+function toEntryCallout(alert: RelayDeskAlert): z.input<typeof CalloutSchema> {
   const { ticker, option } = alert.contract;
-  const caller = alert.signalName ?? alert.signalId;
+  const limitPrice = alert.alertPrice ?? null;
+  const riskLabel = readRiskLabel(alert.signalName);
+  const price = limitPrice === null ? 'with no stated price' : `at $${limitPrice}`;
   return {
     isCallout: true,
     assetType: 'option',
@@ -115,12 +150,22 @@ function toEntryCallout(alert: RelayDeskAlert, limitPrice: number): z.input<type
     ticker,
     orderType: 'limit',
     limitPrice,
+    ...(limitPrice === null && { unpriced: true as const }),
     sizeHint: null,
     positionSize: null,
     option,
+    isRisky: riskLabel !== null,
+    riskLabel,
     confidence: STRUCTURED_CONFIDENCE,
-    rationale: `RelayDesk entry from ${caller}: ${contractLabel(alert)} at $${limitPrice}`,
+    rationale: `RelayDesk entry from ${alert.signalName?.trim() || 'an unnamed feed'}: ${contractLabel(alert)} ${price}`,
   };
+}
+
+/** The feed's name is the only place RelayDesk states the risk, so a feed without one counts as risky. */
+function readRiskLabel(signalName: string | null | undefined): RiskLabel | null {
+  if (!signalName?.trim()) return 'unknown';
+  if (/\bhigh[\s-]+risk\b/i.test(signalName)) return 'High Risk';
+  return /\bspeculative\b/i.test(signalName) ? 'Speculative' : null;
 }
 
 const failed = (code: RelayDeskFailureCode, reason: string): RelayDeskVerdict => ({

@@ -13,6 +13,6 @@
   "reasonCode": "management",
   "reasonCategory": "parser",
   "suggestedAction": null,
-  "messagePreview": "placeholder message text",
-  "messagePreviewTruncated": true
+  "messagePreview": "✂️ TRIM +25% — XYZ 100C · Mar 19\nSold 3 of 15 @ $1.56 · 12 still running.",
+  "messagePreviewTruncated": false
 }

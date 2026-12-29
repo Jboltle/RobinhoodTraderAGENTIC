@@ -1,0 +1,229 @@
+/**
+ * Every name, contract and price is invented. The cards copy the layouts the
+ * Discord parser already reads (FORMAT_TEMPLATES in trader/pipeline/parseCallout.ts).
+ */
+import { describe, expect, it } from 'vitest';
+
+import { readMessage, type MessageReading } from '../readMessage.js';
+
+const AT = new Date('2026-01-05T15:30:00.000Z');
+
+const read = (text: string, options: { at?: Date; isTruncated?: boolean; isRecap?: boolean } = {}): MessageReading =>
+  readMessage({ text, occurredAt: options.at ?? AT, isTruncated: options.isTruncated ?? false, isRecap: options.isRecap ?? false });
+
+const contract = (ticker: string, strike: number, optionType: 'call' | 'put', expiration: string) => ({
+  kind: 'contract',
+  ticker,
+  option: { optionType, strike, expiration },
+});
+const XYZ_CALL = contract('XYZ', 100, 'call', '2026-01-16');
+const XYZ = { kind: 'ticker', ticker: 'XYZ' };
+
+describe('readMessage — bot cards', () => {
+  it.each([
+    ['a trim card', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold **3 of 15** @ **$1.069** · **12** still running.', 'trim'],
+    ['a trim card at a loss', '✂️ TRIM -15% — XYZ 100C · Jan 16\nSold 3 of 15 @ $0.14', 'trim'],
+    ['a trim card under a header', 'EXAMPLE TRADES · LIVE DESK\n✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 3 of 15', 'trim'],
+    ['a trim card on one line', 'EXAMPLE TRADES · LIVE DESK ✂️ TRIM +25% — XYZ 100C · Jan 16 Sold 3 of 15', 'trim'],
+    ['a trim card that closes the position', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 15 of 15 · avg $0.76 · **position closed**', 'full_exit'],
+    ['a closing card with nothing running', '✂️ TRIM +25% — XYZ 100C · Jan 16\nPosition closed · 0 still running', 'full_exit'],
+    ['a trim card that sold 15 of 15 without saying it closed', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 15 of 15', 'full_exit'],
+    ['a trim and a sold-all card in one message', '✂️ TRIM — XYZ 100C · Jan 16\n🏁 SOLD ALL — XYZ 100C · Jan 16', 'full_exit'],
+    ['an update that adds a full exit', 'Close or Trim & Set SL to BE\nXYZ 100C 2026-01-16\nFully out', 'full_exit'],
+    ['a sold-all card', '🏁 SOLD ALL +38% — XYZ 100C · Jan 16', 'full_exit'],
+    ['a trimming card', 'Trimming XYZ 100 C 1/16\n**Value:** ***@2.80***', 'trim'],
+    ['a trimming card with a dotted date', 'Trimming XYZ 100 C 1.16\nValue: @2.80', 'trim'],
+  ])('reads %s', (_case, text, kind) => {
+    expect(read(text)).toMatchObject({ kind, target: XYZ_CALL });
+  });
+
+  it.each([
+    ['a gain update', '🚀 +10% — XYZ 100C · Jan 16\n$0.395 → $0.445 · +12.7% (+$5.00/contract)\nClose or trim & set SL to breakeven.'],
+    ['a one-line gain update', '🚀 +25% — XYZ 100C · Jan 16 Close or trim & set SL to breakeven'],
+    ['an update with a P/L line', '@Pro\nClose or Trim & Set SL to BE\nXYZ 100C 2026-01-16\n0.71  →  0.9   P/L: +26.76% ($19.00)\n@Example - LIVE DASHBOARD'],
+    ['an update that adds TRIM', 'Close or Trim & Set SL to BE\nTRIM TRIM\n\nXYZ 100C 2026-01-16'],
+    ['an update that adds RUNNERS ONLY', 'Close or Trim & Set SL to BE\nRUNNERS ONLY\n\nXYZ 100C 2026-01-16'],
+    ['an update under "Trimming most"', 'Trimming most\n\nClose or Trim & Set SL to BE\nXYZ 100C 2026-01-16'],
+  ])('reads %s as its own kind, never as a trim or an exit', (_case, text) => {
+    expect(read(text)).toEqual({ kind: 'close_or_trim', target: XYZ_CALL, soldTotal: null });
+  });
+
+  it('reads an averaging card, whatever trim targets it lists', () => {
+    const card = "➕ AVERAGING DOWN — XYZ 100C · 0DTE\nAdded 25 @ $0.295\nNew Avg: `$0.39`\nTrim Targets (new avg):\n25%   $0.488";
+    expect(read(card)).toEqual({ kind: 'average' });
+  });
+
+  it.each([
+    ['✂️ TRIM +25% — XYZ 100C · Jan 16\nSold **3 of 15** · 12 still running', { totalSoldSoFar: 3, totalSize: 15 }],
+    ['✂️ TRIM +40% — XYZ 100C · Jan 16\nSold **6 of 15** · 9 still running', { totalSoldSoFar: 6, totalSize: 15 }],
+    ['✂️ TRIM +40% — XYZ 100C · Jan 16\nSold 15 of 15 · position closed', { totalSoldSoFar: 15, totalSize: 15 }],
+    ['✂️ TRIM +40% — XYZ 100C · Jan 16', null],
+  ])('returns the running total in %j as stated', (text, soldTotal) => {
+    expect(read(text)).toMatchObject({ soldTotal });
+  });
+
+  it.each([
+    ['sold more than the total size', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 16 of 15'],
+    ['sold none', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 0 of 15'],
+    ['states two totals', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 3 of 15\nSold 6 of 15'],
+    ['closes the position after selling part of it', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 3 of 15 · position closed'],
+    ['sold it all with contracts still running', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 15 of 15 · 3 still running'],
+    ['closes the position with contracts still running', '✂️ TRIM +25% — XYZ 100C · Jan 16\nPosition closed · 3 still running'],
+    ['sells all with contracts still running', '🏁 SOLD ALL — XYZ 100C · Jan 16\n3 still running'],
+    ['names a second contract', '✂️ TRIM — XYZ 100C · Jan 16\nNext up: XYZ 110C'],
+    ['names a date that does not exist', '🏁 SOLD ALL — XYZ 100C · Feb 30'],
+    ['is an update under a condition', 'If it loses 95:\nClose or Trim & Set SL to BE\nXYZ 100C 2026-01-16'],
+  ])('flags a card that %s', (_case, text) => {
+    expect(read(text).kind).toBe('unclear');
+  });
+});
+
+describe("readMessage — the Caller's own words", () => {
+  it.each([
+    ['Fully out of $XYZ', 'full_exit'],
+    ['All out XYZ 🔥', 'full_exit'],
+    ["I'm out of XYZ at -10%", 'full_exit'],
+    ['I’m out of XYZ here', 'full_exit'],
+    ['Out of XYZ for now', 'full_exit'],
+    ['Sold the rest of my $XYZ', 'full_exit'],
+    ['Closed XYZ +30%', 'full_exit'],
+    ['Exit $XYZ', 'full_exit'],
+    ['Stopped out on XYZ', 'full_exit'],
+    ['FULLY OUT OF XYZ', 'full_exit'],
+    ['Trimmed half of XYZ earlier, now fully out', 'full_exit'],
+    ['Trimmed XYZ', 'trim'],
+    ['.96 - 1st trim $XYZ', 'trim'],
+    ['Sold half my XYZ, holding the rest', 'trim'],
+    ['Took some off XYZ', 'trim'],
+    ['Sold 3/4 of XYZ', 'trim'],
+    ['XYZ runners only', 'trim'],
+    ['Trim most of XYZ', 'trim'],
+    ['Trimming XYZ here', 'trim'],
+  ])('reads %j as a %s of the ticker', (text, kind) => {
+    expect(read(text)).toEqual({ kind, target: XYZ, soldTotal: null });
+  });
+
+  it('reads "nothing left" as part of a full exit', () => {
+    expect(read('Fully out of XYZ, nothing left')).toMatchObject({ kind: 'full_exit', target: XYZ });
+  });
+
+  it.each(['Averaged down on XYZ', 'Added more XYZ here', 'New avg on XYZ is 1.75'])('reads %j as averaging', (text) => {
+    expect(read(text)).toEqual({ kind: 'average' });
+  });
+
+  it.each([
+    'Good morning everyone',
+    'XYZ closed above 100 today',
+    'XYZ closed ATH',
+    'XYZ closed the gap',
+    'Check out XYZ',
+    'Took some XYZ calls here',
+    'BTO XYZ 100C 1/16 @1.25, trim targets 25% 50%',
+    'Watching XYZ into the close',
+    'Big sell-off in XYZ',
+    'XYZ calls are way out of the money',
+    'Still in XYZ',
+    '',
+    '> Fully out of XYZ\nnice one',
+  ])('finds no action in %j', (text) => {
+    expect(read(text)).toEqual({ kind: 'no_action' });
+  });
+
+  it.each([
+    'Might trim XYZ',
+    'Trimming XYZ if it hits 5',
+    'If XYZ loses 95\nI’m out of XYZ',
+    'Will be fully out of XYZ by Friday',
+    'Not out of XYZ yet',
+    "Haven't trimmed XYZ",
+    'Never closed XYZ',
+    'Did you trim XYZ?',
+    'Trim or hold XYZ',
+    'Close/trim XYZ here',
+    'Looking to sell half of XYZ',
+    'Good spot to trim XYZ',
+    'Trim XYZ at 5.00',
+    'wen trim XYZ',
+    'Sold half XYZ at 2.50, out of XYZ at 3 once it gets there',
+  ])('flags %j as conditional, negated or a plan', (text) => {
+    expect(read(text)).toMatchObject({ kind: 'unclear' });
+  });
+
+  it.each([
+    ['a sale of an unstated amount', 'Sold XYZ'],
+    ['profit taken', 'Taking profits on XYZ'],
+    ["someone else's exit", 'Congrats to everyone fully out of XYZ'],
+    ['advice to stay away', 'Stay out of XYZ'],
+    ['an exit of one ticker and a trim of another', 'Out of ABC, trimmed XYZ 100C'],
+    ['an exit that keeps some', 'Out of XYZ, still holding my 100C'],
+    ['an exit of part', 'Closed my XYZ half'],
+    ['all but one', 'Sold all but one XYZ'],
+    ['everything but one', 'Sold everything but one XYZ'],
+    ['an exit besides one contract', 'Fully out of XYZ besides 1 contract'],
+    ['an exit leaving two', 'Fully out of XYZ, leaving 2'],
+    ['an exit and a new entry in the same ticker', 'Stopped out of XYZ, re-entering XYZ 100C 1/16'],
+    ['an exit beside a purchase', 'Bought XYZ 100C 1/16, closed XYZ'],
+    ['a plan inside an entry', 'XYZ 100C 1/16 — trim at 25%, exit at 50%'],
+    ['a spread', 'Fully out of XYZ 100/105 spread'],
+    ['an exit that was only hoped for', 'Fully out of XYZ is what I hoped to say'],
+    ['an exit in wording we do not know', 'Dumped XYZ'],
+    ['a cut position', 'Cutting XYZ here'],
+    ['news of a closed gap', 'Closed XYZ gap'],
+    ['a bare "out"', 'im out XYZ'],
+    ['an average and a trim', 'Averaged down XYZ then trimmed'],
+    ['two tickers', 'Out of XYZ, still in ABC'],
+    ['two contracts', 'Trimmed XYZ 100C, XYZ 110C'],
+    ['calls and puts', 'Fully out of XYZ calls and puts'],
+    ['no ticker', 'All out'],
+    ['a lowercase ticker', 'fully out of xyz'],
+    ['a date in words', 'Fully out of XYZ weeklies'],
+  ])('flags %s', (_case, text) => {
+    expect(read(text)).toMatchObject({ kind: 'unclear' });
+  });
+
+  it('flags an action in a cut-off message or a recap', () => {
+    expect(read('Fully out of XYZ', { isTruncated: true })).toMatchObject({ kind: 'unclear' });
+    expect(read('Fully out of XYZ', { isRecap: true })).toMatchObject({ kind: 'unclear' });
+    expect(read('DAILY RECAP\nFully out of XYZ')).toMatchObject({ kind: 'unclear' });
+  });
+
+  it('never repeats the message in the problem it reports', () => {
+    const reading = read('Might trim XYZ, secret-room-words');
+    if (reading.kind !== 'unclear') throw new Error('expected an unclear message');
+    expect(reading.problem).not.toContain('secret-room-words');
+  });
+});
+
+describe('readMessage — which trade', () => {
+  it.each([
+    ['Trimmed XYZ 100C 1/16', XYZ_CALL],
+    ['Fully out of $XYZ $100C exp 1/16', XYZ_CALL],
+    ['Out of XYZ 1/16 100 calls', XYZ_CALL],
+    ["Trimmed XYZ Jan16 '26 100 Call", XYZ_CALL],
+    ['Trimmed XYZ 97.5P 0DTE', contract('XYZ', 97.5, 'put', '2026-01-05')],
+    ['Trimmed XYZ 100C 1/16/27', contract('XYZ', 100, 'call', '2027-01-16')],
+  ])('reads the whole contract in %j', (text, target) => {
+    expect(read(text)).toMatchObject({ target });
+  });
+
+  it.each([
+    ['Fully out of XYZ 100C', { strike: 100, optionType: 'call' }],
+    ['Fully out of XYZ puts', { optionType: 'put' }],
+    ['Fully out of XYZ 1/16', { expiration: '2026-01-16' }],
+  ])('returns every part %j states, so a different trade in the ticker cannot match', (text, stated) => {
+    expect(read(text)).toMatchObject({ target: { kind: 'partial_contract', ticker: 'XYZ', stated } });
+  });
+
+  it('dates 0DTE by the New York day, not the UTC one', () => {
+    const lateEvening = new Date('2026-01-06T02:00:00.000Z');
+    expect(read('Trimmed XYZ 100C 0DTE', { at: lateEvening })).toMatchObject({
+      target: { option: { expiration: '2026-01-05' } },
+    });
+  });
+
+  it('reads a date well behind the message as next year, and one just behind as past', () => {
+    const december = new Date('2026-12-29T15:30:00.000Z');
+    expect(read('Trimmed XYZ 100C 1/15', { at: december })).toMatchObject({ target: { option: { expiration: '2027-01-15' } } });
+    expect(read('Trimmed XYZ 100C 12/24', { at: december })).toMatchObject({ target: { option: { expiration: '2026-12-24' } } });
+  });
+});
