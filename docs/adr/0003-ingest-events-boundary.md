@@ -1,11 +1,12 @@
 # `ingest_events` as the ingest boundary for RelayDesk
 
-Status: proposed. On Dec 29, 2026 the owner decided that the RelayDesk version
-is built in a new private repo, `callout-trader`, and this ADR applies there.
-The current trader, in `RobinhoodTraderAGENTIC`, is not changing:
+Status: proposed. The RelayDesk version is built in this repo, on the branch
+`relaydesk`, and runs in its own Railway environment, `RelayDesk` (owner's
+decision, Dec 29, 2026). This ADR applies there. The live trader, on `main`,
+does not change until the switch to the new version:
 [ADR-0001](0001-database-as-integration-boundary.md) and
 [ADR-0002](0002-jev-decides-the-action.md) still govern it. "Today" below means
-that trader, whose code the new one starts from.
+that trader.
 
 The Discord user token behind the Listener was invalidated, so nothing writes
 `messages` any more. The same room's callouts still reach us through
@@ -15,8 +16,8 @@ We keep ADR-0001's rule, that the database is the entire interface between
 capture and trading, and replace the table it runs through. A RelayDesk worker
 stores what it reads in `ingest_events` and never judges or trades. The trader
 judges each event once, in `ingest_verdicts`, then works through it one account
-at a time. `callout-trader` starts from an empty database with no `messages`
-table, no Listener and no history copied over.
+at a time. The `RelayDesk` environment starts from an empty database with no
+`messages` table, no Listener and no history copied over.
 
 **An account here is one connected broker account, not a login.** A login with
 two brokers has two accounts. Each has its own Following and its own full set of
@@ -208,11 +209,13 @@ out can exist before the broker shows it.
   user is alerted.
 
 The id closes the gap only at a broker that refuses used ids, and none is proven
-yet. Until one is, two cases can still sell twice:
+yet. Until one is, three cases can still sell twice:
 
 - an order first shows up after the wait and the retry;
 - two traders overlap while the database can't answer, so neither sees the
-  other's record and both send.
+  other's record and both send;
+- a trader freezes after saving its record and before sending, for longer than
+  another one waits. The other retries, then the first wakes up and sends too.
 
 Every sale is marked as closing a position. That should keep a second sale
 within what the account holds, but it could take another purchase's contracts.
@@ -237,14 +240,16 @@ record.
 - **Judge an unpriced entry `failed` for everyone.** Simpler, and what happens
   until the trader supports the setting, but one shared verdict would then
   overrule the accounts that chose to buy.
-- **Migrate the current repo in place**, as
-  [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16) drafted.
-  The owner chose a new repo instead.
+- **Migrate the live trader's database in place**, as
+  [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16) drafted. The
+  new version gets its own database instead, so the live trader keeps running
+  until the switch and can be started again after it.
 - **One processed mark per event, finished after a crash without fanning out
   again.** Also what the poller does now. It avoids double orders by
   dropping every account not yet reached, so an exit can leave them holding.
-- **Store WebSocket frames too.** Faster by one request, but no frame has been
-  captured, and a different id on it would queue one callout twice.
+- **Store WebSocket signal frames too.** The 40 minutes captured on Dec 29 held
+  three of them. None had a contract, price or Caller, so there was nothing to
+  trade on, and none had the alert's id, so they could not be matched to it.
 
 ## Consequences
 
