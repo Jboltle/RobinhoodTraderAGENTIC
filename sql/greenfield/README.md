@@ -110,9 +110,14 @@ select 1 from ingest_verdicts v
           and (v.ticker = $ticker or v.ticker is null)
         or v.code in ('invalid_alert', 'invalid_time', 'needs_correction') and v.ticker = $ticker)
    and (e.caller_id = $caller or (e.caller_id is null and v.code = 'missing_caller'))
-   and e.listed_at <= $exit_listed_at
+   and (e.listed_at <= $exit_listed_at
+        -- A date we can't trust doesn't show that the entry came later.
+        or v.code = 'invalid_time' or e.occurred_at is null
+        or e.occurred_at > e.captured_at + interval '1 minute')
  limit 1;
 ```
+
+An entry dated more than a minute ahead, or without a readable time, flags every exit in its ticker, whatever its code: it may have been posted before the exit. When we received it doesn't settle that, because a catch-up stores the newest events first. Treat an event of that Caller that has no verdict yet the same way.
 
 An entry without a ticker could be in any, and an unnamed one without a Caller could be anyone's, so both count. The last three codes can also be on an ordinary message, which has no ticker, so those count only with one. **The operator is alerted about every entry that can flag an exit this way**, so also about one whose contract we could not read, not only about `missing_caller` and `renamed_to_test`. They clear it by setting `acknowledged_at`, which ends both the alert and the flagging. Nothing else ends them.
 

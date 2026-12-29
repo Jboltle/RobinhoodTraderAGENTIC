@@ -95,9 +95,10 @@ begin
    order by purchase.account_id
   on conflict (account_id, caller_id) where closed_at is null do update
     set message_count = missed_exit_notices.message_count + 1,
+        -- An exit dated ahead counts from when we got it, or it would hide newer ones.
         latest_event_id = case
-          when (select listed_at from public.ingest_events where id = missed_exit_notices.latest_event_id)
-             > (select listed_at from public.ingest_events where id = excluded.latest_event_id)
+          when (select least(listed_at, captured_at) from public.ingest_events where id = missed_exit_notices.latest_event_id)
+             > (select least(listed_at, captured_at) from public.ingest_events where id = excluded.latest_event_id)
           then missed_exit_notices.latest_event_id
           else excluded.latest_event_id
         end;

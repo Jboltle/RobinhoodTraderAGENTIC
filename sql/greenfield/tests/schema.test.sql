@@ -331,15 +331,37 @@ update public.ingest_verdicts
 select pg_temp.assert_refused(
   format('update public.ingest_verdicts set ticker = %L', ticker), 'ingest_verdicts_ticker_check')
   from unnest(array['', ' ', 'xyz', 'XYZ ']) ticker;
-create function pg_temp.flags_exit(named text) returns boolean language sql as $$
+-- The query from the README, "Flow", for one Caller.
+create function pg_temp.flags_exit(named text, exit_listed_at timestamptz default 'infinity') returns boolean language sql as $$
   select exists (
-    select from public.ingest_verdicts
-     where disposition = 'failed' and acknowledged_at is null
-       and code in ('missing_caller', 'missing_contract') and (ticker = named or ticker is null)) $$;
+    select from public.ingest_verdicts v join public.ingest_events e on e.id = v.ingest_event_id
+     where v.disposition = 'failed' and v.acknowledged_at is null
+       and v.code in ('missing_caller', 'missing_contract', 'invalid_time') and (v.ticker = named or v.ticker is null)
+       and (e.listed_at <= exit_listed_at
+            or v.code = 'invalid_time' or e.occurred_at is null
+            or e.occurred_at > e.captured_at + interval '1 minute')) $$;
 -- The ticker is still known once raw is gone.
 update public.ingest_events set raw = null where id = pg_temp.id('e1');
 select pg_temp.assert(
   pg_temp.flags_exit('XYZ') and not pg_temp.flags_exit('SPY'), 'an unread entry flags exits in its own ticker');
+-- Only a date we can trust shows that an entry came after the exit.
+insert into public.ingest_events (id, external_id, occurred_at, captured_at, raw)
+select pg_temp.id(event), 'evt-' || event, now() + dated, now() + received, '{}'
+  from (values ('a21', interval '50 minutes', interval '-10 minutes'), ('a22', null, interval '-1 minute'),
+               ('a23', interval '-5 minutes', interval '-5 minutes')) entries (event, dated, received);
+update public.ingest_verdicts
+   set disposition = 'failed', code = 'missing_contract', reason = 'no contract', ticker = 'DATED'
+ where ingest_event_id = any (array[pg_temp.id('a21'), pg_temp.id('a22'), pg_temp.id('a23')]);
+select pg_temp.assert(pg_temp.flags_exit('DATED', now()), 'an entry flags a later exit');
+delete from public.ingest_events where id = pg_temp.id('a22');
+select pg_temp.assert(pg_temp.flags_exit('DATED', now() - interval '9 minutes'), 'an entry dated ahead flags every exit');
+delete from public.ingest_events where id = pg_temp.id('a21');
+select pg_temp.assert(not pg_temp.flags_exit('DATED', now() - interval '9 minutes'), 'an entry posted later flags none');
+insert into public.ingest_events (id, external_id, captured_at, raw) values (pg_temp.id('a22'), 'evt-a22', now(), '{}');
+update public.ingest_verdicts set disposition = 'failed', code = 'missing_contract', reason = 'no contract', ticker = 'DATED'
+ where ingest_event_id = pg_temp.id('a22');
+select pg_temp.assert(pg_temp.flags_exit('DATED', now() - interval '9 minutes'), 'an entry without a time flags every exit');
+delete from public.ingest_events where id in (pg_temp.id('a22'), pg_temp.id('a23'));
 update public.ingest_verdicts set ticker = null where ingest_event_id = pg_temp.id('e1');
 select pg_temp.assert(pg_temp.flags_exit('SPY'), 'without a ticker it flags them in any');
 update public.ingest_verdicts set acknowledged_at = now() where ingest_event_id = pg_temp.id('e1');
@@ -1240,6 +1262,19 @@ select public.open_missed_exit_notices(pg_temp.id('a05'));
 select pg_temp.assert(
   (select latest_event_id = pg_temp.id('a06') and message_count = 3 from public.missed_exit_notices where closed_at is null),
   'an older exit does not hide a newer one');
+
+-- An exit dated ahead does not hide one that came after it.
+insert into public.ingest_events (id, external_id, occurred_at, captured_at, signal_id, raw) values
+  (pg_temp.id('a08'), 'evt-a08', now() + interval '1 hour', now() - interval '3 minutes', 'signal-new', '{}'),
+  (pg_temp.id('a09'), 'evt-a09', now() - interval '1 minute', now() - interval '1 minute', 'signal-new', '{}');
+update public.ingest_verdicts set disposition = 'failed', code = 'exit_unmatched', reason = 'unclear', processed_at = now()
+ where ingest_event_id in (pg_temp.id('a08'), pg_temp.id('a09'));
+select public.open_missed_exit_notices(pg_temp.id('a08'));
+select public.open_missed_exit_notices(pg_temp.id('a09'));
+select pg_temp.assert(
+  (select latest_event_id = pg_temp.id('a09') from public.missed_exit_notices
+    where closed_at is null and account_id = pg_temp.id('b1')),
+  'an exit dated ahead does not hide a newer one');
 
 -- An exit that names a contract tells only the holders of that ticker.
 update public.missed_exit_notices set closed_at = now() where closed_at is null;
