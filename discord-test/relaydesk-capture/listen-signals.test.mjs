@@ -25,7 +25,7 @@ const entry = (id, extra = {}) => ({
   id: `activity-${id}`,
   alertId: `alert-${id}`,
   eventType: "entry",
-  contract: "CRWV 2027-01-15 60 CALL",
+  contract: "XYZ 2030-01-18 100 CALL",
   signalName: "Caller A",
   ...extra,
 });
@@ -34,7 +34,7 @@ const signalFrame = (id, event = "signal_received") => ({
   v: 1,
   event,
   ts: "2026-12-29T15:00:00Z",
-  data: { alertId: `alert-${id}`, symbol: "CRWV" },
+  data: { alertId: `alert-${id}`, symbol: "XYZ" },
 });
 
 const fakeToken = (name, expSeconds) =>
@@ -162,7 +162,7 @@ test("activity bodies with an unknown shape are not mistaken for empty ones", ()
 test("event summaries stay on one line", () => {
   assert.equal(
     summarizeEvent(entry(1, { signalName: "Caller\nA" })),
-    "entry | CRWV 2027-01-15 60 CALL | Caller A",
+    "entry | XYZ 2030-01-18 100 CALL | Caller A",
   );
 });
 
