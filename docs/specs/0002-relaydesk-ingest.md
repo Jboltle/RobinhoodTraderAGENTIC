@@ -154,10 +154,24 @@ The exit choice, the targets and Max Loss are looked up **for each purchase**, i
 - **This applies everywhere**: exits on time, late exits, notices, own exits and Max Loss. An account can hold two purchases from one Caller where only one copies exits. A Trim or Sell then closes only that one, and a notice needs at least one such purchase.
 - **An exit is planned for every account holding a purchase from the Caller.** The rules are looked up when the account's work runs. Notices are the exception: they are decided when the event is planned.
 - **The purchases, `accounts` and `caller_settings` are read in one database snapshot**, by the account's work and by the own-exit and Max Loss checks. A settings copy is then seen whole or not at all. Reading them separately could pair the new Max Loss with a purchase read before its old rules were saved, and sell it at once.
-- **Max Loss works per purchase.** Each one is judged by its own rules and its own fill price, and only its contracts are sold. Contracts with no recorded purchase use the account's Max Loss. If the broker holds fewer than our purchases add up to, the newest purchases count as the ones still held, as own targets do today.
+- **Max Loss works per purchase.** Each one is judged by its own rules and its own fill price, and only its contracts are sold. [A limit in dollars](#max-loss-in-dollars) is shared by some purchases. Contracts with no recorded purchase use the account's Max Loss. If the broker holds fewer than our purchases add up to, the newest purchases count as the ones still held, as own targets do today.
 - **If the rules can't be read, Max Loss uses the last complete set it read.** With none, it does not fall back to the account's settings for a purchase that may have its own. It alerts and tries again at the next check.
 
-**"Copy settings" between brokers** is specified in spec 0003 (#22, read at `b6a5249`). In one transaction it writes:
+#### Max Loss in dollars
+
+This is the default; the owner may still change it. Within one broker account, open purchases **of the same contract, from the same Caller, with the same dollar limit** share that limit:
+
+- Their gains and losses are added up, each from its own fill price and only for the contracts still open. At the limit all of them are sold, each by its own sale.
+- **A purchase whose saved `exit_rules` hold a different dollar limit is left out.** It is judged by its own limit, together with any others that have that same one. Its loss does not count toward the rest, and their sale does not sell it.
+- **If its saved rules differ only in other ways**, such as targets or a limit in %, it still shares the dollar limit. If its saved dollar limit is off, it is in no group and has no dollar protection.
+- **Different limits add up.** One purchase saved at $200 and another at today's $300 can lose $500 together.
+- A limit in % still judges each purchase alone. Whichever limit is reached first sells.
+- A purchase whose fill price can't be read is left out until it can. The others are still judged.
+- **Applying today's settings to a purchase can put it in a group that is already at its limit.** Before the user confirms, the dashboard says which positions Max Loss would sell at once.
+
+#### Copying settings between brokers
+
+**"Copy settings"** is specified in spec 0003 (#22, read at `b6a5249`). In one transaction it writes:
 
 - the ticked settings, on the destination's `accounts` row and in its `caller_settings`;
 - `exit_rules` on each open buy there that the change would affect, holding the rules that applied until then, so the copy can't sell it at once. This includes buys that are waiting, sending or not filled, and leaves rules saved by an earlier copy alone;
@@ -218,7 +232,7 @@ Both settings belong to the broker account, and their names come from [#34](http
 
 **Order of work.** Until the trader has all of this, the mapper keeps returning `failed` with `missing_price`, as #21 does now. First #34's settings and quote-based limit, rounded down, and the three guards; then the mapper change. Alerts already judged `failed` are not judged again.
 
-#34 builds this for this repo's trader, and `callout-trader` takes its code and names, `limitFromQuote` included. **One thing must change in the copy: #34 rounds the limit up**, on the standard grid, which can go past the slippage. It has to round down on the contract's own step and refuse a limit below the quote.
+#34 builds this for this repo's trader, and `callout-trader` takes its code and names, `limitFromQuote` included. As of `397c9d5` it rounds the limit down and refuses one below the quote, as this spec asks.
 
 ### One work item per account
 
@@ -423,16 +437,17 @@ This gate blocks **live orders**, not code. #25 tracks the evidence; each row ne
 | Caller identity | One RelayDesk signal is one Caller | Map signals to Callers by hand |
 | Auth and rate limits | A full session with unattended refresh and no `429` | Not suitable for 24/5 |
 | Permission | Covers automatic trading, other users' accounts and the community's callouts | No-go for whatever it does not cover |
-| Broker | The tests below pass for that broker and kind of asset | See below |
+| Broker | The tests below pass for that broker and kind of asset. Robinhood's need the owner's approval first. | That asset stays off at that broker, or gets the slower Max Loss retry; see below |
 
 #### Broker tests before live orders
 
-These could not be confirmed from code or docs. Alpaca's run on a paper account. **Robinhood has no paper account here**, so its tests need real orders of one cheap contract and the owner's approval first.
+These could not be confirmed from code or docs. Alpaca's run on a paper account. **Robinhood has no paper account here, so its tests need real orders.** They are required before any Robinhood account goes live, and none is placed until the owner approves it (decided on 2026-12-29). The orders and their costs are [below](#robinhood-the-real-orders-needed).
 
 | Test | Alpaca paper | Robinhood live | If it fails |
 | --- | --- | --- | --- |
 | Send a used id again: while the order works, after it filled, was cancelled and was refused, an hour later, and with a smaller quantity | Options, stock | Options, stock | The broker stays "not proven": Max Loss waits 30 seconds before a retry. With no list of orders either, that asset can't trade live. |
-| Cut the connection during a send, then time how long the order takes to show up | Options, stock | Options | Raise the 30 seconds above the longest time seen |
+| Send a used id again with another order type: a limit sale, then a market sale | Options, stock | Options | The broker stays "not proven" |
+| Cut the connection during a send, then time how long the order takes to show up | Options, stock | Options, stock | Raise the 30 seconds above the longest time seen |
 | Time how long the position takes to change after a fill | Options, stock | Options, stock | The same |
 | Sell more than the account holds, and more than is free while another sale works, marked as closing | Options, stock | Options, stock | No-go for that asset: nothing at the broker would stop a second sale |
 | Cancel an order that is working, partly filled, and filling at that moment. Read it until it ends. | Options, stock | Options | No-go if an order can be neither cancelled nor read |
@@ -440,6 +455,40 @@ These could not be confirmed from code or docs. Alpaca's run on a paper account.
 | Look for our `ref_id` in the order list | Not needed | Options | Keep matching by contract, side, quantity and time |
 
 Alpaca's live service can differ from paper, so its first live order repeats the first test.
+
+#### Robinhood: the real orders needed
+
+**The contract:** a stock or ETF put with a strike of $5 or less, an ask of $0.05 or less, $0.01 price steps and at least a week to expiry. One contract then costs at most $5. A put, because if Robinhood ever let us sell one we don't hold, the loss on a put is limited and on a call it is not. If no contract fits, the costs are worked out again and approved again.
+
+The tests run in regular hours, one at a time, from a script that never retries by itself. Orders at $0.01 are meant to rest unfilled and are cancelled afterwards. "Most it could cost" assumes that every order is accepted and filled, duplicates included, and that every contract ends up worthless.
+
+| # | Test | Smallest order | Most it could cost |
+| --- | --- | --- | --- |
+| 1 | Same id again while the order works, after it was cancelled, and an hour later | Buy 1 at $0.01, sent 4 times | $4 |
+| 2 | Same id with a smaller quantity | Buy 2 at $0.01, then 1 | $3 |
+| 3 | Same id after a refusal | Buy 1 at $0.015, which is off the price steps, then at $0.01 | $2.50 |
+| 4 | Cut the connection during a send, and time when the order shows up | Buy 1 at $0.01, 5 runs | $5 |
+| 5 | Same id after a fill, and time when the position changes | Buy 1 at up to $0.05, sent twice | $10 |
+| 6 | Cancel an order that is filling or partly filled | Buy 2 at up to $0.05, up to 3 runs, because a partial fill can't be forced | $30 |
+| 7 | Same id with another order type | Buy 2 at up to $0.05. Sell 1 with a limit far above the market, then the same id as a market sale of 1. | $10 |
+| 8 | Sell while our own buy of that contract works | Buy 1 at $0.01, then sell 1 left from test 5 | $1 |
+| 9 | Sell more than the account holds, and more than is free | Hold exactly 1, buying it at up to $0.05 if none is left. Sell 2 with a limit far above the market. Then sell 1 with such a limit, and 1 more. Each is cancelled at once if accepted. | $5 if refused, as expected. If one were accepted, filled and could not be bought back: another **$500**, the strike times 100. Testing stops there. |
+| 10 | Look for our `ref_id` in the order list | No order; uses those above | $0 |
+
+**Together they can cost at most $70.50, plus about $0.10 in [fees](https://robinhood.com/us/en/support/articles/trading-fees-on-robinhood/) for each contract bought and sold.** Only an accepted oversell in test 9 could cost more. If Robinhood refuses the duplicates and the $0.01 orders don't fill, at most $45 is spent on contracts, and what they sell for comes back.
+
+**Robinhood stock** needs its own tests before the trader sends any stock order there, Max Loss included. Until then Max Loss does not cover stock held at Robinhood, and the dashboard has to say so. The adapter must first be able to list and cancel stock orders. These use one whole share of a stock at $5 or less, in an account **without margin**, because Robinhood [allows short sales only with margin](https://robinhood.com/us/en/support/articles/short-selling/):
+
+| # | Test | Smallest order | Most it could cost |
+| --- | --- | --- | --- |
+| 1 | Same id again while the order works, after it was cancelled, and an hour later | Buy 1 at half the price, sent 4 times | $10 |
+| 2 | Same id with a smaller quantity | Buy 2 at half the price, then 1 | $7.50 |
+| 3 | Same id after a refusal | Buy 1 at half the price plus half a cent, then without it | $5.01 |
+| 4 | Cut the connection during a send, and time when the order shows up | Buy 1 at half the price, 5 runs | $12.50 |
+| 5 | Same id after a fill, and time when the position changes | Buy 1 at the ask, sent twice | $10 |
+| 6 | Sell more than the account holds, and more than is free | Holding 1: sell 2 at twice the price. Then sell 1 at that price, and 1 more. | Nothing if refused, as expected. A short sale that went through would have **no fixed maximum**, so this never runs in a margin account. |
+
+Tests 1 to 5 can cost at most $45.01.
 
 ## Testing Decisions
 
@@ -451,6 +500,7 @@ Alpaca's live service can differ from paper, so its first live order repeats the
 - **Who trades**: one test per cell of the table, through the pipeline with a fake broker. Include an unfollowed account that holds a purchase, one whose position was closed in the broker's app, and two Callers in the same contract.
 - **Per broker account**: one login with two brokers and one callout. One follows the Caller and buys, the other doesn't and gets no trade. With both following, each uses its own size, limits and no-price setting. With one broker hung, the other still submits on time.
 - **Saved exit rules**: one account, one Caller, two purchases, only the first with `exit_rules`. An exit on time, a late exit, a possible exit, a target and a Max Loss breach each follow the right rules for each purchase. Copying a 20% Max Loss onto a position down 25% sells nothing, including when the copy commits in the middle of a Max Loss check. A later edit reaches that position only if the user accepts the offer. A live account with one open purchase lacking Max Loss fails the live check.
+- **Max Loss in dollars**: with a $200 limit, two purchases of one contract from one Caller, each down $120, are both sold. They are not sold if they came from different Callers, sit on different broker accounts, or if one has a saved $300 limit. One down $250 and one up $100 are kept. A purchase with a saved limit of off is never sold by the others' limit.
 - **Size**: the same entry with and without a share count, contract count or dollar amount buys the same quantity.
 - **No-price seam**: one unpriced event, one account with the setting off and one with it on, gives one skip and one limit buy within that account's slippage. No quote, a zero quote and a failed quote read each send nothing, on arrival and on approval. After rounding, in either adapter, the limit is never above the maximum and never below the quote; when no price step fits between them, nothing is sent.
 - **No unbounded buy**: hand `submitOrder` a market buy and a limit buy with no price, and insert both as trades. Every one is refused and the fake broker receives nothing.
@@ -485,7 +535,6 @@ Alpaca's live service can differ from paper, so its first live order repeats the
 - **Should a slightly late exit sell by itself?** This spec always asks. The alternative is to sell automatically up to a set age, such as 15 minutes: fewer stranded positions while the user is away, at a price further from the Caller's.
 - **How does a user hear about a late exit with the dashboard closed?** Notifications outside the browser are out of scope in spec 0003, so as specified they would not. Max Loss, if set, is the only protection until one exists.
 - **What if an Average looks like an entry?** No known field marks one. Suggested until a capture settles it: a repeat entry from the same Caller in a contract the account still holds from them waits for approval.
-- **Is a Max Loss in dollars per purchase or per contract?** Per purchase, as spec 0003 needs, two purchases of one contract can together lose twice the limit. Suggested: add up the purchases of a contract that come from the same Caller under the same rules.
 - **Is 90 days right for raw events, and what is deleted if permission ends?** Suggested: stop the worker, delete every `raw` payload, and keep our own trades and verdicts.
 
 **Known limits:**
