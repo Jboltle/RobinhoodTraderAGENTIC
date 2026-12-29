@@ -169,7 +169,11 @@ describe('mapRelayDeskAlertToCallout — entries with no price', () => {
 
 describe('mapRelayDeskAlertToCallout — entries with no contract', () => {
   it.each([
-    ['nothing at all', { symbol: null, contract: null, direction: null, alertPrice: null }, 'entry names no contract, so it does not say what to buy'],
+    [
+      'nothing at all',
+      { symbol: null, contract: null, direction: null, alertPrice: null },
+      'entry names no contract, so it does not say what to buy',
+    ],
     ['only a symbol', { contract: undefined }, 'entry for XYZ names no contract, so it does not say what to buy'],
   ])('refuses an entry that names %s', (_case, override, reason) => {
     expect(mapRelayDeskAlertToCallout({ ...entry, ...override })).toEqual({
@@ -202,8 +206,31 @@ describe('mapRelayDeskAlertToCallout — entries labelled unlike any observed en
 
 describe('mapRelayDeskAlertToCallout — prices that are not a plain positive decimal string', () => {
   it.each([
-    '', ' ', '0', '0.00', '0.001', '0.0000001', '-1.25', '+1.25', '$1.25', '1,250.00', '1.25-1.40', '1.2.5', '.5', '1.',
-    ' 1.25', '1.25\n', '1e2', '0x10', 'NaN', 'Infinity', '9'.repeat(400), 1.25, 0, true, ['1.25'],
+    '',
+    ' ',
+    '0',
+    '0.00',
+    '0.001',
+    '0.0000001',
+    '-1.25',
+    '+1.25',
+    '$1.25',
+    '1,250.00',
+    '1.25-1.40',
+    '1.2.5',
+    '.5',
+    '1.',
+    ' 1.25',
+    '1.25\n',
+    '1e2',
+    '0x10',
+    'NaN',
+    'Infinity',
+    '9'.repeat(400),
+    1.25,
+    0,
+    true,
+    ['1.25'],
   ])('fails %j instead of trading at market', (alertPrice) => {
     expect(mapRelayDeskAlertToCallout({ ...entry, alertPrice })).toEqual({
       disposition: 'failed',
@@ -220,7 +247,11 @@ describe('mapRelayDeskAlertToCallout — messages', () => {
     expect(mapRelayDeskAlertToCallout(management)).toEqual({
       disposition: 'callout',
       kind: 'trim',
-      target: { kind: 'contract', ticker: 'XYZ', option: { optionType: 'call', strike: 100, expiration: '2026-03-19' } },
+      target: {
+        kind: 'contract',
+        ticker: 'XYZ',
+        option: { optionType: 'call', strike: 100, expiration: '2026-03-19' },
+      },
       soldTotal: { totalSoldSoFar: 3, totalSize: 15 },
     });
   });
@@ -237,9 +268,14 @@ describe('mapRelayDeskAlertToCallout — messages', () => {
     });
   });
 
-  it.each(['no_entry_recognized', 'parser_unrecognized', null])('reads exits under reason code %j too', (reasonCode) => {
-    expect(mapRelayDeskAlertToCallout(message('Fully out of XYZ', { reasonCode }))).toMatchObject({ kind: 'full_exit' });
-  });
+  it.each(['no_entry_recognized', 'parser_unrecognized', null])(
+    'reads exits under reason code %j too',
+    (reasonCode) => {
+      expect(mapRelayDeskAlertToCallout(message('Fully out of XYZ', { reasonCode }))).toMatchObject({
+        kind: 'full_exit',
+      });
+    }
+  );
 
   it('files an Average as not a callout: followers never copy one', () => {
     expect(mapRelayDeskAlertToCallout(message('Averaged down on XYZ'))).toEqual({
@@ -261,7 +297,8 @@ describe('mapRelayDeskAlertToCallout — messages', () => {
     expect(mapRelayDeskAlertToCallout(message(text))).toEqual({
       disposition: 'failed',
       code: 'management_message',
-      reason: 'message about a position the Caller already holds, with no action we can read; possible exit, not traded',
+      reason:
+        'message about a position the Caller already holds, with no action we can read; possible exit, not traded',
     });
   });
 

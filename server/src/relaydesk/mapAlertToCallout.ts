@@ -121,7 +121,11 @@ function judgeMessage(raw: unknown, { reasonCode }: RelayDeskActivityItem): Rela
     case 'close_or_trim':
       return { disposition: 'callout', ...reading };
     case 'average':
-      return { disposition: 'not_callout', kind: 'average', reason: 'the Caller averaged into a position; never copied' };
+      return {
+        disposition: 'not_callout',
+        kind: 'average',
+        reason: 'the Caller averaged into a position; never copied',
+      };
     case 'unclear':
       return failed('exit_unmatched', `message ${reading.problem}; possible exit, not traded`);
     case 'no_action':

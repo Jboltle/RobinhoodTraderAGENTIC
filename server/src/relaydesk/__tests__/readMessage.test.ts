@@ -9,7 +9,12 @@ import { readMessage, type MessageReading } from '../readMessage.js';
 const AT = new Date('2026-01-05T15:30:00.000Z');
 
 const read = (text: string, options: { at?: Date; isTruncated?: boolean; isRecap?: boolean } = {}): MessageReading =>
-  readMessage({ text, occurredAt: options.at ?? AT, isTruncated: options.isTruncated ?? false, isRecap: options.isRecap ?? false });
+  readMessage({
+    text,
+    occurredAt: options.at ?? AT,
+    isTruncated: options.isTruncated ?? false,
+    isRecap: options.isRecap ?? false,
+  });
 
 const contract = (ticker: string, strike: number, optionType: 'call' | 'put', expiration: string) => ({
   kind: 'contract',
@@ -23,12 +28,32 @@ describe('readMessage — bot cards', () => {
   it.each([
     ['a trim card', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold **3 of 15** @ **$1.069** · **12** still running.', 'trim'],
     ['a trim card at a loss', '✂️ TRIM -15% — XYZ 100C · Jan 16\nSold 3 of 15 @ $0.14', 'trim'],
-    ['a trim card under a header', 'EXAMPLE TRADES · LIVE DESK\n✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 3 of 15', 'trim'],
+    [
+      'a trim card under a header',
+      'EXAMPLE TRADES · LIVE DESK\n✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 3 of 15',
+      'trim',
+    ],
     ['a trim card on one line', 'EXAMPLE TRADES · LIVE DESK ✂️ TRIM +25% — XYZ 100C · Jan 16 Sold 3 of 15', 'trim'],
-    ['a trim card that closes the position', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 15 of 15 · avg $0.76 · **position closed**', 'full_exit'],
-    ['a closing card with nothing running', '✂️ TRIM +25% — XYZ 100C · Jan 16\nPosition closed · 0 still running', 'full_exit'],
-    ['a trim card that sold 15 of 15 without saying it closed', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 15 of 15', 'full_exit'],
-    ['a trim and a sold-all card in one message', '✂️ TRIM — XYZ 100C · Jan 16\n🏁 SOLD ALL — XYZ 100C · Jan 16', 'full_exit'],
+    [
+      'a trim card that closes the position',
+      '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 15 of 15 · avg $0.76 · **position closed**',
+      'full_exit',
+    ],
+    [
+      'a closing card with nothing running',
+      '✂️ TRIM +25% — XYZ 100C · Jan 16\nPosition closed · 0 still running',
+      'full_exit',
+    ],
+    [
+      'a trim card that sold 15 of 15 without saying it closed',
+      '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 15 of 15',
+      'full_exit',
+    ],
+    [
+      'a trim and a sold-all card in one message',
+      '✂️ TRIM — XYZ 100C · Jan 16\n🏁 SOLD ALL — XYZ 100C · Jan 16',
+      'full_exit',
+    ],
     ['an update that adds a full exit', 'Close or Trim & Set SL to BE\nXYZ 100C 2026-01-16\nFully out', 'full_exit'],
     ['a sold-all card', '🏁 SOLD ALL +38% — XYZ 100C · Jan 16', 'full_exit'],
     ['a trimming card', 'Trimming XYZ 100 C 1/16\n**Value:** ***@2.80***', 'trim'],
@@ -38,9 +63,15 @@ describe('readMessage — bot cards', () => {
   });
 
   it.each([
-    ['a gain update', '🚀 +10% — XYZ 100C · Jan 16\n$0.395 → $0.445 · +12.7% (+$5.00/contract)\nClose or trim & set SL to breakeven.'],
+    [
+      'a gain update',
+      '🚀 +10% — XYZ 100C · Jan 16\n$0.395 → $0.445 · +12.7% (+$5.00/contract)\nClose or trim & set SL to breakeven.',
+    ],
     ['a one-line gain update', '🚀 +25% — XYZ 100C · Jan 16 Close or trim & set SL to breakeven'],
-    ['an update with a P/L line', '@Pro\nClose or Trim & Set SL to BE\nXYZ 100C 2026-01-16\n0.71  →  0.9   P/L: +26.76% ($19.00)\n@Example - LIVE DASHBOARD'],
+    [
+      'an update with a P/L line',
+      '@Pro\nClose or Trim & Set SL to BE\nXYZ 100C 2026-01-16\n0.71  →  0.9   P/L: +26.76% ($19.00)\n@Example - LIVE DASHBOARD',
+    ],
     ['an update that adds TRIM', 'Close or Trim & Set SL to BE\nTRIM TRIM\n\nXYZ 100C 2026-01-16'],
     ['an update that adds RUNNERS ONLY', 'Close or Trim & Set SL to BE\nRUNNERS ONLY\n\nXYZ 100C 2026-01-16'],
     ['an update under "Trimming most"', 'Trimming most\n\nClose or Trim & Set SL to BE\nXYZ 100C 2026-01-16'],
@@ -49,7 +80,8 @@ describe('readMessage — bot cards', () => {
   });
 
   it('reads an averaging card, whatever trim targets it lists', () => {
-    const card = "➕ AVERAGING DOWN — XYZ 100C · 0DTE\nAdded 25 @ $0.295\nNew Avg: `$0.39`\nTrim Targets (new avg):\n25%   $0.488";
+    const card =
+      '➕ AVERAGING DOWN — XYZ 100C · 0DTE\nAdded 25 @ $0.295\nNew Avg: `$0.39`\nTrim Targets (new avg):\n25%   $0.488';
     expect(read(card)).toEqual({ kind: 'average' });
   });
 
@@ -66,9 +98,15 @@ describe('readMessage — bot cards', () => {
     ['sold more than the total size', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 16 of 15'],
     ['sold none', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 0 of 15'],
     ['states two totals', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 3 of 15\nSold 6 of 15'],
-    ['closes the position after selling part of it', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 3 of 15 · position closed'],
+    [
+      'closes the position after selling part of it',
+      '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 3 of 15 · position closed',
+    ],
     ['sold it all with contracts still running', '✂️ TRIM +25% — XYZ 100C · Jan 16\nSold 15 of 15 · 3 still running'],
-    ['closes the position with contracts still running', '✂️ TRIM +25% — XYZ 100C · Jan 16\nPosition closed · 3 still running'],
+    [
+      'closes the position with contracts still running',
+      '✂️ TRIM +25% — XYZ 100C · Jan 16\nPosition closed · 3 still running',
+    ],
     ['sells all with contracts still running', '🏁 SOLD ALL — XYZ 100C · Jan 16\n3 still running'],
     ['names a second contract', '✂️ TRIM — XYZ 100C · Jan 16\nNext up: XYZ 110C'],
     ['names a date that does not exist', '🏁 SOLD ALL — XYZ 100C · Feb 30'],
@@ -107,9 +145,12 @@ describe("readMessage — the Caller's own words", () => {
     expect(read('Fully out of XYZ, nothing left')).toMatchObject({ kind: 'full_exit', target: XYZ });
   });
 
-  it.each(['Averaged down on XYZ', 'Added more XYZ here', 'New avg on XYZ is 1.75'])('reads %j as averaging', (text) => {
-    expect(read(text)).toEqual({ kind: 'average' });
-  });
+  it.each(['Averaged down on XYZ', 'Added more XYZ here', 'New avg on XYZ is 1.75'])(
+    'reads %j as averaging',
+    (text) => {
+      expect(read(text)).toEqual({ kind: 'average' });
+    }
+  );
 
   it.each([
     'Good morning everyone',
@@ -223,7 +264,11 @@ describe('readMessage — which trade', () => {
 
   it('reads a date well behind the message as next year, and one just behind as past', () => {
     const december = new Date('2026-12-29T15:30:00.000Z');
-    expect(read('Trimmed XYZ 100C 1/15', { at: december })).toMatchObject({ target: { option: { expiration: '2027-01-15' } } });
-    expect(read('Trimmed XYZ 100C 12/24', { at: december })).toMatchObject({ target: { option: { expiration: '2026-12-24' } } });
+    expect(read('Trimmed XYZ 100C 1/15', { at: december })).toMatchObject({
+      target: { option: { expiration: '2027-01-15' } },
+    });
+    expect(read('Trimmed XYZ 100C 12/24', { at: december })).toMatchObject({
+      target: { option: { expiration: '2026-12-24' } },
+    });
   });
 });

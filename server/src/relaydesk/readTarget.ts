@@ -40,7 +40,8 @@ const SOLD_TICKER =
   /\b(?:[Oo]ut of|OUT OF|[Cc]los(?:ed|ing)|CLOSED|[Ee]xit(?:ed|ing)?|EXIT(?:ED)?|[Tt]rimm(?:ed|ing)|TRIMMED|[Ss]old|SOLD)\s+(?:(?:my|the|all|half|some|most|of)\s+)*\$?([A-Z]{1,5})\b/g;
 
 /** "XYZ 100C", "$XYZ $97.5p", "XYZ 100 C"; the ticker may be missing. */
-const COMPACT_STRIKE = /(?:\$?\b([A-Z]{1,6})\s+|\$([A-Za-z]{1,6})\s+)?(?<![\d.])\$?(\d+(?:\.\d+)?)(?:\s?([CP])|([cp]))\b/g;
+const COMPACT_STRIKE =
+  /(?:\$?\b([A-Z]{1,6})\s+|\$([A-Za-z]{1,6})\s+)?(?<![\d.])\$?(\d+(?:\.\d+)?)(?:\s?([CP])|([cp]))\b/g;
 /** "XYZ 100 calls". Without the ticker, "3 calls" would be a count. */
 const SPELLED_STRIKE = /(?:\b([A-Z]{1,6})|\$([A-Za-z]{1,6}))\s+\$?(\d+(?:\.\d+)?)\s?(calls?|puts?)\b/gi;
 const TYPE_WORD = /\b(calls|puts)\b/gi;
@@ -65,7 +66,10 @@ const DOTTED_DATE_CARD = /^(\s*Trimming \$?[A-Z]{1,6} \d+(?:\.\d+)? [CP] \d{1,2}
 export function readTarget(message: string, occurredAt: Date): TargetReading {
   if (VAGUE_DATE.test(message)) return { problem: 'gives a date in words' };
 
-  const { expirations, rest } = extractDates(message.replace(DOTTED_DATE_CARD, '$1/$2').replace(FRACTION, ' '), newYorkDate(occurredAt));
+  const { expirations, rest } = extractDates(
+    message.replace(DOTTED_DATE_CARD, '$1/$2').replace(FRACTION, ' '),
+    newYorkDate(occurredAt)
+  );
   const [expiration, ...otherExpirations] = expirations;
   if (expiration === null) return { problem: 'names a date that does not exist' };
   if (otherExpirations.length > 0) return { problem: 'names more than one expiration' };
@@ -92,7 +96,10 @@ export function readTickers(text: string): Set<string> {
     ...readStrikes(text).flatMap(({ ticker }) => ticker ?? []),
   ];
   // Beside a contract or a cashtag, other capitals are mostly headers ("LIVE DESK").
-  const others = explicit.length > 0 ? [...text.matchAll(SOLD_TICKER)].map(([, ticker = '']) => ticker) : (text.match(BARE_TICKER) ?? []);
+  const others =
+    explicit.length > 0
+      ? [...text.matchAll(SOLD_TICKER)].map(([, ticker = '']) => ticker)
+      : (text.match(BARE_TICKER) ?? []);
   return new Set([...explicit, ...others.filter(isTickerWord)]);
 }
 
@@ -143,13 +150,21 @@ function extractDates(text: string, today: string): { expirations: Set<string | 
     return ' ';
   };
   const rest = text
-    .replace(ISO_DATE, (_match, year: string, month: string, day: string) => take(toDate(Number(year), Number(month), Number(day))))
-    .replace(NUMERIC_DATE, (_match, month: string, day: string, year: string) => take(toDate(fullYear(year), Number(month), Number(day))))
-    .replace(YEARLESS_DATE, (_match, month: string, day: string) => take(nearestDate(Number(month), Number(day), today)))
+    .replace(ISO_DATE, (_match, year: string, month: string, day: string) =>
+      take(toDate(Number(year), Number(month), Number(day)))
+    )
+    .replace(NUMERIC_DATE, (_match, month: string, day: string, year: string) =>
+      take(toDate(fullYear(year), Number(month), Number(day)))
+    )
+    .replace(YEARLESS_DATE, (_match, month: string, day: string) =>
+      take(nearestDate(Number(month), Number(day), today))
+    )
     .replace(NAMED_DATE, (_match, name: string, day: string, shortYear?: string, longYear?: string) => {
       const month = MONTHS.indexOf(name.toLowerCase()) + 1;
       const year = shortYear ?? longYear;
-      return take(year === undefined ? nearestDate(month, Number(day), today) : toDate(fullYear(year), month, Number(day)));
+      return take(
+        year === undefined ? nearestDate(month, Number(day), today) : toDate(fullYear(year), month, Number(day))
+      );
     })
     .replace(SAME_DAY, () => take(today));
   return { expirations: expirations.has(null) ? new Set([null]) : expirations, rest };

@@ -89,15 +89,29 @@ const DOUBTS: readonly (readonly [problem: string, pattern: RegExp])[] = [
   ['is conditional', /\b(?:if|unless|once|when|wen|until|till|in case|depending|assuming)\b/i],
   [
     'is a plan or a suggestion',
-    /\b(?:might|may(?!\s*\d)|maybe|can|could|would|should|will|shall|gonna|wanna|going to|plan(?:s|ning)?|look(?:ing)? to|want|consider(?:ing)?|think(?:ing)?|about to|ready|soon|later|next|wait(?:ing)?|possibly|probably|likely|hop(?:e|ed|ing)|let'?s|try(?:ing)?|to (?:trim|sell|close|exit|take|get out))\b|\w'll\b/i,
+    /\b(?:might|may(?!\s*\d)|maybe|can|could|would|should|will|shall|possibly|probably|likely|let'?s)\b|\w'll\b/i,
+  ],
+  [
+    'is a plan or a suggestion',
+    /\b(?:gonna|wanna|going to|plan(?:s|ning)?|look(?:ing)? to|want|consider(?:ing)?|think(?:ing)?|about to|try(?:ing)?)\b/i,
+  ],
+  [
+    'is a plan or a suggestion',
+    /\b(?:ready|soon|later|next|wait(?:ing)?|hop(?:e|ed|ing)|to (?:trim|sell|close|exit|take|get out))\b/i,
   ],
   ['is negated', /\b(?:not|no|never|without|nor|neither|yet|cannot|(?:do|did|does|is|was|have|has|wo|ca)nt)\b|n't\b/i],
   ['offers a choice', /\bor\b|\b(?:close|trim|sell|exit|hold)\s*\/\s*(?:close|trim|sell|exit|hold)\b/i],
   ['asks a question', /\?/],
   ["may be about someone else's trade", /\b(?:anyone|everyone|everybody|someone|those|who|you guys|he|she|they)\b/i],
   ['looks back at an earlier day', /\b(?:yesterday|last (?:week|month|time|year)|recap)\b/i],
-  ['names a level for a sale that may not have happened', /\b(?:trim|sell|exit|close)(?:\s+\S+){0,3}?\s*(?:\bat|@|\baround|\bnear)\s*[-+$]?\d/i],
-  ['also opens a position', /\b(?:bought|buying|bto|re-?ent(?:er|ry)\w*|enter(?:ed|ing)|new entry|roll(?:ed|ing)|back in)\b/i],
+  [
+    'names a level for a sale that may not have happened',
+    /\b(?:trim|sell|exit|close)(?:\s+\S+){0,3}?\s*(?:\bat|@|\baround|\bnear)\s*[-+$]?\d/i,
+  ],
+  [
+    'also opens a position',
+    /\b(?:bought|buying|bto|re-?ent(?:er|ry)\w*|enter(?:ed|ing)|new entry|roll(?:ed|ing)|back in)\b/i,
+  ],
   ['is about a spread', /\b(?:spreads?|condors?|butterfl(?:y|ies)|strangles?|straddles?|legs?)\b/i],
 ];
 
@@ -110,7 +124,10 @@ export function readMessage(message: Message): MessageReading {
   const words = text.replace(CLOSE_OR_TRIM_CARD, ' ');
   const isCloseOrTrim = words !== text;
 
-  const totals = [...words.matchAll(SOLD_TOTAL)].map(([, sold, size]) => ({ totalSoldSoFar: Number(sold), totalSize: Number(size) }));
+  const totals = [...words.matchAll(SOLD_TOTAL)].map(([, sold, size]) => ({
+    totalSoldSoFar: Number(sold),
+    totalSize: Number(size),
+  }));
   const soldTotal = totals[0] ?? null;
   const isSoldOut = soldTotal !== null && soldTotal.totalSoldSoFar === soldTotal.totalSize;
 
@@ -122,7 +139,8 @@ export function readMessage(message: Message): MessageReading {
   const isAverage = AVERAGE.test(words);
   const isSale = isFullExit || isTrim || isCloseOrTrim;
 
-  if (!isSale && !SALE_TALK.test(words) && !mayLeave(tickers, words)) return { kind: isAverage ? 'average' : 'no_action' };
+  if (!isSale && !SALE_TALK.test(words) && !mayLeave(tickers, words))
+    return { kind: isAverage ? 'average' : 'no_action' };
 
   if (message.isTruncated) return unclear('may be a sale, but is cut off');
   if (message.isRecap) return unclear('looks back at an earlier day');
@@ -181,7 +199,8 @@ const mayLeave = (tickers: ReadonlySet<string>, words: string): boolean =>
 const isSameTotal = (a: SoldTotal, b: SoldTotal | undefined): boolean =>
   a.totalSoldSoFar === b?.totalSoldSoFar && a.totalSize === b.totalSize;
 
-const isPossibleTotal = ({ totalSoldSoFar, totalSize }: SoldTotal): boolean => totalSoldSoFar > 0 && totalSoldSoFar <= totalSize;
+const isPossibleTotal = ({ totalSoldSoFar, totalSize }: SoldTotal): boolean =>
+  totalSoldSoFar > 0 && totalSoldSoFar <= totalSize;
 
 function keepsSome(words: string, fullExit: RegExp): boolean {
   const isStillRunning = [...words.matchAll(STILL_RUNNING)].some(([, count]) => Number(count) > 0);
