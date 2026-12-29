@@ -199,3 +199,16 @@ it('a reject that loses to an approve says so instead of claiming nothing was se
   expect(rejected.body).not.toMatch(/no order submitted/i);
   expect((await stored()).kind).toBe('submitted');
 });
+
+it('approving a sell with nothing left to sell loses to a reject that is saved first', async () => {
+  const broker = hold({ ...PRICED, side: 'sell', assetType: 'equity', option: null });
+  broker.getPositions.mockImplementationOnce(async () => {
+    expect((await post('reject', otherProcess)).statusCode).toBe(200);
+    return [];
+  });
+
+  expect((await post('approve')).statusCode).toBe(409);
+
+  expect(broker.placeOrder).not.toHaveBeenCalled();
+  expect((await stored()).reason).not.toContain('already closed');
+});

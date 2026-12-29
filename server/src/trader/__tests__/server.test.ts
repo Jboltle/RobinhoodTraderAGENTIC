@@ -459,7 +459,9 @@ describe('/api/trades/:messageId/approve|reject', () => {
       parkSell();
       harness.fakeBroker(ACCOUNT_ID).getPositions.mockResolvedValue([]);
 
-      expect((await approve()).json()).toMatchObject({ decision: { kind: 'rejected' } });
+      const closed = { kind: 'rejected', reason: expect.stringContaining('this position was already closed') };
+      expect((await approve()).json()).toMatchObject({ decision: closed });
+      expect((await harness.db.listDecisions(ACCOUNT_ID, 1))[0]).toMatchObject(closed);
       expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).not.toHaveBeenCalled();
     });
 
