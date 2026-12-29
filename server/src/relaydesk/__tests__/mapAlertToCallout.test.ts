@@ -1,7 +1,7 @@
 /**
- * Every fixture value is invented. The entry and commentary fixtures follow the
- * shape observed on Dec 29, 2026 (docs/research/relaydesk-signal-shape.md). The
- * exit fixture is a guess: no exit or trim has been observed.
+ * Every fixture value is invented. All but the exit fixture follow the shape
+ * observed on Dec 29, 2026 (docs/research/relaydesk-signal-shape.md). The exit
+ * fixture is a guess: no exit or trim has been observed.
  */
 import { describe, expect, it } from 'vitest';
 
@@ -10,6 +10,7 @@ import { checkRisk, NO_TRADES_YET } from '../../trader/pipeline/riskFilter.js';
 import commentary from '../__fixtures__/commentary.placeholder.json' with { type: 'json' };
 import entry from '../__fixtures__/entry.placeholder.json' with { type: 'json' };
 import exit from '../__fixtures__/exit.placeholder.json' with { type: 'json' };
+import management from '../__fixtures__/management.placeholder.json' with { type: 'json' };
 import { mapRelayDeskAlertToCallout } from '../mapAlertToCallout.js';
 
 const DURING_MARKET_HOURS = new Date('2026-12-29T15:30:00Z');
@@ -103,6 +104,7 @@ describe('mapRelayDeskAlertToCallout — incomplete or contradictory entries', (
   ])('fails an entry with %s', (_case, override, reason) => {
     expect(mapRelayDeskAlertToCallout({ ...entry, ...override })).toEqual({
       disposition: 'failed',
+      code: 'invalid_alert',
       reason: expect.stringContaining(reason),
     });
   });
@@ -115,8 +117,29 @@ describe('mapRelayDeskAlertToCallout — prices that are not a plain positive de
   ])('fails %j instead of trading at market', (alertPrice) => {
     expect(mapRelayDeskAlertToCallout({ ...entry, alertPrice })).toEqual({
       disposition: 'failed',
+      code: 'invalid_alert',
       reason: expect.stringContaining('alertPrice'),
     });
+  });
+});
+
+describe('mapRelayDeskAlertToCallout — messages about a position already held', () => {
+  const MANAGEMENT_VERDICT = {
+    disposition: 'failed',
+    code: 'management_message',
+    reason: 'message about a position the Caller already holds; possible exit, not traded',
+  };
+
+  it('fails visibly under its own code, apart from malformed alerts', () => {
+    expect(mapRelayDeskAlertToCallout(management)).toEqual(MANAGEMENT_VERDICT);
+  });
+
+  it.each([
+    ['a complete entry', entry],
+    ['an entry with an unreadable price', { ...entry, alertPrice: 'n/a' }],
+    ['an exit naming a contract', exit],
+  ])('never trades %s labelled management', (_case, item) => {
+    expect(mapRelayDeskAlertToCallout({ ...item, reasonCode: 'management' })).toEqual(MANAGEMENT_VERDICT);
   });
 });
 
@@ -131,6 +154,7 @@ describe('mapRelayDeskAlertToCallout — everything else', () => {
   it('fails an exit visibly instead of dropping it or buying it', () => {
     expect(mapRelayDeskAlertToCallout(exit)).toEqual({
       disposition: 'failed',
+      code: 'unsupported_event',
       reason: 'unsupported event type exit names a contract',
     });
   });
@@ -140,6 +164,6 @@ describe('mapRelayDeskAlertToCallout — everything else', () => {
   });
 
   it.each([null, undefined, 'entry', [], {}, { ...entry, id: '' }])('fails malformed input %j', (raw) => {
-    expect(mapRelayDeskAlertToCallout(raw).disposition).toBe('failed');
+    expect(mapRelayDeskAlertToCallout(raw)).toMatchObject({ disposition: 'failed', code: 'invalid_alert' });
   });
 });

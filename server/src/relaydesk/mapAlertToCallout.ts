@@ -4,6 +4,7 @@ import { CalloutSchema, optionLabel, type Callout } from '../shared/types.js';
 import type { MessageDisposition } from '../trader/db.js';
 import {
   RELAYDESK_ENTRY_EVENT,
+  RELAYDESK_MANAGEMENT_REASON,
   RelayDeskActivityItemSchema,
   RelayDeskAlertSchema,
   type RelayDeskAlert,
@@ -11,6 +12,15 @@ import {
 
 /** Structured fields are validated, not inferred, so no minConfidence setting may reject them. */
 const STRUCTURED_CONFIDENCE = 1;
+
+/** Why an item failed. Stable: counts and filters key on these, not on the reason text. */
+export type RelayDeskFailureCode =
+  /** A missing, malformed or contradictory field: a real mapping failure. */
+  | 'invalid_alert'
+  /** Names a contract under an event type we do not map. */
+  | 'unsupported_event'
+  /** About a position the Caller already holds: a possible exit, often just an update. */
+  | 'management_message';
 
 /**
  * The verdict on one RelayDesk activity item. `missed` is absent: staleness is
@@ -24,7 +34,12 @@ export type RelayDeskVerdict =
       readonly alert: RelayDeskAlert;
     }
   | {
-      readonly disposition: Extract<MessageDisposition, 'not_callout' | 'failed'>;
+      readonly disposition: Extract<MessageDisposition, 'not_callout'>;
+      readonly reason: string;
+    }
+  | {
+      readonly disposition: Extract<MessageDisposition, 'failed'>;
+      readonly code: RelayDeskFailureCode;
       readonly reason: string;
     };
 
@@ -34,16 +49,20 @@ export type RelayDeskVerdict =
  */
 export function mapRelayDeskAlertToCallout(raw: unknown): RelayDeskVerdict {
   const item = RelayDeskActivityItemSchema.safeParse(raw);
-  if (!item.success) return failed(item.error);
+  if (!item.success) return invalidAlert(item.error);
 
-  const { eventType, contract } = item.data;
+  const { eventType, reasonCode, contract } = item.data;
+  // Before the entry check, so a management item can never trade whatever its event type.
+  if (reasonCode === RELAYDESK_MANAGEMENT_REASON) {
+    return failed('management_message', 'message about a position the Caller already holds; possible exit, not traded');
+  }
   if (eventType !== RELAYDESK_ENTRY_EVENT) return judgeNonEntry(eventType, contract);
 
   const alert = RelayDeskAlertSchema.safeParse(raw);
-  if (!alert.success) return failed(alert.error);
+  if (!alert.success) return invalidAlert(alert.error);
 
   const callout = CalloutSchema.safeParse(toEntryCallout(alert.data));
-  if (!callout.success) return failed(callout.error);
+  if (!callout.success) return invalidAlert(callout.error);
 
   return { disposition: 'callout', callout: callout.data, alert: alert.data };
 }
@@ -58,7 +77,7 @@ function judgeNonEntry(eventType: string | null | undefined, contract: unknown):
   if (contract === null || contract === undefined) {
     return { disposition: 'not_callout', reason: `event type ${label} names no contract` };
   }
-  return { disposition: 'failed', reason: `unsupported event type ${label} names a contract` };
+  return failed('unsupported_event', `unsupported event type ${label} names a contract`);
 }
 
 function toEntryCallout(alert: RelayDeskAlert): z.input<typeof CalloutSchema> {
@@ -82,7 +101,10 @@ function toEntryCallout(alert: RelayDeskAlert): z.input<typeof CalloutSchema> {
   };
 }
 
-const failed = (error: z.ZodError): RelayDeskVerdict => ({
+const failed = (code: RelayDeskFailureCode, reason: string): RelayDeskVerdict => ({
   disposition: 'failed',
-  reason: z.prettifyError(error),
+  code,
+  reason,
 });
+
+const invalidAlert = (error: z.ZodError): RelayDeskVerdict => failed('invalid_alert', z.prettifyError(error));

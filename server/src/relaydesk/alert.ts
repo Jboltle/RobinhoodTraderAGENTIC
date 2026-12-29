@@ -23,8 +23,12 @@ const PriceTextSchema = z
 export const RelayDeskActivityItemSchema = z.object({
   id: ExternalIdSchema,
   eventType: z.string().nullish(),
+  reasonCode: z.string().nullish(),
   contract: z.unknown(),
 });
+
+/** RelayDesk's label for a message about a position the Caller already holds. */
+export const RELAYDESK_MANAGEMENT_REASON = 'management';
 
 /** "XYZ 2027-03-19 100 CALL" */
 const CONTRACT_TEXT =
