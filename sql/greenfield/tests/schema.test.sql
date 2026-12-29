@@ -453,7 +453,7 @@ select pg_temp.check_now();
 select pg_temp.assert(pg_temp.open_quantity('d1') = 2, 'a sale counts before the broker has answered');
 update public.exit_lots set gain_pcts = '{25,50}' where exit_trade_id = pg_temp.id('d5');
 select pg_temp.assert(
-  (select array_agg(target order by target) = array[30, 75]
+  (select array_agg(target order by target) = array[30, 75]::numeric[]
      from unnest(array[25, 30, 50.0, 75]) target
     where not exists (select from public.exit_lots
                        where entry_trade_id = pg_temp.id('d1') and target = any (gain_pcts))),
