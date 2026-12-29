@@ -15,6 +15,7 @@ import {
   TRADER_URL,
   authHeadersFor,
   fetchSettings,
+  reportUnauthorized,
   type AccountsResponse,
   type TradeSettings,
   type TradeSettingsInput,
@@ -63,6 +64,7 @@ async function putSettings(
     body: JSON.stringify(body),
   })
   if (!res.ok) {
+    if (res.status === 401) reportUnauthorized()
     throw new Error(`PUT ${path} failed: ${res.status} ${await res.text()}`)
   }
   const { settings: saved } = (await res.json()) as { settings: TradeSettings }

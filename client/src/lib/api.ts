@@ -44,6 +44,11 @@ export function setUnauthorizedHandler(handler: () => void): void {
   onUnauthorized = handler
 }
 
+/** For the requests that do not go through `request` below: the stream and a settings save. */
+export function reportUnauthorized(): void {
+  onUnauthorized()
+}
+
 /**
  * Mirrors VIEWED_ACCOUNT_HEADER, ACCOUNT_CHANGED_CODE and
  * ACCOUNT_NOT_NAMED_CODE in server/src/trader/auth.ts.
@@ -646,14 +651,14 @@ export interface Session {
 }
 
 /**
- * Exchange an invited email for a session token. Unauthenticated on purpose:
+ * Exchange an email and its password for a session token. Unauthenticated on purpose:
  * this is where the session comes from.
  */
-export async function login(email: string): Promise<Session> {
+export async function login(email: string, password: string): Promise<Session> {
   const res = await fetch(`${TRADER_URL}/api/auth/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email }),
+    body: JSON.stringify({ email, password }),
   })
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as { error?: string } | null

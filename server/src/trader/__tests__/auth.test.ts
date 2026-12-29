@@ -5,8 +5,10 @@
  * multi-tenant refactor. Each one must now 401 without a live session token,
  * while /health and the sign-in route stay open.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { hashPassword } from '../credentials.js';
+import { MAX_ATTEMPTS_PER_ADDRESS } from '../signInLimiter.js';
 import { firstAccountId } from './fakeDb.js';
 import { makeHarness, type Harness } from './harness.js';
 
@@ -81,73 +83,125 @@ describe('routes that must stay open', () => {
 
 });
 
-const signIn = (body: Record<string, unknown>) =>
+const PASSWORD = 'correct horse battery';
+const WRONG_PASSWORD = 'incorrect horse battery';
+/** No scrypt check finishes this fast, and a reply that skipped it always does. */
+const FASTEST_PASSWORD_CHECK_MS = 20;
+
+let passwordHash: string;
+beforeAll(async () => {
+  passwordHash = await hashPassword(PASSWORD);
+});
+
+const signIn = (body: Record<string, unknown>, headers: Record<string, string> = {}) =>
   harness.app.inject({
     method: 'POST',
     url: '/api/auth/login',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     payload: JSON.stringify(body),
   });
 
+const settingsStatus = async (token: string): Promise<number> =>
+  (await harness.as(token, { method: 'GET', url: '/api/settings' })).statusCode;
+
 describe('POST /api/auth/login', () => {
-  it('is open, and trades an existing account email for a working token', async () => {
-    const response = await signIn({ email: 'User@Example.com' });
+  beforeEach(() => harness.db.setPassword(USER.id, passwordHash));
+
+  it('trades an email and its password for a working token', async () => {
+    const response = await signIn({ email: 'User@Example.com', password: PASSWORD });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ email: USER.email });
-
-    const settings = await harness.as(response.json().token, { method: 'GET', url: '/api/settings' });
-    expect(settings.statusCode).toBe(200);
+    expect(await settingsStatus(response.json().token)).toBe(200);
   });
 
-  it('creates the account at an invited email first sign-in, and reuses it after', async () => {
+  it('answers a wrong password, no password set, an invite and a stranger alike, after the same work', async () => {
+    harness.db.addUser({ id: 'user-2', email: 'no-password@example.com' }, 'another-token');
     harness.db.allowEmail('invited@example.com');
+    const createSession = vi.spyOn(harness.db, 'createSession');
+
+    const replies = [];
+    for (const email of [USER.email, 'no-password@example.com', 'invited@example.com', 'stranger@example.com']) {
+      const startedAt = performance.now();
+      const response = await signIn({ email, password: WRONG_PASSWORD });
+      expect(performance.now() - startedAt).toBeGreaterThan(FASTEST_PASSWORD_CHECK_MS);
+      replies.push({ status: response.statusCode, body: response.body });
+    }
+
+    expect(replies[0]).toMatchObject({ status: 401 });
+    expect(new Set(replies.map((reply) => JSON.stringify(reply))).size).toBe(1);
+    expect(createSession).not.toHaveBeenCalled();
+    // Typing an invited email neither creates its user nor chooses its password.
     expect(await harness.db.findUserByEmail('invited@example.com')).toBeNull();
-
-    const first = await signIn({ email: 'invited@example.com' });
-    expect(first.statusCode).toBe(200);
-    const account = await harness.db.findUserByEmail('invited@example.com');
-    expect(account).not.toBeNull();
-
-    const again = await signIn({ email: 'invited@example.com' });
-    expect(again.statusCode).toBe(200);
-    expect(await harness.db.findUserByEmail('invited@example.com')).toEqual(account);
   });
 
-  it('gives an invited email its own account at first sign-in, with the default settings', async () => {
-    harness.db.allowEmail('invited@example.com');
-    const { token } = (await signIn({ email: 'invited@example.com' })).json() as { token: string };
-    const invited = (await harness.db.findUserByEmail('invited@example.com'))!;
-
-    const account = await harness.db.getSelectedAccount(invited.id);
-    expect(account).toMatchObject({ userId: invited.id, adapter: 'robinhood', institution: 'robinhood' });
-
-    const settings = await harness.as(token, { method: 'GET', url: '/api/settings' });
-    expect(settings.statusCode).toBe(200);
-    expect(settings.json()).toMatchObject({ settings: { executionMode: 'approval', followedCallerIds: [] } });
-    const status = await harness.as(token, { method: 'GET', url: '/api/broker/status' });
-    expect(status.json()).toMatchObject({ connected: false });
-  });
-
-  it('refuses an email that is neither an account nor invited, and creates nothing', async () => {
-    const response = await signIn({ email: 'stranger@example.com' });
-    expect(response.statusCode).toBe(403);
-    expect(response.json()).toEqual({ error: 'this email is not invited' });
-    expect(await harness.db.findUserByEmail('stranger@example.com')).toBeNull();
+  it('refuses the email alone, and tells a page from before the change to reload', async () => {
+    const response = await signIn({ email: USER.email });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error).toMatch(/reload/i);
   });
 
   it('rejects a body without a valid email', async () => {
-    expect((await signIn({})).statusCode).toBe(400);
-    expect((await signIn({ email: 'not-an-email' })).statusCode).toBe(400);
+    expect((await signIn({ password: PASSWORD })).statusCode).toBe(400);
+    expect((await signIn({ email: 'not-an-email', password: PASSWORD })).statusCode).toBe(400);
   });
+
+  it('setting a new password ends every session and retires the old password', async () => {
+    const first = (await signIn({ email: USER.email, password: PASSWORD })).json().token;
+    const second = (await signIn({ email: USER.email, password: PASSWORD })).json().token;
+
+    await harness.db.setPassword(USER.id, await hashPassword('a different password'));
+
+    expect(await settingsStatus(first)).toBe(401);
+    expect(await settingsStatus(second)).toBe(401);
+    expect((await signIn({ email: USER.email, password: PASSWORD })).statusCode).toBe(401);
+    expect((await signIn({ email: USER.email, password: 'a different password' })).statusCode).toBe(200);
+  });
+
+  it('a password reset while the old one is being checked leaves no session behind', async () => {
+    const newHash = await hashPassword('a different password');
+    const createSession = harness.db.createSession.bind(harness.db);
+    vi.spyOn(harness.db, 'createSession').mockImplementation(async (...args) => {
+      await harness.db.setPassword(USER.id, newHash);
+      return createSession(...args);
+    });
+
+    const response = await signIn({ email: USER.email, password: PASSWORD });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).not.toHaveProperty('token');
+  });
+
+  it('says nothing about the database when it cannot be read', async () => {
+    vi.spyOn(harness.db, 'findPassword').mockRejectedValue(new Error('Failed query: select secret'));
+    const response = await signIn({ email: USER.email, password: PASSWORD });
+    expect(response.statusCode).toBe(503);
+    expect(response.body).not.toContain('select');
+  });
+
+  it("stops one address guessing, by the proxy's header, without stopping the user elsewhere", async () => {
+    const guess = (index: number) =>
+      signIn(
+        { email: USER.email, password: WRONG_PASSWORD },
+        // The forwarded list is not what is counted, so varying it gains nothing.
+        { 'x-real-ip': '203.0.113.7', 'x-forwarded-for': `198.51.100.${index}` }
+      );
+    for (let index = 0; index < MAX_ATTEMPTS_PER_ADDRESS; index++) {
+      expect((await guess(index)).statusCode).toBe(401);
+    }
+    const limited = await signIn({ email: USER.email, password: PASSWORD }, { 'x-real-ip': '203.0.113.7' });
+    expect(limited.statusCode).toBe(429);
+    expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
+
+    const elsewhere = await signIn({ email: USER.email, password: PASSWORD }, { 'x-real-ip': '203.0.113.8' });
+    expect(elsewhere.statusCode).toBe(200);
+  }, 20_000);
 });
 
 describe('POST /api/auth/logout', () => {
   it('makes that token stop working', async () => {
-    const token = (await signIn({ email: USER.email })).json().token;
+    await harness.db.setPassword(USER.id, passwordHash);
+    const token = (await signIn({ email: USER.email, password: PASSWORD })).json().token;
     const loggedOut = await harness.as(token, { method: 'POST', url: '/api/auth/logout' });
     expect(loggedOut.statusCode).toBe(200);
-
-    const after = await harness.as(token, { method: 'GET', url: '/api/settings' });
-    expect(after.statusCode).toBe(401);
+    expect(await settingsStatus(token)).toBe(401);
   });
 });

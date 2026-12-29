@@ -17,6 +17,7 @@
     "relaydesk:dry-run": "tsx src/relaydesk/index.ts --dry-run",
     "listener": "cd listener && uv run python -m listener",
     "connect": "tsx src/scripts/rhConnect.ts",
+    "password:set": "tsx src/scripts/setPassword.ts",
     "auth:reset": "tsx src/scripts/rhResetAuth.ts",
     "test": "vitest run",
     "test:watch": "vitest",

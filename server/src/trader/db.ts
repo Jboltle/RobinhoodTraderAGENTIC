@@ -21,8 +21,10 @@
  *                       reached (adapter, adapter_data), its credentials as
  *                       ciphertext, and its trade settings as typed columns
  *                       (defaults mirror TradeSettingsSchema). One direct
- *                       Robinhood account per user, created at first sign-in
- *   sessions            signed-in browsers by token hash, fk -> users
+ *                       Robinhood account per user, created with the user
+ *   user_passwords      one password hash per user; no row, no sign-in
+ *   sessions            signed-in browsers by token hash, fk -> users and the
+ *                       password they signed in with
  *   trades              per-account decision audit log, fk -> accounts and
  *                       users; one row per account per message
  *   messages            raw Discord archive written by the Listener
@@ -30,10 +32,10 @@
  *                       (disposition/parse/processed_at); the poller's work
  *                       queue AND the feed source
  *   callers / recaps / recap_insights   shared, no user scope
- *   allowed_emails      invite list: an email here gets its users row at first
- *                       sign-in
+ *   allowed_emails      invite list: an email here gets its users row when its
+ *                       password is first set
  */
-import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import { DrizzleQueryError, and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 import { config } from '../shared/config.js';
@@ -70,6 +72,7 @@ import {
   sessions,
   trackedCallouts,
   trades,
+  userPasswords,
   users,
 } from './db/schema.js';
 import { realizedOptionPnl } from './dailyLoss.js';
@@ -206,6 +209,13 @@ export const unknownOrder = (order: SubmittedOrder, approvedAt: string): Approva
 export interface AuthUser {
   readonly id: string;
   readonly email: string | null;
+}
+
+/** A user's password as stored: never leaves the sign-in route. */
+export interface StoredPassword {
+  readonly id: string;
+  readonly hash: string;
+  readonly user: AuthUser;
 }
 
 /** A live session: its user and the account that user's dashboard and Settings show. */
@@ -406,11 +416,16 @@ export interface TraderDb {
   // ---- Auth ------------------------------------------------------------------
 
   /**
-   * The user a sign-in names: the one with this email, created on the spot,
-   * with their Robinhood account, when the email is on the invite list. Null
-   * when it is neither.
+   * The user to give a password to: the one with this email, created on the
+   * spot, with their Robinhood account, when the email is on the invite list.
+   * Null when it is neither. Only for an operator's command: a request to sign
+   * in creates nobody.
    */
   userForSignIn(email: string): Promise<AuthUser | null>;
+  /** The password of the user with this email; null for no such user or none set. */
+  findPassword(email: string): Promise<StoredPassword | null>;
+  /** Set or replace the user's password, ending every session they have. */
+  setPassword(userId: string, passwordHash: string): Promise<void>;
   /** AuthSession.account for a user known by id rather than by token (the CLI scripts). */
   getSelectedAccount(userId: string): Promise<AccountRow | null>;
   /** Every account the user owns. Never another user's. */
@@ -439,8 +454,11 @@ export interface TraderDb {
     settingsFromAccountId: string,
     ids: { readonly externalAccountId: string; readonly accountNumber: string; readonly isPaper: boolean }
   ): Promise<AccountRow>;
-  /** Start a session for `token` (only its hash is stored), ending at `expiresAt`. */
-  createSession(userId: string, token: string, expiresAt: Date): Promise<void>;
+  /**
+   * Start a session for `token` (only its hash is stored), ending at
+   * `expiresAt`. Throws when `password` has been replaced since it was read.
+   */
+  createSession(password: StoredPassword, token: string, expiresAt: Date): Promise<void>;
   /** End the session for `token`, if it exists. */
   deleteSession(token: string): Promise<void>;
   findUserByEmail(email: string): Promise<AuthUser | null>;
@@ -455,6 +473,15 @@ export interface TraderDb {
 const MESSAGES_CHANNEL = 'messages_captured';
 /** How long the startup probe gets to come back before notifications are written off. */
 const LISTEN_PROBE_TIMEOUT_MS = 5000;
+
+/**
+ * What the database said went wrong. A failed query's own message repeats the
+ * values it was given, a password hash among them, so it is never shown.
+ */
+export function databaseErrorReason(err: unknown): string {
+  const reason = err instanceof DrizzleQueryError ? err.cause : err;
+  return reason instanceof Error ? reason.message : 'the query failed';
+}
 
 /** Apply the additive schema changes in db/startupSchema.ts, on a short-lived connection. */
 export async function ensureTraderSchema(): Promise<void> {
@@ -1333,12 +1360,41 @@ class DrizzleTraderDb implements TraderDb {
     });
   }
 
-  async createSession(userId: string, token: string, expiresAt: Date): Promise<void> {
+  async findPassword(email: string): Promise<StoredPassword | null> {
+    const [row] = await this.db
+      .select({
+        id: userPasswords.id,
+        hash: userPasswords.passwordHash,
+        user: { id: users.id, email: users.email },
+      })
+      .from(userPasswords)
+      .innerJoin(users, eq(users.id, userPasswords.userId))
+      .where(eq(users.email, email.trim().toLowerCase()))
+      .limit(1);
+    return row ?? null;
+  }
+
+  async setPassword(userId: string, passwordHash: string): Promise<void> {
+    // A new row rather than an update: the sessions hang off the old one's id
+    // and go with it, a sign-in that is checking the old password included.
+    await this.db.transaction(async (tx) => {
+      await tx.delete(userPasswords).where(eq(userPasswords.userId, userId));
+      await tx.insert(userPasswords).values({ userId, passwordHash });
+    });
+  }
+
+  async createSession(password: StoredPassword, token: string, expiresAt: Date): Promise<void> {
+    const userId = password.user.id;
     // A new sign-in is also when the user's expired sessions are cleared out.
     await this.db
       .delete(sessions)
       .where(and(eq(sessions.userId, userId), lt(sessions.expiresAt, new Date())));
-    await this.db.insert(sessions).values({ tokenHash: hashSessionToken(token), userId, expiresAt });
+    await this.db.insert(sessions).values({
+      tokenHash: hashSessionToken(token),
+      userId,
+      passwordId: password.id,
+      expiresAt,
+    });
   }
 
   async deleteSession(token: string): Promise<void> {
