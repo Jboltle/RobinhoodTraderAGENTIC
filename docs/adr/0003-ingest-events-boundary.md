@@ -102,6 +102,16 @@ payload's fields in
   ticker alone is not enough while a trade may be missing from our records. That
   means during a catch-up, with an unacknowledged gap, with an earlier event of
   that Caller still unjudged, or with an entry in that ticker we couldn't read.
+- **"Sold X of Y" is a running total, not the size of the latest sale.** Compared
+  with the highest total so far in that trade, it only shows whether the Caller
+  sold something new:
+  - X equal to Y is always a Sell, and a higher X is one trim;
+  - the same X sells nothing, even if Y grew, and is `not_callout`;
+  - an X or Y that went down, or an X above Y, is `failed` with
+    `exit_unmatched`.
+
+  Cards are compared in the order they were posted. One posted before a card
+  already judged trims nothing.
 - **Any other message that may be an exit sells nothing.** It is `failed` with
   `exit_unmatched`, and an account holding a purchase from that Caller that
   copies exits gets a notice to check it. Only the user's press then sells.
@@ -142,18 +152,18 @@ payload's fields in
   runs one at a time, in event order.
 - **Only the account's settings decide how much an entry buys.** A share count,
   contract count or dollar amount in the alert is ignored.
-- **A trim sells a share of what is left of each purchase, and never its last
-  contract** (owner's decision, Dec 29, 2026). That one stays until the Caller
-  is fully out, an own exit or Max Loss fires, or the user closes it.
-  - An automatic "Close or trim" update sells the user's own `closeOrTrimPct`,
-    each time one arrives. The setting has no default, and an account that
+- **Every trim sells the user's own % of what is left of each purchase, and
+  never its last contract** (owner's decision, Dec 29, 2026). That one stays
+  until the Caller is fully out, an own exit or Max Loss fires, or the user
+  closes it.
+  - The % is `closeOrTrimPct`. It applies to automatic "Close or trim" updates
+    and to the Caller's own trims alike. It has no default, and an account that
     copies exits needs it before it can trade.
-  - The Caller's own trim, such as "Sold 2 of 10", sells the share it states, or
-    half if it states none.
+  - A number in the message, such as "Sold 2 of 10", never sets a trim's size.
   - What is left is worked out while the purchase is locked, less every sale
     that is sending, working or unanswered. Two quick updates therefore never
     count the same contracts twice.
-  - #18 has the rest, under "How much a trim sells": fractions, waiting updates
+  - #18 has the rest, under "How much a trim sells": fractions, waiting trims
     and trims beside other exits.
 - **An unpriced entry is skipped unless the account turned it on.**
   - Off, the default: `risk_rejected` with `no_stated_price`.
@@ -342,7 +352,8 @@ record.
   makes a random one inside the call and resends by itself after most errors,
   and Alpaca's sends no id.
 - #23 has the tables and checks this needs, as of `26d0fea`, except
-  `caller_signals`, the feed on each event, `caller_trims` and `closeOrTrimPct`.
+  `caller_signals`, the feed and the "Sold X of Y" numbers on each event,
+  `caller_trims` and `closeOrTrimPct`.
 - #21 has to read messages. As of `4e3825c` it judges all of them `failed`.
 - In market hours, a callout the socket doesn't announce waits up to 5 seconds
   for the next check, plus the fetch. Outside them a check runs every 4 minutes,
@@ -368,14 +379,10 @@ Capture has shown usable entries, and exits only as text. These need an answer
 first:
 
 1. **Exits.** All 3,870 messages about open positions in the capture are text,
-   with no contract in a fixed field.
-   - A full session of messages, checked by hand, must show no sale of the wrong
-     contract, and nothing read as an exit that wasn't one. If it fails, exits
-     are not copied live, and live accounts need own exits, or both, with a Max
-     Loss.
-   - Is "Sold 2 of 10" that sale, or the total so far? If it is a total, each
-     trim must sell only the difference, or later trims sell too much. This has
-     to be known before the Caller's own trims are built.
+   with no contract in a fixed field. A full session of messages, checked by
+   hand, must show no sale of the wrong contract, and nothing read as an exit
+   that wasn't one. If it fails, exits are not copied live, and live accounts
+   need own exits, or both, with a Max Loss.
 2. **Averages.** No field separates one from a new entry, and an Average must
    never be copied. So a second entry from the same feed waits for approval
    while the account still holds that contract from it.
