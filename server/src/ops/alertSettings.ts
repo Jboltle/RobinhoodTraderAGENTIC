@@ -9,6 +9,9 @@ const log = createLogger('ops:settings');
 
 const MS_PER_MINUTE = 60_000;
 const DEFAULT_STALE_MINUTES = 60;
+const MIN_STALE_MINUTES = 5;
+/** One full session. More than this delays the alert by days. */
+const MAX_STALE_MINUTES = 390;
 /** Healthchecks accepts a ping sent to one of these without counting it as a success. */
 const PING_ACTION_SUFFIX = /\/(start|log|fail)\/?$/;
 
@@ -57,8 +60,10 @@ function readStaleMinutes(raw: string | undefined): number {
   const value = raw?.trim();
   if (!value) return DEFAULT_STALE_MINUTES;
   const minutes = Number(value);
-  if (Number.isFinite(minutes) && minutes > 0) return minutes;
-  log.error('INGEST_STALE_AFTER_MINUTES is not a positive number; using the default', {
+  if (minutes >= MIN_STALE_MINUTES && minutes <= MAX_STALE_MINUTES) return minutes;
+  log.error('INGEST_STALE_AFTER_MINUTES is not a number in the allowed range; using the default', {
+    minMinutes: MIN_STALE_MINUTES,
+    maxMinutes: MAX_STALE_MINUTES,
     defaultMinutes: DEFAULT_STALE_MINUTES,
   });
   return DEFAULT_STALE_MINUTES;

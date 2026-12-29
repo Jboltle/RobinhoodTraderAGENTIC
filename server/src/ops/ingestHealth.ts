@@ -17,6 +17,8 @@ import type { OneOffAlerts } from './oneOffAlert.js';
 const log = createLogger('ops:ingest');
 
 const MS_PER_MINUTE = 60_000;
+/** Longer than a restart takes, first report included. */
+const RESTART_ALLOWANCE_MS = 10 * MS_PER_MINUTE;
 
 /** When the newest ingested row was stored, by our clock; null when there is none. */
 export type LatestRowSource = () => Promise<Date | null>;
@@ -38,9 +40,9 @@ export function startIngestMonitor(options: IngestMonitorOptions): () => void {
     pingUrl,
     check: async () => {
       const latest = await latestRowAt();
-      const silentMs = latest === null ? Infinity : marketMsBetween(latest, new Date());
-      const verdict = judgeIngestFreshness(latest, silentMs, staleAfterMs);
-      if (isReminderDue(silentMs)) {
+      const now = new Date();
+      const verdict = judgeIngestFreshness(latest, now, staleAfterMs);
+      if (latest !== null && isReminderDue(latest, now)) {
         log.error('ingest is still stale', { summary: verdict.summary });
         void oneOffAlerts.send(`Still stale. ${verdict.summary}`);
       }
@@ -49,8 +51,9 @@ export function startIngestMonitor(options: IngestMonitorOptions): () => void {
   });
 }
 
-function judgeIngestFreshness(latest: Date | null, silentMs: number, staleAfterMs: number): HealthVerdict {
+function judgeIngestFreshness(latest: Date | null, now: Date, staleAfterMs: number): HealthVerdict {
   if (latest === null) return { healthy: false, summary: 'Nothing has ever been ingested.' };
+  const silentMs = marketMsBetween(latest, now);
   const silentMinutes = Math.floor(silentMs / MS_PER_MINUTE);
   return {
     healthy: silentMs <= staleAfterMs,
@@ -63,12 +66,17 @@ function judgeIngestFreshness(latest: Date | null, silentMs: number, staleAfterM
  * The check notifies once and then stays down, so without this a false alarm on
  * a quiet afternoon would hide an outage the next morning.
  */
-function createReminderSchedule(staleAfterMs: number): (silentMs: number) => boolean {
-  // Null until the first look, so that a restart does not repeat a reminder.
+function createReminderSchedule(staleAfterMs: number): (latest: Date, now: Date) => boolean {
+  const thresholdsPassed = (latest: Date, at: Date): number =>
+    Math.floor(marketMsBetween(latest, at) / staleAfterMs);
+
   let thresholdsSeen: number | null = null;
-  return (silentMs) => {
-    const thresholds = Math.floor(silentMs / staleAfterMs);
-    const isDue = thresholdsSeen !== null && thresholds > Math.max(thresholdsSeen, 1);
+  return (latest, now) => {
+    const thresholds = thresholdsPassed(latest, now);
+    // After a restart, look back far enough to catch a reminder that fell due
+    // while nothing was running. At worst one is sent twice.
+    thresholdsSeen ??= thresholdsPassed(latest, new Date(now.getTime() - RESTART_ALLOWANCE_MS));
+    const isDue = thresholds > Math.max(thresholdsSeen, 1);
     thresholdsSeen = thresholds;
     return isDue;
   };
