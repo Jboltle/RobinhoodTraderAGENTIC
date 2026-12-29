@@ -445,6 +445,7 @@ server/
 supabase/
 ├── config.toml        local stack config (ports shifted off the CLI defaults)
 └── migrations/        the schema; portable to a hosted project with `db push`
+sql/greenfield/        starting schema for the RelayDesk-only repo; nothing here applies it
 client/                web dashboard (TanStack Start)
 ```
 
