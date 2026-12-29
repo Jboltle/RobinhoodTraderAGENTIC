@@ -132,7 +132,7 @@ flowchart TB
 ### 4.4 Mapper (v1)
 
 - Ingest filter: `eventType === 'entry'` (extend when exit/trim shapes confirmed in JSONL).
-- Parse `contract` e.g. `"CRWV 2027-01-15 60 CALL"` → `OptionContract`; `direction` → call/put; `alertPrice` → reference price.
+- Parse `contract` e.g. `"ACME 2026-06-20 50 CALL"` → `OptionContract`; `direction` → call/put; `alertPrice` → reference price.
 
 ---
 
