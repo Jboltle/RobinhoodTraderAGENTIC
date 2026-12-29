@@ -50,13 +50,13 @@ The worker sends these once, through `worker-notices`. One alert can hold severa
 | `FEED ADDED` | A feed posted its first entry and got the Caller in the alert, or none if its name says "test" | If that Caller is really one we already have, [move the feed](#move-a-feed-to-another-caller). If it is a test feed under another name, [block its buys](#block-or-allow-a-feeds-buys) |
 | `FEED RENAMED` | The name changed by more than its risk label. The feed kept its Caller | Check in RelayDesk that the same person still posts there. If not, move the feed |
 | `FEED RENAMED`, with a test name | The feed kept its Caller and its exits still count, but nothing is bought from it | Nothing if the name is right for now: buys start again when it is renamed back. Check whether the Caller opened a trade meanwhile that we didn't copy |
-| `UNKNOWN FEED` | A message, maybe an exit, came from a feed that has posted no entry yet. It sold nothing | **Look at it at once.** Find the message and its Caller in RelayDesk. If it is an exit, tell the people who hold that trade. Then [add the feed](#add-a-feed) |
+| `UNKNOWN FEED` | A message, maybe an exit, came from a feed that has posted no entry yet. It sold nothing | **Look at it at once.** Find the message and its Caller in RelayDesk. Then [add the feed](#add-a-feed). If the trader has judged the message as a possible exit, that also opens a missed-exit notice for everyone who holds that trade and copies the Caller's exits. The exit itself still sells nothing |
 
 `UNKNOWN FEED` comes once per feed until the worker restarts, so a second message from the same feed gives no second alert. Add the feed instead of waiting for its first entry.
 
 ## Changes by hand
 
-The worker never changes the Caller of a feed that has a row, so a correction stays. Stored events and trades follow the feed to its Caller. None of these changes starts a trade, and an exit that was already judged is not judged again.
+The worker never changes the Caller of a feed that has a row, so a correction stays. Stored events and trades follow the feed to its Caller. None of these changes starts a trade, and an exit that was already judged is not judged again. Only a feed's **first** Caller opens missed-exit notices. After moving a feed from one Caller to another, check by hand whether the right Caller's holders missed an exit.
 
 ### Add a feed
 
@@ -83,7 +83,7 @@ If anyone follows the old Caller or holds a trade from them, first follow "Corre
 
 ### Block or allow a feed's buys
 
-`is_test` blocks buys and keeps exits. If you set it on a feed whose name doesn't say "test", it stays on until you clear it, whatever the feed is called later.
+`is_test` blocks buys, also those waiting for approval, and keeps exits. If you set it on a feed whose name doesn't say "test", it stays on until you clear it, whatever the feed is called later.
 
 ```sql
 update caller_signals set is_test = true where signal_id = 'the-signal-id';
