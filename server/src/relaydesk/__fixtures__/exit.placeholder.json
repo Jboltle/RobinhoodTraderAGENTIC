@@ -1,0 +1,11 @@
+{
+  "id": "placeholder-activity-exit",
+  "alertId": "placeholder-alert-2",
+  "eventType": "exit",
+  "signalId": "placeholder-signal-1",
+  "signalName": "Placeholder Caller",
+  "symbol": "CRWV",
+  "contract": "CRWV 2027-01-15 60 CALL",
+  "direction": "call",
+  "alertPrice": 6.1
+}

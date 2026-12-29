@@ -1,0 +1,11 @@
+{
+  "id": "placeholder-activity-entry",
+  "alertId": "placeholder-alert-1",
+  "eventType": "entry",
+  "signalId": "placeholder-signal-1",
+  "signalName": "Placeholder Caller",
+  "symbol": "CRWV",
+  "contract": "CRWV 2027-01-15 60 CALL",
+  "direction": "call",
+  "alertPrice": 4.25
+}

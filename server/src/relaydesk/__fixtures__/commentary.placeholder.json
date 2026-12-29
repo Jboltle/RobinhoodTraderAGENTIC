@@ -1,0 +1,11 @@
+{
+  "id": "placeholder-activity-commentary",
+  "eventType": "source_message",
+  "signalId": "placeholder-signal-1",
+  "signalName": "Placeholder Caller",
+  "symbol": null,
+  "contract": null,
+  "direction": null,
+  "alertPrice": null,
+  "reasonCode": "no_entry_recognized"
+}
