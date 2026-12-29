@@ -33,9 +33,9 @@ payload's fields in
 | --- | --- | --- |
 | `ingest_events` | Worker, insert only | `external_id` (unique), `occurred_at`, `caller_id`, a caller label, `raw` |
 | `callers` | Worker | One row per Caller under our own id, with RelayDesk's `signalId` beside it |
-| `ingest_gaps` (new, not in #23 yet) | Worker | Start, end and reason of a stretch it could not read |
+| `ingest_gaps` | Worker | Start, end and reason of a stretch it could not read |
 | `ingest_verdicts` | A trigger opens it with the event; then the trader | The claim, `disposition`, `code`, `reason`, `parse` (a Callout), `processed_at` |
-| Account work (new, not in #23 yet) | Trader | One row per account per event: state, attempts, last error |
+| `account_work` | Trader | One row per account per event: state, claim, attempts, last error |
 | `trades`, `exit_lots` | Trader | One decision per account per event, and the purchases each sell closes |
 
 ## Capture
@@ -69,6 +69,11 @@ payload's fields in
   each account decides what to do about it. Until the trader supports that, it
   stays `failed` with `missing_price`. A price that is present but unreadable,
   zero or negative is always `failed`.
+- **A message that may be an exit never sells anything by itself.** A sale needs
+  the Caller, the exact contract and whether it is a Trim or a Sell, all in
+  fixed fields. Text, a ticker alone, or holding only one position from that
+  Caller is never enough. Such a message is `failed`, and an account holding a
+  purchase from that Caller that copies exits gets a notice to check it.
 - **Age is checked after mapping, and matters differently for each side.** An
   event is late once it is more than two minutes old.
   - A late buy is `missed` and never bought.
@@ -114,8 +119,8 @@ payload's fields in
 - **Retries belong to the account.** A failure before the order is recorded,
   such as a broker that is down, retries that account's row only. Age is
   checked again just before sending, so work that turns late while retrying
-  follows the late rules above. An exit that arrives while its entry is still
-  waiting cancels the entry.
+  follows the late rules above. A Sell that arrives while its entry is still
+  waiting cancels the entry, whatever the exit choice.
 - **The row is saved before the order is sent.** The trader:
   1. commits the `trades` row, with its `exit_lots` for a sell and an order id
      we generate;
@@ -136,6 +141,9 @@ payload's fields in
   - "Not found" counts only after two good reads, both at least 30 seconds after
     sending, because an order can take time to show up.
   - "This id was already used" means the order arrived, not that it failed.
+  - A broker adapter sends an order once per call, buys included, and reports a
+    timeout or an answer it can't read as unknown. If it resent by itself, a
+    later refusal could hide a first order that arrived.
   - If none of this settles it, the user is told to check.
 - **Every sale but Max Loss reserves its contracts first.** Copied exits, own
   exits, buttons and approved sales can reach for the same contracts. In step 1
@@ -170,9 +178,14 @@ database.
   nor more than the broker's position less what working sales could still sell.
   If the position can't be read it sells nothing, alerts and tries again.
 - **A missing record does not stop it.** It tries to save first, waiting only
-  briefly for a lock. If that fails it saves without the purchase links. If that
-  fails too, **it sells anyway**, alerts the operator and saves the record as
-  soon as it can.
+  briefly for a lock. If that fails it saves without the purchase links. If the
+  database can't answer at all, **it sells anyway**, alerts the operator and
+  saves the record as soon as it can.
+- **A record that already exists is an answer, not a failed save.** Two traders
+  can overlap during a redeploy. If the `system_key` is taken, the other one is
+  making this sale, so this one reads that row and follows its order. If the
+  outcome of that order is unknown, it may retry with the same id, never a new
+  one.
 
 What prevents a double sale here is the order id, not our row. "The position is
 still there and no sale is working" is not enough, because an order that timed
@@ -186,7 +199,8 @@ out can exist before the broker shows it.
   that one. This also covers another exit's sale whose outcome is unknown: Max
   Loss retries it with that sale's id.
 - **The next number is used only when** the broker shows the last order ended
-  with contracts still held, or clearly refused the first attempt.
+  with contracts still held, or clearly refused the first attempt. A refusal
+  counts only if no attempt with that id had an unknown answer.
 - **How soon it retries depends on the broker.** One proven to refuse a used id
   is retried at once. Until a test proves it, Max Loss waits 30 seconds and
   needs two good reads that show no such order and an unchanged position. If
@@ -194,8 +208,13 @@ out can exist before the broker shows it.
   user is alerted.
 
 The id closes the gap only at a broker that refuses used ids, and none is proven
-yet. Until then, an order that first shows up after the retry can still sell a
-second time. Every sale is marked as closing a position, which should keep that
+yet. Until one is, two cases can still sell twice:
+
+- an order first shows up after the wait and the retry;
+- two traders overlap while the database can't answer, so neither sees the
+  other's record and both send.
+
+Every sale is marked as closing a position. That should keep a second sale
 within what the account holds, but it could take another purchase's contracts.
 
 ### Why saving first matters
@@ -237,15 +256,16 @@ record.
 - Code that treats a trade without a broker order id as never sent, such as
   the lot and open-order reads, has to change.
 - Both broker adapters have to accept an order id we saved. Today Robinhood's
-  makes a random one inside the call, and Alpaca's sends none.
-- #23 does not have all of this yet. #18 lists what is missing, under "Data".
+  makes a random one inside the call and resends by itself after most errors,
+  and Alpaca's sends no id.
+- #23 has the tables and checks this needs, as of `26d0fea`.
 - With polling alone a callout can be 30 seconds old before we see it.
 - After downtime, late buys land as `missed` and late exits wait for approval.
   Nothing late trades on its own, so an exit can sit until the user acts.
 - New events wait while the worker catches up, which can take ten minutes after
   a long outage. Entries posted meanwhile can be `missed`.
 - #31 reads back as described, as of `9b50c27`, but only logs a gap. Saving it
-  and alerting on it are still to be built.
+  in `ingest_gaps` and alerting on it are still to be built.
 - RelayDesk is a single point of failure. Alerts on stale ingest and on worker
   health are part of this design.
 - The worker only reads from RelayDesk, and the dashboard never calls it.
@@ -255,11 +275,12 @@ record.
 
 Capture has shown usable entries, and no exit. These need an answer first:
 
-1. **Exits.** The one message seen about an open position has no symbol or
-   contract. Either exits turn out to be readable, or the owner accepts own
-   exits only, meaning the trim ladder plus Max Loss.
-2. **Averages.** Nothing seen separates one from a new entry, and an Average
-   must never be copied.
+1. **Exits.** RelayDesk sends none we can act on. All 3,870 messages about open
+   positions in the capture are text, with no symbol or contract. Unless that
+   changes, a purchase on the Caller's exits alone closes only by hand or at its
+   Max Loss, so live accounts need own exits, or both, with a Max Loss.
+2. **Averages.** No field separates one from a new entry, and an Average must
+   never be copied. In the capture, 48 contracts got a second entry.
 3. **Ids.** Does an exit get its own `id`? If it reuses the entry's, it is
    dropped as a duplicate and `external_id` must become a compound key.
 4. **Edits.** The first write wins. Does an entry's contract or price ever
@@ -269,8 +290,9 @@ Capture has shown usable entries, and no exit. These need an answer first:
 6. **Delay.** Do callouts arrive well inside two minutes, and is
    `occurredAt` the time of the post?
 
-The brokers have to be tested too: whether each refuses a used id, how long a
-new order takes to show up, and whether it refuses to sell more than is held.
+The brokers have to be tested too: whether each refuses a used id, also when two
+orders with it arrive at the same moment, how long a new order takes to show up,
+and whether it refuses to sell more than is held.
 #18 lists the tests. Robinhood's need real orders, so the owner approves them
 first.
 
