@@ -8,7 +8,7 @@ An earlier draft of this file is on [PR #16](https://github.com/Jboltle/Robinhoo
 
 ## Where this is built
 
-The RelayDesk version is built in this repo on the branch `relaydesk` and runs in the Railway environment `RelayDesk`, with an empty database and the tables from [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23). **The live trader** is what runs from `main`. It stays as it is until the switch, apart from the sign-in change below.
+The RelayDesk version is built in this repo on the branch `relaydesk` and runs in the Railway environment `callout-trader`, with an empty database and the tables from [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23). **The live trader** is what runs from `main`. It stays as it is until the switch, apart from the sign-in change below.
 
 - **"Today" in this file means the code at `407a3bd`**, the head of `main` on Dec 29.
 - **Names:** `messageId` becomes `ingestEventId`, and `authorId` becomes `callerId`. This file uses the new names.
@@ -49,6 +49,7 @@ Made by the owner on 2026-12-29, in our words.
 | Users copy exits, use their own trim targets and close settings, or run both, where whichever comes first sells | As RelayDesk offers. See [Exits](#exits) |
 | Every RelayDesk close setting is offered, and the user turns on the ones they want | Breakeven, progressive, trailing and time stops, end-of-day close, and buttons on an open trade. See [Close settings](#close-settings) |
 | Own exits require a Max Loss | Applied to "both" as well |
+| A live broker requires a Max Loss with every choice, also when it only copies exits | See [Before trading live](#before-trading-live) |
 | The exit choice is an account default that a Caller can override | Follows from the two rows above |
 | An unfollowed Caller's exits still close what was copied from them, and never open anything | Applies when that Caller's exits are copied |
 | Copy how RelayDesk does position sizing and stop loss | |
@@ -60,7 +61,7 @@ Made by the owner on 2026-12-29, in our words.
 | The same call from two sources is bought from each | The user is told when they follow two. See [The same call from two feeds](#the-same-call-from-two-feeds) |
 | Another entry from the same source, in a contract the user still holds from it, waits for approval | See [Another entry in a contract you hold](#another-entry-in-a-contract-you-hold) |
 | A Caller's exit is copied by itself when its message names the contract, or a ticker in which that Caller has one open trade. Other exits are flagged for the user | See [Exits from messages](#exits-from-messages) and [Exits to check](#exits-to-check) |
-| Each trim sells a fixed % that the user sets, **of what is left**. That covers a Caller's own trim, such as "Sold 2 of 10", and every "Close or trim" update. Repeats keep trimming, and at least one contract stays until "fully out" or one of the user's own exits | No starting value, and required before exits are copied. The setting says all of this, and that many can arrive for one trade. See [How much a trim sells](#how-much-a-trim-sells) |
+| Each trim sells a fixed % that the user sets, **of what is left**. That covers a Caller's own trim, such as "Sold 2 of 10", and every "Close or trim" update. Repeats keep trimming. All buys of the same contract from one Caller on that broker count together, and one contract in total stays until "fully out" or one of the user's own exits | No starting value, and required before exits are copied. The setting says all of this, and that many can arrive for one trade. See [How much a trim sells](#how-much-a-trim-sells) |
 | Following covers the whole Caller, with all their risk feeds and without test feeds | One entry per Caller on the Callers page. See [One Caller, several feeds](#one-caller-several-feeds) |
 | UI and API first, broker wiring after | |
 | The RelayDesk version is built in this repo on the branch `relaydesk`, with its own Railway environment and database | The live trader keeps running until the switch |
@@ -73,7 +74,7 @@ Made by the owner on 2026-12-29, in our words.
 | Each connected broker has its own full set of rules | The same section |
 | A user can copy settings from one broker to another, after comparing them | Like syncing variables between two environments on Railway. See [Copy settings](#copy-settings) |
 
-Everything else in this file is this spec's proposal. What still needs the owner is under [Open Questions](#open-questions).
+Everything else in this file is this spec's proposal. No question is waiting for the owner. The defaults this spec chose are under [Open Questions](#open-questions).
 
 ## Words on screen
 
@@ -275,7 +276,7 @@ New. It uses the same drawer as Activity and has its own Save.
 |   Each trim sells     [ 10   ] % of what's left    20%        [Reset]   |
 |     Their own trims, and "Close or trim" messages.                      |
 |                                                                         |
-| MAX LOSS   (runs with every choice, required with the last two)         |
+| MAX LOSS   (always runs. Required, unless you copy exits on paper)      |
 |   Max loss            [ 30   ] %              40%            [Reset]    |
 |                                                                         |
 | OTHER                                                                   |
@@ -400,7 +401,8 @@ New, in the account's Settings. The same fields are in the Caller drawer.
 |     For a Caller's own trims, such as "Sold 2 of 10", and for automatic |
 |     "Close or trim" messages. We use your %, not their number.          |
 |     ! Many can arrive for one trade: up to 53 automatic ones were seen. |
-|     Each one sells again, and less each time. 1 contract always stays,  |
+|     Each one sells again, and less each time. All your buys of a        |
+|     contract from one Caller count together. 1 in total always stays,   |
 |     until "fully out" or one of your own exits. If you hold only 1,     |
 |     trims sell nothing.                                                 |
 |                                                                         |
@@ -427,8 +429,8 @@ New, in the account's Settings. The same fields are in the Caller drawer.
 +-------------------------------------------------------------------------+
 ```
 
-- **The trim %** shows with "Copy" and with "Both". The field starts empty and suggests no number. With a number typed in, an example follows: "At 25%, 10 contracts become 8, 6, 4, 3, 3, 2, then 1." The rules are under [How much a trim sells](#how-much-a-trim-sells).
-- **The note about exits we can't match** is also in the Caller drawer and in the list shown when trading is turned on. With "Copy their exits" and no Max Loss, that list adds: "If an exit can't be matched and you don't act on it, nothing closes the position."
+- **The trim %** shows with "Copy" and with "Both". The field starts empty and suggests no number. With a number typed in, an example follows: "At 25%, 10 contracts become 8, 6, 4, 3, 3, 2, then 1." The number is what the user holds of one contract from one Caller, however many buys it took. The rules are under [How much a trim sells](#how-much-a-trim-sells).
+- **The note about exits we can't match** is also in the Caller drawer and in the list shown when trading is turned on. On paper, with "Copy their exits" and no Max Loss, that list adds: "If an exit can't be matched and you don't act on it, nothing closes the position."
 - **The note about stock** shows on a Robinhood account, and again beside each stock position there: "Max loss does not cover this. Sell it in the Robinhood app." Close and Trim are greyed out for it. PR #18 lets the trader send no stock order at Robinhood until its tests have passed.
 - **Two targets with the same gain are one target.** Saving adds their shares together, and the form says so: "Two targets at +50% are now one: sell 50%." Gains are compared as numbers, so 50 and 50.0 are the same. The server does it again when it reads the rules. Targets are counted after that, lowest gain first.
 
@@ -650,7 +652,7 @@ Every alert is listed once it has been judged, and falls in exactly one group.
 | `sending`: saved, the broker's answer not known yet | Trades | sending | "Sent to Robinhood, no answer yet" |
 | A copied [trim](#how-much-a-trim-sells) | as for any sale | the order's state | The usual text, with "Avery trimmed. You sell 25% of the 6 you have left." or "Close or trim update 3 on this trade: 25% of the 6 you have left." |
 | A trim whose share is under one contract | Other | update | "Too small to trim: half a contract is kept for the next one." |
-| A trim when one contract is left | Other | update | "Not trimmed: this is your last contract. It stays until Avery is fully out or one of your own exits sells it." |
+| A trim when one contract is left | Other | update | "Not trimmed: this is the last one you hold from Avery. It stays until Avery is fully out or one of your own exits sells it." |
 | `not_callout`: a "Sold X of Y" card with the same X as before | Other | update | "Already counted: the Caller sold nothing new." |
 | `submitted`, no fill yet | Trades | the order's state | "Order sent, not filled" |
 | `submitted`, part or fully filled | Trades | the order's state | "Filled 1 of 3 @ $1.10" |
@@ -801,6 +803,8 @@ Each account has a default, and each Caller can override it:
 
 **Max Loss runs with every choice, and is required for the last two.** Settings, a Caller's settings, a group edit and Copy settings all refuse to save own exits or both without one, and name the Caller concerned. That is checked on the merged result: an account's Max Loss cannot be turned off while a Caller with own exits relies on it. The trader checks again before buying (`max_loss_required`).
 
+**On a live broker it is required for "Copy their exits" too.** About 1 in 10 exits can't be matched, and no trim sells the last contract, so without one nothing else might close the position. Trading can't be turned on without it, a save that removes it is refused while trading is on, and a buy that gets there anyway is refused as `max_loss_required`. On paper, copying exits works without one.
+
 ### Exits from messages
 
 RelayDesk has no structured exit. A Caller's trims and exits are text messages, with no contract in any field, so the mapper reads them. Of 1,925 trim and exit messages in the capture, about 90% can be matched to one trade.
@@ -826,29 +830,35 @@ RelayDesk has no structured exit. A Caller's trims and exits are text messages, 
 - **A Caller's own trim**, such as "sold 2 of 10" or "trimming here". The number they state never sets how much the user sells. It only shows [whether they sold something new](#sold-x-of-y-is-a-running-total).
 - **A "Close or trim" update**, such as "+25%, close or trim". It is automatic: the Caller has not sold anything. In the capture there are nearly as many of them as real trims and exits, 1,707 against 1,925, and one contract got 53. "Close" in this wording never closes the position.
 
-**Every new one sells again.** What is left is what the purchase still holds, without contracts another sale is already selling. So trims get smaller.
+**All buys of the same contract from one Caller, on one broker, count together.** That is the **position** in this section. Contracts bought from another Caller, on another broker, or in a purchase that uses own exits are not part of it.
 
-**At least one contract stays**, in each purchase, until "fully out" or "sold all", or until one of the user's own exits, Max Loss or Close sells it. A trim never sells the last one, whatever the %.
+**Every new trim sells again.** What is left is what the position still holds, without contracts another sale is already selling. So trims get smaller.
 
-At 25%:
+**One contract in total stays**, not one per buy, until "fully out" or "sold all", or until one of the user's own exits, Max Loss or Close sells it. A trim never sells the last one, whatever the %.
+
+However many buys it took, at 25%:
 
 | After this many trims | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 10 bought | 10 | 8 | 6 | 4 | 3 | 3 | 2 | 1 | 1 |
-| 4 bought | 4 | 3 | 3 | 2 | 1 | 1 | 1 | 1 | 1 |
-| 1 bought | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| 10 held | 10 | 8 | 6 | 4 | 3 | 3 | 2 | 1 | 1 |
+| 4 held | 4 | 3 | 3 | 2 | 1 | 1 | 1 | 1 | 1 |
+| 2 held | 2 | 2 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| 1 held | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
 
-- **The part of a contract that can't be sold is kept for the next trim**, as with targets. That is why 10 become 4 after three trims: 2.5, then 2 and the half kept, then 1.5 and the half kept. If it would take the last contract, it is dropped.
-- **A user who buys one contract at a time gets nothing from trims.** The setting says so.
+Two buys of one contract each, at 50%: the first trim sells one and keeps one. Later trims sell nothing.
+
+- **The part of a contract that can't be sold is kept for the position's next trim**, as with targets. That is why 10 become 4 after three trims: 2.5, then 2 and the half kept, then 1.5 and the half kept. If it would take the last contract, it is dropped.
+- **A user who holds one contract in total gets nothing from trims.** The setting says so.
+- A trim is one sale, also when its contracts come from several buys. Which buys they come from, and what happens when those buys keep different exit rules, is set by PR #18.
 - **The % has no starting value and is required before exits are copied**, for "Copy their exits" and "Both". Without it:
   - trading can't be turned on, and a save that would copy exits without one is refused while trading is on or a position is open;
   - a buy that gets there anyway is refused as `close_or_trim_required`;
   - a trim that comes anyway is flagged. "Fully out" needs no %, and still closes.
-- **The setting says what it does, before it is saved:** that it covers both kinds, that the Caller's number is not used, that up to 53 updates were seen for one trade, that each trim sells again, and that one contract stays.
+- **The setting says what it does, before it is saved:** that it covers both kinds, that the Caller's number is not used, that up to 53 updates were seen for one trade, that each trim sells again, that all buys of a contract from one Caller count together, and that one contract in total stays.
 - It is above 0 and at most 100. It belongs to the exit rules, so a Caller can have their own, a copy includes it, and a purchase can keep an earlier one.
 - A trim is matched like any other exit. One we can't match is flagged.
-- **The same message never trims twice.** Each trim saves one record per message and purchase (`caller_trims`), also when it sold nothing.
-- **A purchase has at most one waiting sale from copied trims**, both kinds together, on a broker that asks first, when they are late, and while the market is closed. A newer trim replaces it and asks for both shares, worked out one after the other: at 25% of 10, first 2, then 4. Otherwise one trade could put dozens of rows under Needs attention.
+- **The same message never trims twice.** Each trim saves one record per message and position (`caller_trims`), also when it sold nothing.
+- **A position has at most one waiting sale from copied trims**, both kinds together, on a broker that asks first, when they are late, and while the market is closed. A newer trim replaces it and asks for both shares, worked out one after the other: at 25% of 10, first 2, then 4. Otherwise one trade could put dozens of rows under Needs attention.
   - The old row moves to Did not trade: "Replaced by a newer trim." (`rejected`, code `replaced`).
   - Approving works it out again from what is left. It can become fewer, never more than the user saw. Approving a row that was just replaced is refused, and the drawer shows the new number.
   - Rejecting drops all of its trims. A "fully out" ends it.
@@ -880,7 +890,7 @@ Bought 10, own targets of 25% at +25, +50, +75 and +100%:
 | Price reaches +50% | 3 | 1 |
 | Price reaches +75% | 1. The target asks for 2, but 1 is left | 0 |
 
-- A target's share is of what was bought, as today. A Caller's trim is of what is left, and never takes the last contract. A target can.
+- A target's share is of what was bought, as today. A Caller's trim is of what is left in the position, and never takes its last contract. A target can.
 - So when a target and a trim both react to one rise, both sell. That gets out sooner, never later.
 - Any stop, Max Loss, the time or end-of-day close, or the Caller's Sell closes all that is left.
 
@@ -1123,7 +1133,7 @@ Needed for the decisions above:
 20. **[Another entry](#another-entry-in-a-contract-you-hold) in a contract still held** from the same Caller waits for approval. Today an account set to immediate buys it.
 21. **The cooldown leaves out a contract still held**, so that [the same call from two feeds](#the-same-call-from-two-feeds) is bought from each.
 22. **[Following a whole Caller](#one-caller-several-feeds).** Feeds are grouped into Callers by name, each with its risk label and whether it is a test feed. The operator can correct the grouping.
-23. **The [trim %](#how-much-a-trim-sells)** for every copied trim, with no default, no copied exits without it, and one contract that no trim sells. Today a trim sells the share the Caller states, or half.
+23. **The [trim %](#how-much-a-trim-sells)** for every copied trim, with no default, no copied exits without it, and one contract per position that no trim sells. Today a trim sells the share the Caller states, or half.
 
 ## Rules per broker
 
@@ -1215,9 +1225,9 @@ Each broker has its own switch, `trading_enabled`, off when first connected. It 
 **Live Alpaca and live Robinhood pass the same checks.** They run when trading is turned on, and again on every save, copy and approved buy while it is on. They never stop a sale:
 
 1. The deployment allows live orders. Under `paper_only` and `read_only`, neither can.
-2. The rules are complete: every exit choice has a Max Loss, for the broker and for every Caller with their own settings. For "Copy their exits" that is the [open question](#open-questions).
+2. The rules are complete: **every exit choice has a Max Loss**, "Copy their exits" included, for the broker and for every Caller with their own settings.
 3. Exits read from messages have passed the test in PR #18's go-live gate. Until then own exits or both are required, with targets of 100% in total.
-4. **Every open purchase has a Max Loss by the rules that apply to it**, its saved rules included, whenever live trading requires one. The account's settings alone do not prove that. The ones without are named, each with "Add max loss".
+4. **Every open purchase has a Max Loss by the rules that apply to it**, its saved rules included. The account's settings alone do not prove that. The ones without are named, each with "Add max loss".
 5. The user confirms that this broker account is not connected to the live trader. We can't check that.
 6. That broker has passed the order tests in PR #18, for options.
 
@@ -1241,7 +1251,7 @@ A one-time copy from one of the login's brokers to another. There is no link aft
 | `allowRiskyTrades` with its limits; `alwaysRisky`, one Caller at a time | |
 
 - **Settings that only make sense together are one tick:** exit choice with targets and the trim %, Max Loss % and $, daily loss % and $, `buyUnpricedCallouts` and `slippagePct`, `allowRiskyTrades` and its limits, the trailing % and where it starts, the two time stops.
-- **A result that Settings would refuse can't be applied.** If the ticks would leave own exits or both without a Max Loss, on the broker or for one Caller, Review is blocked: "Own exits need a max loss. Tick Max loss too." The server refuses it as well.
+- **A result that Settings would refuse can't be applied.** If the ticks would leave own exits or both without a Max Loss, on the broker or for one Caller, Review is blocked: "Own exits need a max loss. Tick Max loss too." The same goes for a live broker with trading on, whatever the exit choice: "A live broker needs a max loss." The server refuses it as well.
 - **Per-Caller values are compared as they really apply.** "30% from broker" means the Caller has no value of their own. Copying from a Caller without one removes the destination's own value, so the destination's default applies. The "after" column always shows the result of the current ticks.
 - **An entry amount that is not set can't be copied.** It is shown as "Not set", with no tick.
 - Copying everything makes the rules the same, not the results. Buying power, prices and fills still differ.
@@ -1294,7 +1304,7 @@ Keeping the old rules has a price: **if the destination had Max Loss off, "off" 
 - Adding writes the Max Loss that a new purchase from the same Caller would get, and changes nothing else in that purchase's saved rules. If the destination ends up with none, there is nothing to add, and the page says to tick Max loss first.
 - The offers start unticked, because adding one can sell: "down 35%: sells it now." The button counts what is left: "Apply 4 changes, and leave 2 positions with no max loss."
 - A position with no recorded purchase follows the broker's Max Loss. It is named only if that is off.
-- On a live broker with trading on, leaving one without is refused where the [live check](#before-trading-live) needs it.
+- On a live broker with trading on, leaving one without is refused, as in the [live check](#before-trading-live).
 - The request lists each one as added or left. If another has appeared since, the server refuses and the page reloads.
 
 ### Later edits
@@ -1729,7 +1739,7 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 3. **Schema and ingest.** Then PR #23's tables with the [additions below](#what-the-schema-needs), the mapper (PR #21) and the worker (PR #31). The worker also writes `ingest_status`.
 4. **API.** Activity, attention, callers, following and trades, the pushed events and `FeedStatus`. From here Settings no longer writes Following, and loses its Callers section.
 5. **Per-Caller settings.** Storage and merge (change 7), then the settings drawer and group edit. Then Copy settings, with `settings_version`, `settings_copies`, `exit_rules` and the offers for [later edits](#later-edits).
-6. **Trading rules.** Changes 1 to 6, 8 to 10, 11 to 13 and 16 to 23, "both", and Max Loss required with own exits, with the new unfollow text, the waiting late exits and the notices. The gate and open purchases are best written while step 3 ports the pipeline.
+6. **Trading rules.** Changes 1 to 6, 8 to 10, 11 to 13 and 16 to 23, "both", and Max Loss required with own exits and on live brokers, with the new unfollow text, the waiting late exits and the notices. The gate and open purchases are best written while step 3 ports the pipeline.
 7. **Connect accounts.** [Connecting](#connecting-a-broker) and the trading switch (change 14). Alpaca paper first. It can be built against a fake Alpaca until the app is registered. Then Robinhood in the same panel. While `TRADE_EXECUTION_MODE=paper_only`, Robinhood can't be connected. Live accounts of either broker wait for [Before trading live](#before-trading-live).
 8. **Close settings**, one at a time, in [this order](#order-to-build-them) (change 15). The Close button can come with step 6.
 9. **Fixed-dollar and contract sizing.**
@@ -1777,13 +1787,13 @@ Names and columns, where another PR has not set them:
 | `caller_settings` | `account_id`, `caller_id` (together the primary key), `updated_at`, and `always_risky boolean not null default false`. All others may be null, which means inherited, and 0 means off: `entry_pct` (never 0), `max_single_contract_pct`, `cooldown_seconds`, `exit_mode`, `trim_levels`, `close_or_trim_pct` (never 0), `max_loss_pct`, `max_loss_usd`, `breakeven_after_target`, `progressive_stop`, `trailing_stop_pct`, `trailing_start`, `time_stop_minutes`, `time_stop_at_minute`, `end_of_day_close_minutes`, `allow_risky_trades`, `risky_max_pct`, `risky_max_usd` |
 | `settings_copies` | `id`, `user_id`, `source_account_id`, `destination_account_id`, `source_version`, `destination_version`, `changes jsonb`, `created_at` |
 | `caller_signals` | `signal_id` (unique), `signal_name`, `risk_label` (`High Risk`, `Speculative`, `unknown` for a feed with no name, or null for none), `is_test`, `caller_id` (null exactly when `is_test` is true), `last_seen_at` |
-| `caller_trims` | one row per event and purchase (unique): the share, the contracts sold and the part kept for the next trim |
+| `caller_trims` | one row per event and position (unique), where a position is an account, a Caller and a contract: the share, the contracts sold and the part kept for the next trim |
 | `broker_connect_attempts` | `id`, `user_id`, a hash of the session, `account_id` (null for a new one), `broker`, `environment`, a hash of `state`, the encrypted PKCE verifier and client details, `status`, `error_code`, `expires_at`, `used_at` |
 | `missed_exit_notices` | `id`, `account_id`, `caller_id`, `latest_event_id`, `ingest_gap_id`, `message_count`, `opened_at`, `closed_at`; an open one has an event, a gap or both; unique on `(account_id, caller_id)` while `closed_at` is null |
 | `trades`, buys only | adds `open_quantity numeric`, `peak_price numeric` (the highest price seen since the fill), and `exit_rules jsonb`, null by default, holding a complete `ExitRules` with off written as 0 |
 | `trades`, sells only | adds `exit_reason text`: `'caller'`, `'target'`, `'max_loss'`, `'breakeven'`, `'progressive'`, `'trailing'`, `'time'`, `'end_of_day'`, `'manual'` |
 
-A table check sees one row, so the four checks above cover the account's own settings only. A Caller's settings merged with the account's, and `exit_rules`, are checked by the server in the same transaction, on every save and copy.
+A table check sees one row, so the four checks above cover the account's own settings only. They don't cover the Max Loss a live broker needs with "Copy their exits" either; the server checks that. A Caller's settings merged with the account's, and `exit_rules`, are checked by the server in the same transaction, on every save and copy.
 
 ## Acceptance
 
@@ -1829,7 +1839,7 @@ A table check sees one row, so the four checks above cover the account's own set
 40. Another login's account can be neither the source nor the destination.
 41. Turning trading off on one broker stops its buys and cancels its waiting ones, and leaves its exits and the other broker as they were. Changing which broker is shown changes no trade.
 42. A live Alpaca key entered as paper is stored as live, and under `paper_only` it places no order.
-43. Trading can't be turned on for a live broker, Alpaca or Robinhood, while the rules need a Max Loss and one open purchase has none, even if the account's settings have one.
+43. Trading can't be turned on for a live broker, Alpaca or Robinhood, while its settings have no Max Loss, for any exit choice, or while one open purchase has none, even if the settings have one. On paper, "Copy their exits" works without one.
 44. Own exits or both can't be saved without a Max Loss: not in Settings, for a Caller, for a group, or by a copy. Turning off the account's Max Loss is refused while a Caller with own exits inherits it.
 45. The table under [Both, whichever comes first](#both-whichever-comes-first) and the one under [Several stops at once](#several-stops-at-once) are tests, line by line.
 46. With a stop and two targets due in one check, one sale goes out, for all that is left.
@@ -1858,9 +1868,9 @@ A table check sees one row, so the four checks above cover the account's own set
 69. A sale the broker has no trace of can be sent again or rejected. After either, a target, a stop and the Close button get none of its contracts until the first order is settled.
 70. An exit message that names the full contract sells from that Caller's purchases of it, from any of their feeds, and from nobody else's. One that names only a ticker does so when the Caller has one open trade in it. With two, nothing is sold and it is under Exits to check, also for an account that copied only one of them.
 71. From Exits to check, Close and Trim sell the position they stand beside, and the notice closes. "Nothing to sell" closes it and sells nothing. The header shows the number on every page.
-72. A Caller's own trim and a "Close or trim" update both sell the user's % of what is left. "Sold 2 of 10" and "trimming here" sell the same. At 25%, 10 contracts become 8, 6, 4, 3, 3, 2, 1 and stay at 1; at 100% they become 1. No trim sells the last contract. "Fully out" and "sold 10 of 10" do, and so do a target, a stop, Max Loss and Close. The same message read twice trims once. "Sold 3 of 15", "6 of 15", "6 of 15" and "15 of 15" give two trims, nothing for the repeat, and a close.
+72. A Caller's own trim and a "Close or trim" update both sell the user's % of what is left. "Sold 2 of 10" and "trimming here" sell the same. At 25%, 10 contracts become 8, 6, 4, 3, 3, 2, 1 and stay at 1; at 100% they become 1. Two buys of one contract from Avery, at 50%, become one, and stay at one. The same contract from Jordan is not counted. No trim sells the last contract. "Fully out" and "sold 10 of 10" do, and so do a target, a stop, Max Loss and Close. The same message read twice trims once. "Sold 3 of 15", "6 of 15", "6 of 15" and "15 of 15" give two trims, nothing for the repeat, and a close.
 73. Trading can't be turned on while exits are copied and the trim % is not set, for the broker or for one followed Caller. With own exits it isn't asked for. The setting names both kinds of trims, "what's left", the up to 53 messages, and the contract that stays.
-74. On a broker that asks first, ten trims on one purchase, updates and the Caller's own mixed, leave one waiting sale. At 25% of 10, the second asks for 4. A "fully out" ends it, and approving a replaced row sells nothing.
+74. On a broker that asks first, ten trims on one position, updates and the Caller's own mixed, leave one waiting sale. At 25% of 10, the second asks for 4. A "fully out" ends it, and approving a replaced row sells nothing.
 75. Following a Caller with three feeds shows one card and buys from all three, except risky callouts the account skips. Nothing from a test feed is shown or traded.
 76. Both brokers open in a popup. With popups blocked, "Open in a tab instead" connects them too.
 77. Robinhood connects with the address copied back, read from the clipboard or pasted. Alpaca connects with nothing copied, and no screen or route takes an Alpaca key.
@@ -1909,15 +1919,7 @@ A table check sees one row, so the four checks above cover the account's own set
 
 ## Open Questions
 
-One, for the owner.
-
-### Does a live broker that only copies exits need a Max Loss?
-
-A Max Loss is required with own exits and with both, but not with "Copy their exits" alone. About 1 in 10 exits can't be matched. If the user misses one, or the Caller never posts it, nothing else closes the position. No trim sells the last contract either.
-
-**Recommended: yes, on a live broker.** Paper stays free.
-
-**Until this is answered,** live needs one with every exit choice.
+None is waiting for the owner.
 
 ### Settled here with safe defaults
 
@@ -1930,8 +1932,7 @@ The owner did not decide these. Each can be changed without redoing other work.
 | Does a buy that was sent but has not filled count as held, for that rule? | Yes |
 | Do targets sell a share of what was bought or of what is left, and must they total 100%? | Of what was bought, as today, and the form says so. Over 100% is refused, under is allowed because Max Loss is required. Live needs 100% until exits read from messages have passed their test |
 | Can the trim % be 0, to ignore trims? | No. It is above 0 |
-| How are trims shown on a broker that asks first? | As one waiting sale per purchase |
-| Does each purchase keep its last contract, or each position? | Each purchase, because each is trimmed by itself |
+| How are trims shown on a broker that asks first? | As one waiting sale per position |
 | Can the trim % be 100? | Yes. It then sells all but one |
 | Is anything from a test feed shown? | No |
 | In "both", if a target and a Caller's trim react to the same rise? | Both sell, each its own share |
