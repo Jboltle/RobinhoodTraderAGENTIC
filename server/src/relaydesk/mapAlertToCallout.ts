@@ -32,10 +32,10 @@ export type RelayDeskFailureCode =
   | 'invalid_alert'
   /** RelayDesk itself says the item is wrong, however complete it looks. */
   | 'needs_correction'
+  /** An entry that does not name its feed. It belongs to no Caller, so nobody can follow it and nobody may buy it. */
+  | 'missing_caller'
   /** An entry that does not say which contract to buy. */
   | 'missing_contract'
-  /** An entry from a feed without a name. It belongs to no Caller, so nobody can follow it and nobody may buy it. */
-  | 'unnamed_feed'
   /** Labelled an entry, but not the way observed entries are. */
   | 'unrecognized_entry'
   /** Neither an entry nor a message. */
@@ -106,6 +106,9 @@ function mayBeExit(verdict: RelayDeskVerdict, { eventType }: RelayDeskActivityIt
 
 const isAbsent = (field: unknown): boolean => field === null || field === undefined;
 
+const namesFeed = ({ signalName }: RelayDeskActivityItem): boolean =>
+  !isAbsent(signalName) && !(typeof signalName === 'string' && signalName.trim() === '');
+
 const isLabelledLikeObservedEntries = ({ kind, reasonCode }: RelayDeskActivityItem): boolean =>
   kind === RELAYDESK_ENTRY_KIND && isAbsent(reasonCode);
 
@@ -114,6 +117,11 @@ const isTextMessage = ({ kind, eventType, symbol, contract }: RelayDeskActivityI
   kind === RELAYDESK_MESSAGE_KIND && eventType === RELAYDESK_MESSAGE_EVENT && isAbsent(symbol) && isAbsent(contract);
 
 function judgeEntry(raw: unknown, item: RelayDeskActivityItem): RelayDeskVerdict {
+  // First, whatever else is wrong: the operator is alerted by this code, and later exits in the ticker depend on it.
+  if (!namesFeed(item)) {
+    return failed('missing_caller', 'entry does not name its feed, so it belongs to no Caller and nobody may buy it');
+  }
+
   if (!isLabelledLikeObservedEntries(item)) {
     const { kind, reasonCode } = item;
     return failed('unrecognized_entry', `entry has kind ${kind ?? 'none'} and reason code ${reasonCode ?? 'none'}`);
@@ -127,15 +135,7 @@ function judgeEntry(raw: unknown, item: RelayDeskActivityItem): RelayDeskVerdict
   const alert = RelayDeskAlertSchema.safeParse(raw);
   if (!alert.success) return invalidAlert(alert.error);
 
-  const feedName = alert.data.signalName?.trim();
-  if (!feedName) {
-    return failed(
-      'unnamed_feed',
-      'entry comes from a feed without a name, so it belongs to no Caller and nobody may buy it'
-    );
-  }
-
-  const callout = CalloutSchema.safeParse(toEntryCallout(alert.data, feedName));
+  const callout = CalloutSchema.safeParse(toEntryCallout(alert.data));
   if (!callout.success) return invalidAlert(callout.error);
 
   return { disposition: 'callout', kind: 'entry', callout: callout.data, alert: alert.data };
@@ -177,10 +177,10 @@ function judgeMessage(raw: unknown, { reasonCode }: RelayDeskActivityItem): Rela
 
 const contractLabel = ({ contract }: RelayDeskAlert): string => `${contract.ticker} ${optionLabel(contract.option)}`;
 
-function toEntryCallout(alert: RelayDeskAlert, feedName: string): z.input<typeof CalloutSchema> {
+function toEntryCallout(alert: RelayDeskAlert): z.input<typeof CalloutSchema> {
   const { ticker, option } = alert.contract;
   const limitPrice = alert.alertPrice ?? null;
-  const riskLabel = readRiskLabel(feedName);
+  const riskLabel = readRiskLabel(alert.signalName);
   const price = limitPrice === null ? 'with no stated price' : `at $${limitPrice}`;
   return {
     isCallout: true,
@@ -197,7 +197,7 @@ function toEntryCallout(alert: RelayDeskAlert, feedName: string): z.input<typeof
     isRisky: riskLabel !== null,
     riskLabel,
     confidence: STRUCTURED_CONFIDENCE,
-    rationale: `RelayDesk entry from ${feedName}: ${contractLabel(alert)} ${price}`,
+    rationale: `RelayDesk entry from ${alert.signalName}: ${contractLabel(alert)} ${price}`,
   };
 }
 

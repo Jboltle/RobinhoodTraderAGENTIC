@@ -109,11 +109,20 @@ describe('mapRelayDeskAlertToCallout — entries', () => {
     (signalName) => {
       expect(mapRelayDeskAlertToCallout({ ...entry, signalName })).toEqual({
         disposition: 'failed',
-        code: 'unnamed_feed',
-        reason: 'entry comes from a feed without a name, so it belongs to no Caller and nobody may buy it',
+        code: 'missing_caller',
+        reason: 'entry does not name its feed, so it belongs to no Caller and nobody may buy it',
       });
     }
   );
+
+  it.each([
+    ['names no contract', { contract: null }],
+    ['has an unreadable price', { alertPrice: 'free' }],
+    ['is not labelled like other entries', { reasonCode: 'management' }],
+  ])('reports the missing feed name first when the entry also %s', (_case, fault) => {
+    const verdict = mapRelayDeskAlertToCallout({ ...entry, signalName: null, ...fault });
+    expect(verdict).toMatchObject({ disposition: 'failed', code: 'missing_caller' });
+  });
 
   it('produces a callout the existing risk check accepts at the strictest confidence', () => {
     const settings = { ...defaultSettings(), minConfidence: 1 };

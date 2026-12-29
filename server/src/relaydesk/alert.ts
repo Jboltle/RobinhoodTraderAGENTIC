@@ -33,6 +33,7 @@ export const RelayDeskActivityItemSchema = z.object({
   eventType: z.string().nullish(),
   reasonCode: z.string().nullish(),
   state: z.string().nullish(),
+  signalName: z.unknown().optional(),
   symbol: z.unknown().optional(),
   contract: z.unknown().optional(),
 });
@@ -96,7 +97,7 @@ export const RelayDeskAlertSchema = z
   .object({
     id: ExternalIdSchema,
     eventType: z.literal(RELAYDESK_ENTRY_EVENT),
-    signalName: z.string().nullish(),
+    signalName: z.string().trim().min(1),
     // Aborts, so the expiration check below never sees an unreadable date.
     occurredAt: z.iso.datetime({ abort: true }),
     symbol: z.string().trim().toUpperCase(),
