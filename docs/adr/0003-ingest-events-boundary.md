@@ -37,7 +37,7 @@ payload's fields in
 | `callers` | Worker | One row per Caller, under our own id |
 | `caller_signals` | Worker | One row per RelayDesk feed (`signalId`): its Caller, risk label, and whether it is a test feed |
 | `ingest_gaps` | Worker | Start, end and reason of a stretch it could not read |
-| `ingest_verdicts` | A trigger opens it with the event; then the trader | The claim, `disposition`, `code`, `reason`, `parse` (a Callout), `processed_at`, `acknowledged_at` |
+| `ingest_verdicts` | A trigger opens it with the event; then the trader | The claim, `disposition`, `code`, `reason`, `parse` (a Callout), `ticker`, `exit_contract`, `processed_at`, `acknowledged_at` |
 | `account_work` | Trader | One row per account per event: state, claim, attempts, last error |
 | `trades`, `exit_lots` | Trader | One decision per account per event, and the purchases each sell closes |
 | `caller_trims` | Trader | What each trim message sold on each account, so that no message trims twice |
@@ -117,10 +117,14 @@ payload's fields in
   Cards are compared in the order they were posted. One posted before a card
   already judged trims nothing.
 - **Any other message that may be an exit sells nothing.** It is `failed` with
-  `exit_unmatched`, and an account holding a purchase from that Caller that
-  copies exits gets a notice to check it. Only the user's press then sells.
-  Proposed: if the message names a full contract the Caller never entered, only
-  accounts holding that ticker from them get the notice.
+  `exit_unmatched`, and accounts get a notice to check it. Only the user's press
+  then sells. Who gets the notice is a default. The owner was told about it on
+  Dec 29, 2026 and hasn't objected:
+  - If the message has a ticker we can read, only accounts holding a purchase in
+    that ticker, from that Caller, that copies their exits.
+  - If it has none, every account holding any purchase from that Caller that
+    copies their exits.
+  - Either way, only purchases called before the message count.
 - **Age is checked after mapping, and matters differently for each side.** An
   event is late once it is more than two minutes old.
   - A late buy is `missed` and never bought.
@@ -149,6 +153,8 @@ payload's fields in
   is a test feed:
   - A feed with a test name from the start has no Caller. One that is renamed to
     a test name later keeps its Caller: its exits go on, its buys are blocked.
+    This is a default too. The owner was told on Dec 29, 2026 and hasn't
+    objected.
   - An entry that doesn't name its feed is `failed` with `missing_caller`.
   - An exit from a feed we don't know yet is `failed` with `exit_unmatched`.
     Once the feed gets its Caller, holders get the notice to check it.
@@ -392,7 +398,9 @@ record.
   Max Loss fires. So every live account needs a Max Loss, whatever its exit
   choice (owner's decision, Dec 29, 2026).
 - After downtime, late buys land as `missed` and late exits wait for approval.
-  Nothing late trades on its own, so an exit can sit until the user acts.
+  Nothing late trades on its own, so an exit can sit until the user acts. A text
+  message will tell them (owner's decision, Dec 29, 2026). It is built at the
+  end, with the SMS for outage alerts. Until then only the dashboard shows it.
 - New events don't wait for a catch-up, so they can be judged before older ones.
   That is why a ticker alone sells nothing until the catch-up is done.
 - RelayDesk is a single point of failure. Alerts on stale ingest and on worker
@@ -417,9 +425,11 @@ first:
    id as a second event, so that it isn't dropped as a duplicate.
 4. **Edits.** The first write wins. Does an entry's contract or price ever
    change under the same `id`?
-5. **Callers.** Which feeds belong to one Caller? RelayDesk doesn't say, and no
-   Discord author id has been seen. The operator checks the grouping, because a
-   wrong one can miss exits or match them to another Caller's trades.
+5. **Callers.** Which feeds belong to one Caller? The alerts don't say, and no
+   Discord author id has been seen. RelayDesk's feed list links 39 of its 47
+   feeds, and those links give the same groups as the names. The other 8 have
+   only a name. The operator checks the grouping, because a wrong one can miss
+   exits or match them to another Caller's trades.
 6. **Delay.** Do callouts arrive well inside two minutes, and is
    `occurredAt` the time of the post?
 7. **Socket.** Does it announce every callout a bot follows, and does it ever
@@ -432,6 +442,16 @@ order takes to show up, and whether it refuses to sell more than is held.
 #18 lists the tests. Robinhood's need real orders, so the owner approves them
 first.
 
-The owner also decides how long events are kept. Proposed: after 90 days,
-delete events that no trade or open notice refers to. #23 already refuses to
-delete an event that has a trade.
+## How long events are kept
+
+Raw events are kept for 90 days. This is a default: the owner was told on
+Dec 29, 2026 and hasn't objected. After that, an event is deleted unless:
+
+- a trade uses it or an open notice refers to it;
+- it is a "Sold X of Y" card and the Caller's trade is still open;
+- it is an entry the operator still has to check; or
+- it is an exit from an unknown feed, until the operator acknowledges it or the
+  feed is known.
+
+#23 already refuses to delete an event that has a trade. The `raw` of an event
+that stays can be cleared, because what is still needed has its own column.
