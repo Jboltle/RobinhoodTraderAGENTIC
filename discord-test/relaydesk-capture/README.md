@@ -39,11 +39,14 @@ Output is `out/relaydesk-signals-research-YYYY-MM-DD.jsonl`, one JSON object per
 |-------|---------|
 | `record` | `event` (an alert), or `transport` (connection, auth, rate limit, possible gap, final summary) |
 | `source` | `rest` or `ws` |
-| `status` | `new` is the first sight of an alert; `duplicate` is another event for a known alert, usually the other transport's copy. Exact repeats are only counted. |
+| `status` | `new` is the first sight of an alert; `duplicate` is another event for a known alert, usually the other transport's copy; `updated` is a REST item that came back under the same `id` with different content. Exact repeats are only counted. |
 | `backlog` | `true` for items already in Activity at startup |
 | `firstSource`, `msAfterFirst` | On duplicates: which transport was first, and by how much |
-| `lagMs` | Receive time minus the payload's own time, when it has one |
+| `changedFields` | On updates: the top-level fields that differ from the last version saved |
+| `lagMs` | Receive time minus the payload's own time, when it has one. Null for backlog and updates |
 | `raw` | The untouched payload |
+
+Updates are only seen while the item is on the newest Activity page, because older pages are not read again.
 
 Socket frames that are not alerts (positions, bots, quotes) are counted by type, and their contents are not written.
 

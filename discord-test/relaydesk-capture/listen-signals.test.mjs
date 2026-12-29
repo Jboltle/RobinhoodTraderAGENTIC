@@ -130,6 +130,28 @@ test("dedupe keeps a later frame about a known alert", () => {
   assert.equal(dedupe.classify("ws", signalFrame(1, "signal_rejected")).status, "duplicate");
 });
 
+test("a REST item that changes under the same id is an update each time", () => {
+  const dedupe = createDedupe();
+  const open = entry(1, { state: "open" });
+  const closed = entry(1, { state: "closed", eventType: "exit" });
+  dedupe.classify("rest", open);
+
+  const update = dedupe.classify("rest", closed);
+  assert.equal(update.status, "updated");
+  assert.deepEqual(update.changedFields.sort(), ["eventType", "state"]);
+  assert.equal(dedupe.classify("rest", closed).status, "repeat");
+  assert.equal(dedupe.classify("rest", open).status, "updated");
+  assert.deepEqual(dedupe.coverage(), { restOnly: 1, wsOnly: 0, both: 0 });
+});
+
+test("an item that gains its alertId in an update links to the socket copy", () => {
+  const dedupe = createDedupe();
+  dedupe.classify("rest", entry(1, { alertId: null }));
+  dedupe.classify("rest", entry(1));
+  assert.equal(dedupe.classify("ws", signalFrame(1)).status, "duplicate");
+  assert.deepEqual(dedupe.coverage(), { restOnly: 0, wsOnly: 0, both: 1 });
+});
+
 test("alerts that share only a signalId are different alerts", () => {
   const dedupe = createDedupe();
   dedupe.classify("rest", entry(1, { signalId: "caller-a" }));
@@ -213,6 +235,25 @@ test("records the backlog, then live alerts from both transports", async (t) => 
   const written = JSON.stringify(h.records()) + h.logs.join("\n");
   assert.ok(!written.includes("secretBalance"), "account frames must not be written");
   assert.ok(!written.includes('"good"'), "the token must not be written");
+});
+
+test("saves the new version when a backlog item changes, without a lag", async (t) => {
+  let items = [entry(1, { state: "open", occurredAt: "2026-12-29T15:00:00Z" })];
+  const h = await startHarness(t, { onActivity: () => ({ body: { items } }) });
+  await waitFor(() => h.requests.length >= 3, "unchanged polls");
+  assert.equal(h.events().length, 1);
+
+  items = [{ ...items[0], state: "closed" }];
+  await waitFor(() => h.events().length === 2, "updated record");
+  const summary = await h.stop();
+
+  const update = h.events()[1];
+  assert.equal(update.status, "updated");
+  assert.equal(update.backlog, false);
+  assert.equal(update.lagMs, null);
+  assert.deepEqual(update.changedFields, ["state"]);
+  assert.equal(update.raw.state, "closed");
+  assert.equal(summary.events.updated, 1);
 });
 
 test("pages back only to fill a gap and always polls the newest page", async (t) => {

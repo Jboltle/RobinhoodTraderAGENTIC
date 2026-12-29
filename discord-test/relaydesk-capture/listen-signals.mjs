@@ -163,40 +163,53 @@ export function summarizeEvent(event) {
 
 // --- Dedupe ----------------------------------------------------------------
 
+const contentHash = (event) => createHash("sha256").update(JSON.stringify(event)).digest("hex");
+
+const changedFieldNames = (before, after) =>
+  [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(
+    (name) => JSON.stringify(before[name]) !== JSON.stringify(after[name]),
+  );
+
 /**
  * `repeat`: this transport already delivered this exact event; nothing to record.
+ * `updated`: a REST item came back under the same id with different content.
  * `new`: first sight of the alert. `duplicate`: another event for a known alert,
  * usually the other transport's copy. Duplicates are recorded because comparing
  * the two copies is what the research is for.
  */
 export function createDedupe() {
-  const delivered = new Set();
+  const latestByDelivery = new Map();
   const alertsByIdentity = new Map();
   const alerts = new Set();
 
-  const deliveryKey = (source, event) => {
-    // A REST item keeps its id across polls. One alert can cause several frames,
-    // so frames only repeat when their whole content does.
-    if (source === "rest" && event.id != null) return `rest:${event.id}`;
-    return `${source}:${createHash("sha256").update(JSON.stringify(event)).digest("hex")}`;
+  // A REST item keeps its id across polls. One alert can cause several frames,
+  // so frames only repeat when their whole content does.
+  const deliveryKey = (source, event) =>
+    source === "rest" && event.id != null ? `rest:${event.id}` : `${source}:${contentHash(event)}`;
+
+  const linkToAlert = (source, event, at, backlog) => {
+    const identities = alertIdentities(event);
+    const known = identities.map((id) => alertsByIdentity.get(id)).find(Boolean);
+    const alert = known ?? { sources: new Set(), firstSource: source, firstSeenAt: at, backlog };
+    alert.sources.add(source);
+    alerts.add(alert);
+    for (const id of identities) alertsByIdentity.set(id, alert);
+    return { alert, identities, isKnown: Boolean(known) };
   };
 
   return {
-    hasDelivered: (source, event) => delivered.has(deliveryKey(source, event)),
+    hasDelivered: (source, event) => latestByDelivery.has(deliveryKey(source, event)),
 
     classify(source, event, { at = Date.now(), backlog = false } = {}) {
       const key = deliveryKey(source, event);
-      if (delivered.has(key)) return { status: "repeat" };
-      delivered.add(key);
+      const previous = latestByDelivery.get(key);
+      const changedFields = previous ? changedFieldNames(previous, event) : [];
+      if (previous && changedFields.length === 0) return { status: "repeat" };
+      latestByDelivery.set(key, event);
 
-      const identities = alertIdentities(event);
-      const known = identities.map((id) => alertsByIdentity.get(id)).find(Boolean);
-      const alert = known ?? { sources: new Set(), firstSource: source, firstSeenAt: at, backlog };
-      alert.sources.add(source);
-      alerts.add(alert);
-      for (const id of identities) alertsByIdentity.set(id, alert);
-
-      if (!known) return { status: "new", identities };
+      const { alert, identities, isKnown } = linkToAlert(source, event, at, backlog);
+      if (previous) return { status: "updated", identities, changedFields };
+      if (!isKnown) return { status: "new", identities };
       return {
         status: "duplicate",
         identities,
@@ -224,7 +237,7 @@ export function createDedupe() {
 function createRecorder({ outputDir, pretty, log }) {
   mkdirSync(outputDir, { recursive: true });
   const dedupe = createDedupe();
-  const counts = { new: 0, duplicate: 0, repeat: 0 };
+  const counts = { new: 0, duplicate: 0, updated: 0, repeat: 0 };
 
   const append = (record) => {
     const day = new Date().toISOString().slice(0, 10);
@@ -243,7 +256,9 @@ function createRecorder({ outputDir, pretty, log }) {
       if (status === "repeat") return;
 
       const occurredAt = occurredAtMs(event);
-      const lagMs = occurredAt == null || backlog ? null : at - occurredAt;
+      // `occurredAt` is when the alert happened, so it says nothing about an update's delay.
+      const hasLag = occurredAt != null && !backlog && status !== "updated";
+      const lagMs = hasLag ? at - occurredAt : null;
       append({
         record: "event",
         at: new Date(at).toISOString(),
@@ -258,7 +273,8 @@ function createRecorder({ outputDir, pretty, log }) {
 
       const lag = lagMs == null ? "" : ` lag=${(lagMs / 1000).toFixed(1)}s`;
       const label = backlog ? `${status}, backlog` : status;
-      log(`[${label}] [${source}] ${summarizeEvent(event)}${lag}`);
+      const changes = match.changedFields ? ` changed=${match.changedFields.join(",")}` : "";
+      log(`[${label}] [${source}] ${summarizeEvent(event)}${lag}${changes}`);
       if (pretty) log(JSON.stringify(event, null, 2));
     },
 
