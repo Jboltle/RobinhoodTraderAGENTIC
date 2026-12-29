@@ -1,0 +1,163 @@
+import type postgres from 'postgres';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { errorFields } from '../../shared/logger.js';
+import { OPERATION_TIMEOUT_MS, PostgresIngestStore, REFUSED_EVENT_CODE } from '../store.js';
+import { StoreError } from '../storeError.js';
+import type { IngestEvent } from '../types.js';
+import { CALLER_NAME, NOW } from './activityItems.js';
+
+const PRIVATE_TEXT = 'private text';
+const DATE_OUT_OF_RANGE = '22008';
+
+interface Statement {
+  readonly text: string;
+  readonly params: readonly unknown[];
+}
+
+type Answer = (statement: Statement) => Promise<unknown[]>;
+
+/** Records what would be sent to Postgres. By default every query finds nothing. */
+function fakeClient(statements: Statement[], answer: Answer = async () => []): postgres.Sql {
+  const client = {
+    options: { parsers: {}, serializers: {} },
+    unsafe: (text: string, params: readonly unknown[]) => {
+      const statement = { text, params };
+      statements.push(statement);
+      const rows = answer(statement);
+      rows.catch(() => undefined);
+      return Object.assign(rows, { values: () => rows });
+    },
+    begin: (run: (tx: unknown) => Promise<unknown>) => run(client),
+    end: vi.fn(async () => undefined),
+  };
+  return client as unknown as postgres.Sql;
+}
+
+const databaseError = (message: string, code: string): Error => Object.assign(new Error(message), { code });
+
+const eventFrom = (externalId: string): IngestEvent => ({
+  externalId,
+  occurredAt: NOW,
+  signalId: 'signal-a',
+  callerLabel: CALLER_NAME,
+  raw: { id: externalId, signalId: 'signal-a', messagePreview: PRIVATE_TEXT },
+});
+
+let statements: Statement[];
+let output: string;
+
+const eventInserts = (): Statement[] => statements.filter(({ text }) => text.includes('insert into "ingest_events"'));
+
+beforeEach(() => {
+  statements = [];
+  output = '';
+  vi.spyOn(process.stderr, 'write').mockImplementation((line) => {
+    output += String(line);
+    return true;
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe('PostgresIngestStore', () => {
+  it('writes events in a fixed order, so overlapping workers cannot deadlock', async () => {
+    const keys = ['event-1', 'event-2', 'event-3'];
+    const store = new PostgresIngestStore(() => fakeClient(statements));
+    await store.insertNew([eventFrom('event-3'), eventFrom('event-1'), eventFrom('event-2')]);
+
+    expect(eventInserts()[0]?.params.filter((param) => keys.includes(String(param)))).toEqual(keys);
+  });
+
+  it('keeps the signal on the event and takes it for no Caller', async () => {
+    await new PostgresIngestStore(() => fakeClient(statements)).insertNew([eventFrom('a')]);
+
+    expect(statements.some(({ text }) => text.includes('"callers"'))).toBe(false);
+    expect(eventInserts()[0]?.params.some((param) => String(param).includes('"signalId":"signal-a"'))).toBe(true);
+  });
+
+  it('saves events and gaps without a transaction, where a lost connection would end the process', async () => {
+    const client = fakeClient(statements);
+    const begin = vi.spyOn(client, 'begin');
+    const store = new PostgresIngestStore(() => client);
+    await store.insertNew([eventFrom('a')]);
+    await store.closeCatchUp(NOW, { from: NOW, to: NOW, reason: 'limit_reached' });
+
+    expect(begin).not.toHaveBeenCalled();
+    expect(statements).toHaveLength(2);
+    expect(statements[0]?.text).toContain('pg_notify');
+    expect(statements[1]?.text).toMatch(/insert into "ingest_gaps".*update "ingest_status"/s);
+  });
+
+  it('stores the good events beside one Postgres refuses, and the bad one without its content', async () => {
+    const refusePoison: Answer = async ({ text, params }) => {
+      const isPoison = params.includes('bad') && params.some((param) => String(param).includes(PRIVATE_TEXT));
+      if (isPoison) throw databaseError(`out of range: ${PRIVATE_TEXT}`, DATE_OUT_OF_RANGE);
+      return text.includes('insert into "ingest_events"') ? [['stored']] : [];
+    };
+    const store = new PostgresIngestStore(() => fakeClient(statements, refusePoison));
+    await expect(store.insertNew([eventFrom('good-1'), eventFrom('bad'), eventFrom('good-2')])).resolves.toHaveLength(3);
+
+    const placeholder = eventInserts().find(({ params }) => params.some((param) => String(param).includes(REFUSED_EVENT_CODE)));
+    expect(placeholder?.params).toContain('bad');
+    expect(JSON.stringify(placeholder)).toContain('signal-a');
+    expect(JSON.stringify(placeholder)).not.toContain(PRIVATE_TEXT);
+    expect(statements.some(({ text }) => text.includes("disposition = 'failed'"))).toBe(true);
+    expect(output).toContain('"externalId":"bad"');
+    expect(output).not.toContain(PRIVATE_TEXT);
+  });
+
+  it('does not take a database that is down for a bad event', async () => {
+    const store = new PostgresIngestStore(() =>
+      fakeClient(statements, async () => {
+        throw databaseError('connect refused', 'ECONNREFUSED');
+      })
+    );
+
+    await expect(store.insertNew([eventFrom('a'), eventFrom('b')])).rejects.toThrow('connect refused (ECONNREFUSED)');
+    expect(eventInserts()).toHaveLength(1);
+  });
+
+  it('never puts the statement or its values in an error', async () => {
+    const store = new PostgresIngestStore(() =>
+      fakeClient(statements, async ({ text }) => {
+        if (text.includes('insert into "ingest_events"')) throw databaseError('lock timeout', '55P03');
+        return [];
+      })
+    );
+    const failure = await store.insertNew([eventFrom('a')]).catch((err: unknown) => err);
+
+    expect(failure).toBeInstanceOf(StoreError);
+    expect(JSON.stringify(errorFields(failure))).toContain('lock timeout (55P03)');
+    expect(JSON.stringify(errorFields(failure))).not.toContain(PRIVATE_TEXT);
+  });
+
+  it('gives up on a database that does not answer, and connects again', async () => {
+    vi.useFakeTimers();
+    const stuckClient = fakeClient(statements, () => new Promise(() => undefined));
+    const connect = vi.fn(() => fakeClient(statements)).mockReturnValueOnce(stuckClient);
+    const store = new PostgresIngestStore(connect);
+    const failure = store.markChecked().catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(OPERATION_TIMEOUT_MS);
+
+    expect(await failure).toMatchObject({ message: expect.stringContaining('did not answer') });
+    expect(stuckClient.end).toHaveBeenCalled();
+    await expect(store.markChecked()).resolves.toBeUndefined();
+    expect(connect).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['a missing table', databaseError('no such relation', '42P01'), 'lacks the greenfield ingest tables'],
+    ['a database that is down', databaseError('connect refused', 'ECONNREFUSED'), 'connect refused'],
+  ])('says at startup which it is: %s', async (_label, error, message) => {
+    const store = new PostgresIngestStore(() =>
+      fakeClient(statements, async () => {
+        throw error;
+      })
+    );
+    await expect(store.assertReady()).rejects.toThrow(message);
+  });
+});
