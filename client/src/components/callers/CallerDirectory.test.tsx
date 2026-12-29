@@ -104,6 +104,14 @@ test('undoing an edit, by hand or with Discard, leaves nothing to save', async (
   expect(screen.queryByRole('button', { name: 'Save following' })).toBeNull()
 })
 
+test('unfollowing warns that exits stop being copied; following does not', async () => {
+  await renderDirectory()
+  fireEvent.click(followButton('Bishop'))
+  expect(screen.queryByText(/no longer be copied/)).toBeNull()
+  fireEvent.click(followButton('Demon'))
+  expect(screen.getByText(/no longer be copied/)).toBeTruthy()
+})
+
 test('unfollowing one Caller from "everyone" follows the rest by name', async () => {
   stored = { ...stored, followedCallerIds: null }
   await renderDirectory()

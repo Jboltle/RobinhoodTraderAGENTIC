@@ -57,6 +57,8 @@ export function CallerDirectory() {
   const saved = settings.data.followedCallerIds
   const followed = draft === undefined ? saved : draft
   const hasUnsavedChanges = !isSameFollowing(followed, saved)
+  const isUnfollowing =
+    followed !== null && (saved ?? rosterIds).some((id) => !followed.includes(id))
 
   const edit = (next: string[] | null | undefined): void => {
     save.reset()
@@ -95,6 +97,14 @@ export function CallerDirectory() {
               </span>
             ) : (
               'Not saved yet. Trades follow the new list from the next callout after you save.'
+            )}
+            {/* The server's Following gate runs before it looks at the Action,
+                so an unfollowed Caller's Sell is dropped too. */}
+            {isUnfollowing && (
+              <span className="mt-1 block text-warn">
+                You are unfollowing someone. If you hold a position from them, their trims and
+                sells will no longer be copied, so you would have to close it yourself.
+              </span>
             )}
           </p>
           <button

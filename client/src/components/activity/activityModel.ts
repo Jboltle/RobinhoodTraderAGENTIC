@@ -64,20 +64,18 @@ export function categorize(
 ): ActivityCategory {
   if (decision === null) {
     if (callout.parseStatus === 'not_callout') return 'other'
+    // Unread text can hide an exit from a position this account still has.
     return callout.parseStatus === 'failed' ? 'attention' : 'not_traded'
   }
-  // Reconnecting is something only the user can do, whichever step noticed.
-  if (decision.code === 'broker_unavailable') return 'attention'
   switch (decision.kind) {
     case 'submitted':
-      // Sent, then cancelled or refused by the broker: no trade happened.
-      return orderStateLabel(decision.order).tone === 'loss' ? 'attention' : 'trades'
+      return hasEndedUnfilled(decision) ? 'not_traded' : 'trades'
     case 'max_loss_exit':
       return 'trades'
     case 'pending_approval':
-    case 'execution_failed':
     case 'parser_error':
       return 'attention'
+    case 'execution_failed':
     case 'risk_rejected':
     case 'rejected':
     case 'missed':
@@ -86,6 +84,10 @@ export function categorize(
       return 'other'
   }
 }
+
+/** Cancelled or refused by the broker with nothing bought or sold. */
+const hasEndedUnfilled = ({ order }: Decision): boolean =>
+  orderStateLabel(order).tone === 'loss' && !order?.filledQuantity
 
 export function buildActivity(
   callouts: readonly CalloutItem[],

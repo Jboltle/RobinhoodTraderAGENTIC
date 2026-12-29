@@ -54,7 +54,7 @@ test('each kind of decision falls under one tab', () => {
     submitted: 'trades',
     max_loss_exit: 'trades',
     pending_approval: 'attention',
-    execution_failed: 'attention',
+    execution_failed: 'not_traded',
     parser_error: 'attention',
     risk_rejected: 'not_traded',
     rejected: 'not_traded',
@@ -66,12 +66,11 @@ test('each kind of decision falls under one tab', () => {
   }
 })
 
-test('an order the broker refused, and a disconnected broker, need attention', () => {
+test('an order that ended unfilled did not trade; one part filled did', () => {
   expect(categorize(callout(), decision({ order: order('filled') }))).toBe('trades')
-  expect(categorize(callout(), decision({ order: order('rejected') }))).toBe('attention')
-  expect(
-    categorize(callout(), decision({ kind: 'risk_rejected', code: 'broker_unavailable' })),
-  ).toBe('attention')
+  expect(categorize(callout(), decision({ order: order('rejected') }))).toBe('not_traded')
+  const partFilled = { ...order('cancelled'), filledQuantity: 1 }
+  expect(categorize(callout(), decision({ order: partFilled }))).toBe('trades')
 })
 
 test('with no decision the shared verdict places the callout', () => {
