@@ -1,6 +1,6 @@
 # Spec: RelayDesk-style dashboard, following Callers
 
-Status: draft. The Activity and Callers pages are built on [PR #29](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/29), not merged. Exits and per-Caller settings are not built. All of it goes into a **new private repo**; see [Where this is built](#where-this-is-built).
+Status: draft. The Activity and Callers pages are built on [PR #29](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/29), not merged. Exits and per-Caller settings are not built. All of it goes into a **new private repo, `callout-trader`**; see [Where this is built](#where-this-is-built).
 Date: 2026-12-29
 Glossary: [`CONTEXT.md`](../../CONTEXT.md). Following semantics: [`0001-caller-following.md`](0001-caller-following.md). Ingest is specified separately, in `0002-relaydesk-ingest.md` ([PR #18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18)); the tables it fills are in the `ingest_events` ADR ([PR #17](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/17)).
 
@@ -8,11 +8,12 @@ An earlier draft of this file is on [PR #16](https://github.com/Jboltle/Robinhoo
 
 ## Where this is built
 
-The RelayDesk version is a new private repo with an empty database. This repo stays as it is. The new one starts as a copy of the files on [PR #24](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/24)'s list, taken at commit `407a3bd`, and gets the tables from [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23).
+The RelayDesk version is a new private repo, `callout-trader`, with an empty database. This repo stays as it is. The new one starts as a copy of the files on [PR #24](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/24)'s list, taken at commit `407a3bd`, and gets the tables from [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23).
 
 - **"Today" in this file means the code at `407a3bd`**, which the copy starts from.
 - **Paths are the same in both repos.** The copy keeps the `client/` and `server/` folders, `CONTEXT.md` and spec 0001, so the links here work there too. The RelayDesk worker is new, in `server/src/relaydesk/` ([PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31)).
 - **This file moves with it**, to the same path. PR #24's list does not name it yet.
+- **[PR #34](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/34) is not in the copy.** It adds the settings for callouts with no price and stops using the Caller's share count, for the current trader. Either merge it before the copy is taken, or apply it to the copy.
 - PR #24 renames `messageId` to `ingestEventId` and `authorId` to `callerId`. This file uses the new names.
 - Nothing is carried over. Users sign in, connect their broker and choose their Callers again.
 
@@ -52,7 +53,11 @@ Made by the owner on 2026-12-29, in our words.
 | Following filters the feed as well as the trades | |
 | Risky or normal trades is a setting the user makes, never read from an alert | |
 | UI and API first, broker wiring after | |
-| The RelayDesk version goes in a new private repo | Settles PR #16's plan to change this repo in place |
+| The RelayDesk version goes in a new private repo named `callout-trader` | Settles PR #16's plan to change this repo in place |
+| A callout with no price is skipped, unless the user chose to buy at the live price | A slippage percentage, 5% by default, limits how far above the live price that buy may go |
+| Activity shows clearly when a callout was skipped for having no price | |
+| Entry size comes only from the user's own settings | The Caller's share or contract count is never used, and never shown as if it were |
+| A late exit waits for the user's approval | See [Late exits](#late-exits) |
 
 Everything else in this file is this spec's proposal. What still needs the owner is under [Open Questions](#open-questions).
 
@@ -135,7 +140,7 @@ Layout only. Colors and spacing come from the tokens in [`client/src/styles.css`
 |              | -----------------------------------------------------------------------------------------------         |
 | +----------+ | 10:42  (o) Avery   BUY   NVDA $150 call 1/15  $2.40     needs approval  Buy 2, limit $2.45, $490        |
 | | Alpaca   | | 10:31  (o) Jordan  SELL  SPY $600 put 12/30   $1.12     filled          Sold 3 @ $1.10                  |
-| | PAPER    | | 10:12  (o) Riley   BUY   TSLA $480 call 1/8   $5.10     skipped         [Cooldown] TSLA traded 2 min…   |
+| | PAPER    | | 10:12  (o) Riley   BUY   TSLA $480 call 1/8   no price  skipped         [No price] Riley gave no price. |
 | | $25,310  | | 10:05  (o) Avery   -     -                    -         check this      You hold AMD $140 call: an exit?|
 | | 3 open   | | 09:58  (o) Jordan  -     -                    -         not a callout   No trade in this message.       |
 | +----------+ |                                                                                                         |
@@ -242,6 +247,23 @@ New. It uses the same drawer as Activity and has its own Save.
 
 For a group the title reads "Settings for 2 Callers". A field on which they differ shows "Mixed", and only fields the user touched are saved.
 
+### Settings, callouts with no price
+
+New, in the account's Settings.
+
+```text
++-------------------------------------------------------------------------+
+| CALLOUTS WITH NO PRICE                                                  |
+|   (o) Skip them                                                         |
+|   ( ) Buy at the live price                                             |
+|       Slippage        [ 5    ] % above the live price at most           |
+|                                                                         |
+|   Applies only when the Caller gives no price.                          |
++-------------------------------------------------------------------------+
+```
+
+Skip is the default. Slippage starts at 5% and is greyed out while Skip is chosen. The rules are under [Callouts with no price](#callouts-with-no-price).
+
 ### Dashboard, My trades
 
 ```text
@@ -315,40 +337,70 @@ Every alert is listed once it has been judged, and falls in exactly one group.
 | What happened | Group | State | What happened, in words |
 | --- | --- | --- | --- |
 | `pending_approval` | Needs attention | needs approval | size, limit, cost |
+| `pending_approval`, a [late exit](#late-exits) | Needs attention | needs approval | "Avery sold this 14 minutes ago. Sell your 2?" |
 | Newest message of an open [notice](#possible-missed-exits) | Needs attention | check this | "You hold NVDA $150 call from Avery. This may be an exit: check the message." |
 | `submitted`, no fill yet | Trades | the order's state | "Order sent, not filled" |
 | `submitted`, part or fully filled | Trades | the order's state | "Filled 1 of 3 @ $1.10" |
 | Order ended with nothing filled | Did not trade | the broker's state | "Order cancelled, nothing filled" |
 | `execution_failed` | Did not trade | failed | the reason |
-| `risk_rejected` | Did not trade | skipped | reason badge, then the reason |
+| Skipped: the callout gave no price and the account skips those | Did not trade | skipped | Badge "No price", then "Riley gave no price." |
+| Skipped: no price, and no live price to buy at (`no_quote`) | Did not trade | skipped | Badge "No live price", then "Riley gave no price, and the broker has no live price." |
+| `risk_rejected`, any other code | Did not trade | skipped | reason badge, then the reason |
 | `rejected` | Did not trade | rejected by you | "You rejected this" |
 | Callout, no outcome, Caller not followed | Did not trade | not traded | "You don't follow Theo" |
 | Callout, no outcome, Caller followed, under 2 minutes old | All only | working | "Working on this callout." |
 | The same, older | Did not trade | not traded | "Nothing was recorded for this account" |
-| `missed` | Did not trade | missed | "Arrived too late to trade" |
-| `failed`: an entry we cannot use (`missing_price`, `unrecognized_entry`) | Did not trade | not traded | "This entry gave no price", or "Couldn't read this entry" |
+| `missed`: a late Buy | Did not trade | missed | "Arrived too late to buy" |
+| `failed`: an entry we cannot use (`unrecognized_entry`) | Did not trade | not traded | "Couldn't read this entry" |
 | `failed`: a message about a position the Caller holds (`management_message`) | Other | update | "An update on Avery's own position." |
 | `failed`: anything else | Did not trade | not read | "Couldn't read this message" |
 | `not_callout` | Other | not a callout | "No trade in this message." |
 
-The first two rows win over the rest. The codes are the mapper's, on [PR #21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21).
+The first three rows win over the rest. The codes are the mapper's, on [PR #21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21).
 
+- When a callout gives no price, the "Caller $" column says "no price", never a dash or $0, whatever the account did with it.
+- **Sizes shown are always this account's own.** A count such as "100 shares" appears only inside the original message. It is not in the table, the order box or the API.
 - An order cancelled after a partial fill stays in Trades and shows the filled quantity.
 - "You don't follow" is judged against Following *now*. Following is not stored per alert, so the row must not claim to know what it was at the time.
 - **Following scope includes Callers whose positions are still open.** Otherwise, unfollowing somebody would hide the exits still being copied from them.
 - Neither the scope nor the search affects trading. The trade gate is on the server.
 - With nobody followed and nothing held: "This account follows nobody yet. Choose who to copy on the Callers page."
 
+### Callouts with no price
+
+- **Skip** (default): nothing is bought, and the row says "No price". The badge links to the setting.
+- **Buy at the live price:** the trader reads the live price just before ordering and sends a limit order. The limit is never more than the slippage above that price, so it is rounded down to the broker's price step. If the price has moved further, the order can stay unfilled.
+- No live price means no order: "No live price".
+- The size is worked out at that limit, so it stays within the user's percentages.
+- **Approving one later reads the live price again** and resets the limit. The number of contracts can go down, never up. If there is no live price then, nothing is sent and the trade keeps waiting, with the reason beside the buttons.
+- The drawer shows how the limit came about: "No price from Riley. Live price $1.00, limit $1.05."
+- A callout that has a price, and every exit, is unaffected.
+
+The setting is per account, so the verdict cannot refuse these alerts for everyone. The mapper on PR #21 does that today with `missing_price`. It has to pass the entry on as a callout with no price, and each account then decides.
+
+Names follow PR #34. It has `no_quote` so far; the names of the two settings and of the skip code are not pushed yet.
+
+### Late exits
+
+An exit is late when it is more than two minutes old. It is never sold on its own, and never recorded as `missed`. These are the rules of [PR #17](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/17) and [PR #18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18):
+
+- Each account that copies exits and still holds something bought from that Caller, followed or not, gets **a sale waiting for approval**, even if its trades are otherwise immediate.
+- It is under Needs attention, and says how late it is.
+- **Approving reads the position and the price again.** It sells no more than is still open and held from that Caller, and does not reuse the Caller's old limit.
+- With the broker disconnected the sale still waits, and says "Reconnect your broker first."
+- It waits until the user acts or the position closes. When the position closes first, the row moves to Did not trade: "You no longer hold this."
+- With own exits, or nothing held from that Caller, nothing is sold, the same as for an exit on time.
+
 ### Possible missed exits
 
 A message we could not act on may have been an exit. That matters only to accounts that hold something from that Caller and copy their exits, so only they get a **notice**.
 
-- **What opens one:** a `management_message`, any other unreadable message that is not labelled an entry, or a Trim or Sell that came too late. A late Buy never does, so an alert is mapped before its age is checked.
+- **What opens one:** a `management_message`, or any other unreadable message that is not labelled an entry, on time or late. A Trim or Sell we can read never does; when late, it is a [waiting sale](#late-exits). So an alert is mapped before its age is checked.
 - **One open notice per account and Caller.** RelayDesk's `management` messages are often plain updates, and one notice for each would teach users to ignore them. A later message updates the open notice ("3 messages since 10:05") and is not announced again. It is per Caller, not per position, because a message may not say which position it means. The drawer lists all the positions held from them.
 - **It closes** when nothing from that Caller is held any more, or when the user presses "Mark as checked" in the drawer. The next such message opens a new one.
 - Notices are stored when the message is judged, never worked out while loading a page.
 
-Until this exists, PR #29's rule stays: every unreadable message is under Needs attention, and every late one under Did not trade.
+Until notices exist, PR #29's rule stays: every unreadable message is under Needs attention.
 
 ### Skip reasons that link to a setting
 
@@ -358,6 +410,7 @@ Until this exists, PR #29's rule stays: every unreadable message is under Needs 
 | `daily_loss_limit` | Daily loss limit |
 | `ticker_blocked`, `ticker_not_allowed` | Tickers |
 | `lotto_blocked`, `outside_market_hours`, `low_confidence` | Filters |
+| No price (PR #34's code), `no_quote` | Callouts with no price |
 | `insufficient_capital` | Position sizing |
 | `own_targets` | Exits |
 | `broker_unavailable` | Broker connection |
@@ -443,9 +496,11 @@ Needed for the decisions above, whatever the open questions decide:
 6. **Positions the new trader did not buy.** Its database starts empty, so whatever an account already holds, stock or option, has no recorded purchase and no Caller. No Caller's exit may sell it, followed or not, and own targets do not reach it. It has only Max Loss. The Callers page counts recorded purchases only, so it does not show these.
 7. **Per-Caller settings on the server.** There is no storage for them. One function must merge account and Caller settings, and the pipeline, the target sweep, Max Loss and the broker-stop code must all use it. It keeps applying to an unfollowed Caller until their positions close. Storage is one row per account and Caller (`caller_settings`), holding only the fields that are set. PR #23 leaves that table out until this is settled. A fan-out loads the settings of all its accounts in one query, not one per account.
 8. **Max Loss per Caller.** It judges a whole broker position at one average price and sells all of it. If two Callers called the same contract, a stop for one would sell both. It has to work per purchase and record which ones it sold. Positions with no Caller keep the account's Max Loss.
-9. **Entry rules must not block copied exits.** The ticker lists, minimum confidence and regular-hours filter also apply to sells today, so any of them can leave a position open. So does age: an exit handled more than 120 s after it was posted is recorded `missed` and never sold (open question 8).
+9. **Entry rules must not block copied exits.** The ticker lists, minimum confidence and regular-hours filter also apply to sells today, so any of them can leave a position open. Whether they should is open question 8. Age also blocks them: today's code records an exit handled more than 120 s after it was posted as `missed`. It has to become a [waiting sale](#late-exits) instead.
 10. **Two texts in Settings.** Exits says a Caller's full close still closes the rest, which change 4 makes false. Max loss says a stop rests at the broker, which is already false.
 11. **Ingest has to deliver exits.** The mapper on PR #21 reads entries only. Until exits are mapped, "Copy their exits" copies nothing from RelayDesk, and the Callers page must say so.
+12. **Entry size from the user's settings only.** Today a share or contract count in the message replaces the user's percentage, and a dollar amount lowers it. Neither may count for an entry. This is about buying; how much of a position a Caller's trim sells is a separate rule. PR #34 changes it for the current trader.
+13. **Callouts with no price.** Today they go out as market orders. They need the [setting](#callouts-with-no-price), the slippage limit, and a mapper that passes them on.
 
 ## Per-Caller settings
 
@@ -465,19 +520,20 @@ Needed for the decisions above, whatever the open questions decide:
 | Risky or normal | Yes, once open question 9 says what it does |
 | Trades per day, daily loss limit | No. They protect the whole account |
 | Immediate or approval, tickers, minimum confidence, regular hours | No |
+| Callouts with no price, slippage | No |
 
-The two "No" rows are this spec's proposal; the owner has not been asked about them.
+The three "No" rows are this spec's proposal; the owner has not been asked about them.
 
 ### Entry amounts, compared with RelayDesk
 
 | RelayDesk | Here today |
 | --- | --- |
 | Fixed dollars per trade | None |
-| Number of contracts | None as a setting. A count in the Caller's message is used |
-| % of equity | % of **buying power**, picked by the Caller's size word: small, medium or full |
-| Ignores any size in the signal | A size or dollar amount in the message is used; "full" caps a dollar amount |
+| Number of contracts | None as a setting |
+| % of equity | % of **buying power**. The user sets one for small, medium and full; the Caller's size word picks which |
+| Ignores any size in the signal | Today a count or dollar amount in the message is used. That stops (change 12) |
 
-Copying RelayDesk's sizing means adding fixed dollars and contracts. How they combine with the Caller's size words is open question 3.
+Copying RelayDesk's sizing means adding fixed dollars and contracts. How they combine with the Caller's size words is open question 3. The mapper on PR #21 finds no size word in RelayDesk's alerts, so as it stands every option entry uses the "small" percentage.
 
 ## API
 
@@ -510,11 +566,12 @@ interface Alert {
   code: string | null
   /** Technical reason; shown in the drawer only. */
   reason: string | null
-  /** Set only when disposition is 'callout'. */
+  /** Set only when disposition is 'callout'. The Caller's share or contract count is left out on purpose. */
   callout: {
     action: 'buy' | 'sell'
     ticker: string
     option: OptionContract | null
+    /** Null when the Caller gave no price. */
     limitPrice: number | null
   } | null
 }
@@ -645,7 +702,7 @@ Notices use the same index: one statement opens or updates the notice of every h
 
 Nothing stores when the worker last reached RelayDesk: [PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31) only logs it, and [PR #30](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/30) sends it to an outside service. It needs a table with one row, `ingest_status (last_checked_at)`, in the new schema, which the worker updates after every successful read of RelayDesk's activity. A socket that is only connected does not count, because reads are what store events.
 
-`isStale` means no successful read for 2 minutes: four missed 30 s polls, and the age at which the trader drops a callout. It is not based on the last alert, because a quiet room is normal. PR #30's alert to the operator waits 5 minutes, which is a separate choice.
+`isStale` means no successful read for 2 minutes: four missed 30 s polls, and the age at which a callout counts as late. It is not based on the last alert, because a quiet room is normal. PR #30's alert to the operator waits 5 minutes, which is a separate choice.
 
 | `FeedStatus` | When | Text |
 | --- | --- | --- |
@@ -697,7 +754,7 @@ UI and API first, brokers after, as the owner asked. The copy contains the broke
 3. **Schema and ingest.** PR #24's steps 4 to 7: PR #23's tables with the [additions below](#what-the-schema-needs), the mapper (PR #21) and the worker (PR #31). The worker also writes `ingest_status`.
 4. **API.** Activity, attention, callers, following and trades, the pushed events and `FeedStatus`. From here Settings no longer writes Following, and loses its Callers section.
 5. **Per-Caller settings.** Storage and merge (change 7), then the settings drawer and group edit.
-6. **Trading rules.** Changes 1 to 6 and 8 to 10, with the new unfollow text and the notices. The gate and open purchases are best written while step 3 ports the pipeline.
+6. **Trading rules.** Changes 1 to 6, 8 to 10, 12 and 13, with the new unfollow text, the waiting late exits and the notices. The gate and open purchases are best written while step 3 ports the pipeline.
 7. **Connect accounts.** Paper accounts first, with `TRADE_EXECUTION_MODE=paper_only`. Live accounts wait for "Before live trading" on PR #24, which asks for trim targets and Max Loss together until exits are mapped (change 11). Open question 6 is about the same rule.
 8. **More exits and sizing.** Fixed-dollar and contract sizing, and the close settings chosen in open question 1.
 
@@ -713,6 +770,7 @@ The database starts empty, so these belong in the first migrations, not in later
 | Open quantity on each buy in `trades`, with its two partial indexes | [Open purchases](#open-purchases) |
 | `ingest_status`, one row | [Is ingest alive](#is-ingest-alive) |
 | A notices table, with at most one open row per account and Caller | [Possible missed exits](#possible-missed-exits) |
+| The no-price choice (default skip) and slippage (default 5%) on `accounts` | [Callouts with no price](#callouts-with-no-price) |
 | `caller_settings`, one row per account and Caller | [Per-Caller settings](#per-caller-settings) |
 
 ## Acceptance
@@ -733,16 +791,20 @@ The database starts empty, so these belong in the first migrations, not in later
 14. A Caller set to "Copy their exits" under an account set to "Use my own exits" is copied, and the reverse is ignored.
 15. A group edit of Max Loss leaves every other setting of those Callers as it was.
 16. A Caller whose position is held posts five `management` messages: Needs attention shows one row and counts 1, followed or not. An account with nothing from them, or using own exits, gets no notice.
-17. A Buy that arrives too late opens no notice. A Sell that does, opens one.
-18. A waiting approval from an unfollowed Caller is in Needs attention under every scope.
-19. With 200 rows loaded, a new alert appears without any request and does not move the scroll position.
-20. Paging through alerts that share a time, or have none, returns each exactly once, also when a new one arrives between pages.
-21. Load test, 1,000 open dashboards and 20 alerts in 10 s: the dashboards send no requests, the number of database queries for `activity` is the same as with one dashboard, and 95% show an alert within 2 s of its verdict.
-22. Load test, restart with 1,000 dashboards open: all are back within 60 s, and 95% of first pages take under 500 ms.
-23. An account with 100,000 trades loads its first page and roster in at most twice the time of one with 100.
-24. With two trader processes, a dashboard on either shows alerts and outcomes handled by the other.
-25. Stopping the ingest worker shows the banner within 2.5 minutes. A quiet room does not.
-26. Activity and Approve work at 390 px wide with no sideways page scroll.
+17. A Buy that arrives too late is `missed`. A late Sell waits for approval for every account that holds something from that Caller and copies their exits, including one set to immediate and one that unfollowed. It opens no notice and is never sold without a click.
+18. Approving a late sale after part of the position closed sells only what is left.
+19. By default a callout with no price places no order, and its row shows the badge "No price" and "no price" in the Caller's price column.
+20. Set to buy at the live price, with 5% slippage and a live price of $1.00, the limit is never above $1.05. With no live price, no order is placed.
+21. A callout that says "100 contracts" buys the same number as one that says none, and "100" appears only in the original message.
+22. A waiting approval from an unfollowed Caller is in Needs attention under every scope.
+23. With 200 rows loaded, a new alert appears without any request and does not move the scroll position.
+24. Paging through alerts that share a time, or have none, returns each exactly once, also when a new one arrives between pages.
+25. Load test, 1,000 open dashboards and 20 alerts in 10 s: the dashboards send no requests, the number of database queries for `activity` is the same as with one dashboard, and 95% show an alert within 2 s of its verdict.
+26. Load test, restart with 1,000 dashboards open: all are back within 60 s, and 95% of first pages take under 500 ms.
+27. An account with 100,000 trades loads its first page and roster in at most twice the time of one with 100.
+28. With two trader processes, a dashboard on either shows alerts and outcomes handled by the other.
+29. Stopping the ingest worker shows the banner within 2.5 minutes. A quiet room does not.
+30. Activity and Approve work at 390 px wide with no sideways page scroll.
 
 ## Testing Decisions
 
@@ -781,7 +843,7 @@ Exits and sizing:
 5. **With own exits, should a Caller's exit still cancel an entry that has not filled?** If not, the entry can fill after the Caller is already out.
 6. **With own exits, must the user have a stop loss or targets totalling 100%?** Without them nothing closes a losing position.
 7. **Does changing the exit choice, targets or stop loss affect positions already open?** Today it does, within seconds. RelayDesk's manual changes touch the open trade only; what a settings change does there is not documented in our notes.
-8. **Should ticker lists, minimum confidence and regular hours stop applying to exits?** Should an exit older than 120 s still be sold, instead of only opening a notice? And on an account set to approval, should copied exits wait for a click? Today they wait, while own targets and Max Loss do not.
+8. **Should ticker lists, minimum confidence and regular hours stop applying to exits?** On an account set to approval, should copied exits wait for a click? Today they wait, while own targets and Max Loss do not.
 9. **What does "risky or normal" change?** It is a user setting, but nothing says whether it skips trades, sizes them down, or only labels them.
 10. **On an unfollow, what happens to an entry still waiting for approval or not yet filled?** Spec 0001 leaves it alone, so it can still open a position.
 
