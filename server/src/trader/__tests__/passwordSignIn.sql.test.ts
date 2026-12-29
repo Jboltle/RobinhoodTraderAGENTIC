@@ -1,8 +1,8 @@
 /**
- * The password sign-in schema change. Everything but the first test is opt-in
- * and runs against a real Postgres: a throwaway local database with the schema,
- * set up as accountOwnership.sql.test.ts describes. Give it one of its own: it
- * undoes the change first, to start from the database as it was before.
+ * The password sign-in schema change. The database tests are opt-in and run
+ * against a real Postgres: a throwaway local database with the schema, set up
+ * as accountOwnership.sql.test.ts describes. Give them one of their own: they
+ * undo the change first, to start from the database as it was before.
  *
  *   PASSWORD_SIGN_IN_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:54877/password_test \
  *     npx vitest run src/trader/__tests__/passwordSignIn.sql.test.ts
@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 
 import type { FastifyInstance } from 'fastify';
 import postgres from 'postgres';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createQuoteSource } from '../broker/quotes.js';
 import { hashPassword, hashSessionToken } from '../credentials.js';
@@ -53,6 +53,25 @@ it('boot makes the same change as the migration file, so either may run first', 
 
   const file = readFileSync(new URL(`../../../../supabase/migrations/${MIGRATION}.sql`, import.meta.url), 'utf8');
   expect(unsafe.mock.calls.map(([sql]) => statementOnly(sql as string))).toContain(statementOnly(file));
+});
+
+describe('a database that is not answering when the trader boots', () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  it('is waited for, so a restart comes back with Max Loss on', async () => {
+    const unsafe = vi.fn().mockRejectedValueOnce(new Error('the database system is starting up')).mockResolvedValue([]);
+    const booted = applyStartupSchema({ unsafe } as unknown as postgres.Sql);
+    await vi.runAllTimersAsync();
+    await expect(booted).resolves.toBeUndefined();
+  });
+
+  it('stops the boot in the end, so a deploy that cannot apply the change never goes live', async () => {
+    const unsafe = vi.fn().mockRejectedValue(new Error('no permission'));
+    const booted = expect(applyStartupSchema({ unsafe } as unknown as postgres.Sql)).rejects.toThrow('no permission');
+    await vi.runAllTimersAsync();
+    await booted;
+  });
 });
 
 describe.skipIf(!RUN)('a database from before password sign-in', () => {

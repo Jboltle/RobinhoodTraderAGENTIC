@@ -17,6 +17,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import {
   TRADER_URL,
   authHeaders,
+  reportUnauthorized,
   type Decision,
   type PerformanceRow,
   type StageEvent,
@@ -54,6 +55,7 @@ async function streamUntilAborted(
         headers: { ...authHeaders(), accept: 'text/event-stream' },
         signal,
       })
+      if (response.status === 401) reportUnauthorized()
       if (!response.ok || !response.body) {
         throw new Error(`stream failed: ${response.status}`)
       }

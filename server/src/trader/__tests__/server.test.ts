@@ -1512,7 +1512,7 @@ describe('GET /api/stream', () => {
     const { port } = harness.app.server.address() as { port: number };
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const abort = new AbortController();
-    const SESSION_CHECK_MS = 20_000;
+    const SESSION_CHECK_MS = 60_000;
     try {
       const response = await fetch(`http://127.0.0.1:${port}/api/stream`, {
         signal: abort.signal,

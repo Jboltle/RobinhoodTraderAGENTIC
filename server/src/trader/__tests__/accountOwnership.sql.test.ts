@@ -87,7 +87,10 @@ describe.skipIf(!RUN)('account ownership, in the real SQL', () => {
     const user = await db.userForSignIn(email);
     if (!user) throw new Error(`could not create ${email}`);
     const token = randomUUID();
-    await db.createSession(user.id, token, new Date(Date.now() + SESSION_LIFETIME_MS));
+    await db.setPassword(user.id, 'not used to sign in here');
+    const password = await db.findPassword(email);
+    if (!password) throw new Error(`${email} has no password`);
+    await db.createSession(password, token, new Date(Date.now() + SESSION_LIFETIME_MS));
     const account = await db.getSelectedAccount(user.id);
     if (!account) throw new Error(`${email} has no account`);
     return { id: user.id, email, token, robinhoodAccountId: account.id };

@@ -37,6 +37,7 @@ import type {
   MessageDisposition,
   PendingMessage,
   StoredCallout,
+  StoredPassword,
   StoredRecap,
   StoredRecapInsight,
   TraderDb,
@@ -185,6 +186,8 @@ export function createFakeDb(): FakeDb {
   const allowedEmails = new Set<string>();
   /** Bearer token -> session; a null expiry never ends (addUser's tokens). */
   const sessions = new Map<string, { user: AuthUser; expiresAt: Date | null }>();
+  /** User id -> password. */
+  const passwords = new Map<string, StoredPassword>();
 
   const record = <T>(method: string, scopeId: string, value: T): T => {
     calls.push({ method, scopeId });
@@ -721,10 +724,20 @@ export function createFakeDb(): FakeDb {
       selectedAccounts.set(userId, accountId);
       return true;
     },
-    async createSession(userId, token, expiresAt) {
+    async findPassword(email) {
+      const user = usersByEmail.get(email.trim().toLowerCase());
+      return (user && passwords.get(user.id)) ?? null;
+    },
+    async setPassword(userId, passwordHash) {
       const user = [...usersByEmail.values()].find((candidate) => candidate.id === userId);
       if (!user) throw new Error(`no user ${userId}`);
-      sessions.set(token, { user, expiresAt });
+      passwords.set(userId, { id: randomUUID(), hash: passwordHash, user });
+      for (const [token, session] of sessions) if (session.user.id === userId) sessions.delete(token);
+    },
+    async createSession(password, token, expiresAt) {
+      // The real insert fails on its foreign key.
+      if (passwords.get(password.user.id)?.id !== password.id) throw new Error('the password was replaced');
+      sessions.set(token, { user: password.user, expiresAt });
     },
     async deleteSession(token) {
       sessions.delete(token);

@@ -22,8 +22,8 @@ const renderScreen = () => {
   return {
     ...screen,
     email: screen.getByLabelText('Email'),
-    password: screen.getByLabelText<HTMLInputElement>('Password'),
-    submit: screen.getByRole<HTMLButtonElement>('button', { name: 'Sign in' }),
+    password: screen.getByLabelText('Password') as HTMLInputElement,
+    submit: screen.getByRole('button', { name: 'Sign in' }) as HTMLButtonElement,
   }
 }
 
