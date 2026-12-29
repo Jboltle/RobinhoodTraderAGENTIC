@@ -6,12 +6,17 @@ Goal: see **what RelayDesk sends to the browser** when community callouts arrive
 
 ```bash
 cd discord-test/relaydesk-capture
+npm install
+```
+
 Copy `.env.example` → `.env`. For long RTH capture, add **`RELAYDESK_FIREBASE_REFRESH_TOKEN`** (Apps secrets do not feed this shell script). API key is optional — we default to RelayDesk’s public Firebase client key.
 
 ```bash
 RELAYDESK_FIREBASE_REFRESH_TOKEN=...
 RELAYDESK_BEARER=eyJ...   # optional; refresh mints a new one
 ```
+
+```bash
 npm run capture                      # one-shot JSON under out/
 npm run capture:listen               # poll /api/activity every 30s for 2 min
 npm run capture:listen:rth           # same poll for 4h (sparse ~30m callouts)
@@ -33,14 +38,31 @@ Sign in in the opened Chrome window, visit **Bots**, **Signals**, and **Activity
 - `websocket_in` — real-time `signalEvents` pushes (likely the fastest path)
 - `response` with `/api/activity`, `/api/bots`, `/api/trades`, `/api/signals/...`
 
-## Option B — Chrome DevTools (no install)
+## Option C — HAR export from Chrome (no install)
 
-1. Log in at [app.relaydesk.io](https://app.relaydesk.io).
-2. **DevTools → Network** → filter `api` or `WS`.
-3. Open **Bots** / **Signals**; watch for WebSocket frames and XHR/fetch.
-4. Right-click → **Save all as HAR with content** (do not share HAR publicly; it contains session tokens).
+The main route for Bots / Activity fixtures. Full steps: [`docs/research/har-capture-instructions.md`](../../docs/research/har-capture-instructions.md).
 
-## Option C — `reverse-api-engineer` (client codegen)
+1. Log in at [app.relaydesk.io](https://app.relaydesk.io), open **DevTools → Network**, then **reload** so the WebSocket is recorded from its first message.
+2. Open **Bots**, then **Activity**. Scroll the history and wait for a live callout.
+3. Export the HAR from the Network toolbar and move it into `out/` (`mkdir -p out` first).
+4. Parse it, HAR path first:
+
+```bash
+node parse-har.mjs out/bots-activity.har --out out/relaydesk-signals-summary.json > /dev/null
+```
+
+| `parse-har.mjs` | |
+|---------|---------|
+| Keeps | Response bodies on `relaydesk.io` for `/api/activity`, `bots`, `trades`, `signals`, `community-bots`, `discord`, `partner-access`, `dashboard`; WebSocket messages |
+| Limits | First 20 messages per WebSocket, 2,000 characters each; base64 bodies are not decoded |
+| Prints | The whole summary to stdout, even with `--out` |
+| **Does not redact** | The WebSocket sign-in message holds your ID token, so treat the summary like the HAR |
+
+`out/` is gitignored. Commit only sanitized JSON, in [`server/src/relaydesk/__fixtures__/`](../../server/src/relaydesk/__fixtures__/README.md).
+
+No HAR? Copy single responses from the Network tab, or paste `browser-console-dump.js` into the Console. The console dump has [limits](../../docs/research/har-capture-instructions.md#if-the-har-does-not-work): no WebSocket messages, and it may get 401s.
+
+## Option D — `reverse-api-engineer` (client codegen)
 
 If `reverse-api-engineer` is installed and you use Chrome MCP with your existing login:
 
