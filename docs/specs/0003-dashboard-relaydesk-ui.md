@@ -1,10 +1,20 @@
 # Spec: RelayDesk-style dashboard, following Callers
 
-Status: draft. The Activity and Callers pages are built on [PR #29](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/29), not merged. Exits and per-Caller settings are not built.
+Status: draft. The Activity and Callers pages are built on [PR #29](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/29), not merged. Exits and per-Caller settings are not built. All of it goes into a **new private repo**; see [Where this is built](#where-this-is-built).
 Date: 2026-12-29
 Glossary: [`CONTEXT.md`](../../CONTEXT.md). Following semantics: [`0001-caller-following.md`](0001-caller-following.md). Ingest is specified separately, in `0002-relaydesk-ingest.md` ([PR #18](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/18)); the tables it fills are in the `ingest_events` ADR ([PR #17](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/17)).
 
 An earlier draft of this file is on [PR #16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16), and [PR #19](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/19) and [PR #27](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/27) carry a copy of it. All of them add this path, so only one version can land.
+
+## Where this is built
+
+The RelayDesk version is a new private repo with an empty database. This repo stays as it is. The new one starts as a copy of the files on [PR #24](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/24)'s list, taken at commit `407a3bd`, and gets the tables from [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23).
+
+- **"Today" in this file means the code at `407a3bd`**, which the copy starts from.
+- **Paths are the same in both repos.** The copy keeps the `client/` and `server/` folders, `CONTEXT.md` and spec 0001, so the links here work there too. The RelayDesk worker is new, in `server/src/relaydesk/` ([PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31)).
+- **This file moves with it**, to the same path. PR #24's list does not name it yet.
+- PR #24 renames `messageId` to `ingestEventId` and `authorId` to `callerId`. This file uses the new names.
+- Nothing is carried over. Users sign in, connect their broker and choose their Callers again.
 
 ## Problem Statement
 
@@ -42,6 +52,7 @@ Made by the owner on 2026-12-29, in our words.
 | Following filters the feed as well as the trades | |
 | Risky or normal trades is a setting the user makes, never read from an alert | |
 | UI and API first, broker wiring after | |
+| The RelayDesk version goes in a new private repo | Settles PR #16's plan to change this repo in place |
 
 Everything else in this file is this spec's proposal. What still needs the owner is under [Open Questions](#open-questions).
 
@@ -91,11 +102,11 @@ Everything else in this file is this spec's proposal. What still needs the owner
 
 ## Navigation
 
-As on PR #29: Dashboard, Activity, Callers, Recaps, Performance, Settings.
+Dashboard, Activity, Callers, Recaps, Settings. PR #29 also has Performance, which PR #24 leaves out of the new repo.
 
 | Route | Screen | State |
 | --- | --- | --- |
-| `/` | Dashboard: KPIs, positions, trades, callout feed | unchanged |
+| `/` | Dashboard: KPIs, positions, trades, callout feed | layout unchanged; the feed reads `/api/activity` |
 | `/activity` | Activity table and drawer | PR #29 |
 | `/callers` | Following | PR #29 |
 | `/callers`, settings drawer | Settings for one Caller or several | new |
@@ -117,8 +128,8 @@ Layout only. Colors and spacing come from the tokens in [`client/src/styles.css`
 | > Activity   | Recent callouts and what this account did with each one.                                                |
 |   Callers    |                                                                                                         |
 |   Recaps     | Whose activity [Following v]   [Ticker, Caller or reason    ]                                           |
-|   Performance|                                                                                                         |
-|   Settings   | [All 5]  [Trades 1]  [Needs attention 2]  [Did not trade 1]  [Other 1]                                  |
+|   Settings   |                                                                                                         |
+|              | [All 5]  [Trades 1]  [Needs attention 2]  [Did not trade 1]  [Other 1]                                  |
 |              |                                                                                                         |
 |              | Time   Caller      Side  Contract             Caller $  State           What happened                   |
 |              | -----------------------------------------------------------------------------------------------         |
@@ -360,18 +371,17 @@ When the value came from a Caller's own settings, the link opens that Caller's d
 - A failed save shows the error in the bar and keeps the draft.
 - Following somebody never trades their earlier callouts.
 - "Select all" writes today's Callers by name, so a Caller added later still starts unfollowed.
-- Accounts still holding the old `null` read "Following everyone, including Callers added later". The first save turns that into an explicit list.
+- An empty list means nobody. The old `null`, "everyone, including Callers added later", does not exist in the new schema, so its handling in the client and `TradeSettingsSchema` goes.
 - **Unfollowing means no new trades.** What happens to open positions depends on the exit choice, below. A Caller keeps their settings after an unfollow, and their card stays editable.
 
 The bar says what will happen to open positions when an edit unfollows someone:
 
 | When | Text |
 | --- | --- |
-| Until the Following gate changes | PR #29's warning: their trims and sells will no longer be copied, so you would have to close it yourself |
-| After, copying their exits | "You hold 1 position from Avery. Their trims and sells keep being copied until it closes." |
-| After, using own exits | "You hold 1 position from Avery. Your own targets and max loss keep running on it." If neither is set: "Nothing will close it for you." |
+| Copying their exits | "You hold 1 position from Avery. Their trims and sells keep being copied until it closes." |
+| Using own exits | "You hold 1 position from Avery. Your own targets and max loss keep running on it." If neither is set: "Nothing will close it for you." |
 
-The new text must ship with the gate change, never before it.
+PR #29 warns that their trims and sells will no longer be copied. That describes the old gate, so the text changes together with the gate.
 
 ## Exits
 
@@ -393,7 +403,7 @@ Max Loss runs with either choice, as RelayDesk's stop loss does.
 | Unfollowed, position still open | Trim, Sell | **sells from that Caller's positions only** | ignored |
 | Unfollowed, nothing open | anything | nothing, no record | nothing, no record |
 
-Today the gate in `runForAccount` ([`server/src/trader/pipeline/index.ts`](../../server/src/trader/pipeline/index.ts)) returns before it looks at the Action, so every row for an unfollowed Caller is "nothing". [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has the same table for the greenfield schema.
+Today the gate in `runForAccount` ([`server/src/trader/pipeline/index.ts`](../../server/src/trader/pipeline/index.ts)) returns before it looks at the Action, so every row for an unfollowed Caller is "nothing". [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has the same table for the new repo.
 
 ### What exists, compared with RelayDesk
 
@@ -430,7 +440,7 @@ Needed for the decisions above, whatever the open questions decide:
 3. **Store what is still open, and check it with the broker before selling.** "Until those close" is asked on every exit, for every account, and today the answer means reading the account's whole trade history. See [Open purchases](#open-purchases). A Max Loss close, or a sale in the broker's app, does not mark the purchase as sold in our records, so the last word before a sale is the broker's position, as `heldByLot` does for own targets.
 4. **Own exits must ignore everything the Caller posts.** Today only option trims are ignored. A full close still sells the rest, and an exit cancels an entry that has not filled (open question 5).
 5. **Notices** for [possible missed exits](#possible-missed-exits).
-6. **Stocks already held.** Callouts are options only, so nothing new is needed for buying stock. An account may still hold stock bought earlier. We do not record whose purchase it was, so an unfollowed Caller's stock exit must sell nothing, and with own exits it must be ignored too. Such a position has only Max Loss. PR #23 records the Caller for stock as well.
+6. **Positions the new trader did not buy.** Its database starts empty, so whatever an account already holds, stock or option, has no recorded purchase and no Caller. No Caller's exit may sell it, followed or not, and own targets do not reach it. It has only Max Loss. The Callers page counts recorded purchases only, so it does not show these.
 7. **Per-Caller settings on the server.** There is no storage for them. One function must merge account and Caller settings, and the pipeline, the target sweep, Max Loss and the broker-stop code must all use it. It keeps applying to an unfollowed Caller until their positions close. Storage is one row per account and Caller (`caller_settings`), holding only the fields that are set. PR #23 leaves that table out until this is settled. A fan-out loads the settings of all its accounts in one query, not one per account.
 8. **Max Loss per Caller.** It judges a whole broker position at one average price and sells all of it. If two Callers called the same contract, a stop for one would sell both. It has to work per purchase and record which ones it sold. Positions with no Caller keep the account's Max Loss.
 9. **Entry rules must not block copied exits.** The ticker lists, minimum confidence and regular-hours filter also apply to sells today, so any of them can leave a position open. So does age: an exit handled more than 120 s after it was posted is recorded `missed` and never sold (open question 8).
@@ -471,19 +481,19 @@ Copying RelayDesk's sizing means adding fixed dollars and contracts. How they co
 
 ## API
 
-PR #29 works on today's routes. These are what the rest needs.
+PR #29 works on today's routes. These replace them. The new repo has one client and no older version to keep working, so there is no `v2` in the paths.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/v2/activity?scope=&cursor=` | One `ActivityPage`: 100 alerts, newest first |
-| GET | `/api/v2/attention` | Everything waiting for this account: `AttentionList` |
-| POST | `/api/v2/notices/:id/checked` | "Mark as checked" |
-| GET | `/api/v2/callers` | Roster for this account: `CallerSummary[]` |
-| PUT | `/api/v2/following` | `{ callerIds }`: the whole list, as Save sends it |
-| PATCH | `/api/v2/callers/behavior` | `{ callerIds, patch }`: one Caller or a group, all or none |
-| GET | `/api/v2/trades?cursor=` | One page of `TradeItem` |
+| GET | `/api/activity?scope=&cursor=` | One `ActivityPage`: 100 alerts, newest first |
+| GET | `/api/attention` | Everything waiting for this account: `AttentionList` |
+| POST | `/api/notices/:id/checked` | "Mark as checked" |
+| GET | `/api/callers` | Roster for this account: `CallerSummary[]`. Same path as today, new shape |
+| PUT | `/api/following` | `{ callerIds }`: the whole list, as Save sends it |
+| PATCH | `/api/callers/behavior` | `{ callerIds, patch }`: one Caller or a group, all or none |
+| GET | `/api/trades?cursor=` | One page of `TradeItem`. Replaces `/api/decisions` |
 
-Approve, reject, settings, book, portfolio and accounts keep their current routes. As today, the session names the user, and a write carries the account it was rendered for so a stale tab is refused.
+`/api/callouts` goes once Activity and the Dashboard feed read `/api/activity`. Approve, reject, settings, book, portfolio and accounts keep their current routes; approve and reject take the ingest event id. As today, the session names the user, and a write carries the account it was rendered for so a stale tab is refused.
 
 ```ts
 /** The same for every account, so it can be pushed to all of them at once. */
@@ -578,7 +588,7 @@ interface TradeItem {
 - **Order is `listedAt` descending, then `id` descending**, and the cursor holds both. Two alerts in the same second are never skipped or repeated. An alert with no time of its own is listed by when we captured it, not at the very end where nobody would see it.
 - `raw` is never read for a list.
 - `TradeItem` carries its Caller. Today the client joins trades to the last 100 callouts, so an older trade loses its Caller and shows a dash.
-- **Settings must stop owning Following.** `PUT /api/settings` replaces every field. A Settings form opened before a save on the Callers page writes the old list back, and a save that leaves the list out sets it to nobody. The route must leave Following untouched. That ships with `PUT /api/v2/following`, and only then does Settings lose its Callers section.
+- **Settings must stop owning Following.** `PUT /api/settings` replaces every field. A Settings form opened before a save on the Callers page writes the old list back, and a save that leaves the list out sets it to nobody. The route must leave Following untouched. That ships with `PUT /api/following`, and only then does Settings lose its Callers section.
 
 ## Live updates and scale
 
@@ -633,7 +643,7 @@ Notices use the same index: one statement opens or updates the notice of every h
 
 ### Is ingest alive
 
-Nothing stores when the worker last reached RelayDesk: [PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31) only logs it, and [PR #30](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/30) sends it to an outside service. It needs a table with one row, `ingest_status (last_checked_at)`, in PR #23, which the worker updates after every successful read of RelayDesk's activity. A socket that is only connected does not count, because reads are what store events.
+Nothing stores when the worker last reached RelayDesk: [PR #31](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/31) only logs it, and [PR #30](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/30) sends it to an outside service. It needs a table with one row, `ingest_status (last_checked_at)`, in the new schema, which the worker updates after every successful read of RelayDesk's activity. A socket that is only connected does not count, because reads are what store events.
 
 `isStale` means no successful read for 2 minutes: four missed 30 s polls, and the age at which the trader drops a callout. It is not based on the last alert, because a quiet room is normal. PR #30's alert to the operator waits 5 minutes, which is a separate choice.
 
@@ -680,14 +690,30 @@ None of this has been measured. The numbers in [Acceptance](#acceptance) are pro
 
 ## Build order
 
-The owner's order is UI and API first, brokers after. In a new repo that holds as written, because nothing can trade until a broker is wired. In this repo brokers already trade, so a setting must not appear before the server obeys it. The order below is for this repo.
+UI and API first, brokers after, as the owner asked. The copy contains the broker code from its first commit, so "after" means that **no account is connected before step 7**. Until then nothing can trade, and a setting on screen cannot promise something the server does not do yet.
 
-1. PR #29: Activity table and drawer, Callers page with Save. Built, on today's data.
-2. Open purchases, then the Following gate and "own exits ignore the Caller" (changes 1 to 4, 6, 9 and 10), with the new unfollow text.
-3. `PUT /api/v2/following`, and Settings stops writing Following.
-4. Per-Caller settings: storage and merge, Max Loss per purchase (changes 7 and 8), then the settings drawer and group edit.
-5. `/api/v2/activity` with paging, the pushed events, notices (change 5) and `FeedStatus`. Needs `ingest_events`, `ingest_verdicts` and `ingest_status`.
-6. Fixed-dollar and contract sizing, and the close settings chosen in open question 1.
+1. **Copy.** PR #24's steps 1 and 2.
+2. **Dashboard.** PR #29, with its review fixes. It is not in the copy, which is taken from `main`, but its `client/` changes apply to the copy without conflicts. Apply them before removing Performance (PR #24's step 3), because both change `__root.tsx`. It runs on the sample data of `devServer.ts` until step 4.
+3. **Schema and ingest.** PR #24's steps 4 to 7: PR #23's tables with the [additions below](#what-the-schema-needs), the mapper (PR #21) and the worker (PR #31). The worker also writes `ingest_status`.
+4. **API.** Activity, attention, callers, following and trades, the pushed events and `FeedStatus`. From here Settings no longer writes Following, and loses its Callers section.
+5. **Per-Caller settings.** Storage and merge (change 7), then the settings drawer and group edit.
+6. **Trading rules.** Changes 1 to 6 and 8 to 10, with the new unfollow text and the notices. The gate and open purchases are best written while step 3 ports the pipeline.
+7. **Connect accounts.** Paper accounts first, with `TRADE_EXECUTION_MODE=paper_only`. Live accounts wait for "Before live trading" on PR #24, which asks for trim targets and Max Loss together until exits are mapped (change 11). Open question 6 is about the same rule.
+8. **More exits and sizing.** Fixed-dollar and contract sizing, and the close settings chosen in open question 1.
+
+**An account must never be connected to both traders.** Max Loss checks every position the broker reports, whoever bought it, so both would sell the same one. Disconnect the account in this repo's app first. Its open positions then have only Max Loss in the new one (change 6), so it is best to switch with nothing open.
+
+### What the schema needs
+
+The database starts empty, so these belong in the first migrations, not in later ones. PR #23 has none of them yet.
+
+| Addition | For |
+| --- | --- |
+| `listed_at` on `ingest_events`, with indexes on `(listed_at, id)` and `(caller_id, listed_at, id)` | Paging Activity |
+| Open quantity on each buy in `trades`, with its two partial indexes | [Open purchases](#open-purchases) |
+| `ingest_status`, one row | [Is ingest alive](#is-ingest-alive) |
+| A notices table, with at most one open row per account and Caller | [Possible missed exits](#possible-missed-exits) |
+| `caller_settings`, one row per account and Caller | [Per-Caller settings](#per-caller-settings) |
 
 ## Acceptance
 
@@ -701,21 +727,22 @@ The owner's order is UI and API first, brokers after. In a new repo that holds a
 8. Saving Settings leaves Following unchanged.
 9. Unfollowed Caller, position open, copying exits: their sell closes only what was bought from them, and their next buy does nothing.
 10. The same Caller after that position closes, including by Max Loss or in the broker's app: their sell does nothing.
-11. Using own exits: a Caller's trim, sell and full close place no order, including for stock already held.
-12. Two Callers in the same contract with different stop losses: only the one past its limit is sold.
-13. A Caller set to "Copy their exits" under an account set to "Use my own exits" is copied, and the reverse is ignored.
-14. A group edit of Max Loss leaves every other setting of those Callers as it was.
-15. A Caller whose position is held posts five `management` messages: Needs attention shows one row and counts 1, followed or not. An account with nothing from them, or using own exits, gets no notice.
-16. A Buy that arrives too late opens no notice. A Sell that does, opens one.
-17. A waiting approval from an unfollowed Caller is in Needs attention under every scope.
-18. With 200 rows loaded, a new alert appears without any request and does not move the scroll position.
-19. Paging through alerts that share a time, or have none, returns each exactly once, also when a new one arrives between pages.
-20. Load test, 1,000 open dashboards and 20 alerts in 10 s: the dashboards send no requests, the number of database queries for `activity` is the same as with one dashboard, and 95% show an alert within 2 s of its verdict.
-21. Load test, restart with 1,000 dashboards open: all are back within 60 s, and 95% of first pages take under 500 ms.
-22. An account with 100,000 trades loads its first page and roster in at most twice the time of one with 100.
-23. With two trader processes, a dashboard on either shows alerts and outcomes handled by the other.
-24. Stopping the ingest worker shows the banner within 2.5 minutes. A quiet room does not.
-25. Activity and Approve work at 390 px wide with no sideways page scroll.
+11. Using own exits: a Caller's trim, sell and full close place no order.
+12. A position the account held before it was connected is never sold by a Caller's exit.
+13. Two Callers in the same contract with different stop losses: only the one past its limit is sold.
+14. A Caller set to "Copy their exits" under an account set to "Use my own exits" is copied, and the reverse is ignored.
+15. A group edit of Max Loss leaves every other setting of those Callers as it was.
+16. A Caller whose position is held posts five `management` messages: Needs attention shows one row and counts 1, followed or not. An account with nothing from them, or using own exits, gets no notice.
+17. A Buy that arrives too late opens no notice. A Sell that does, opens one.
+18. A waiting approval from an unfollowed Caller is in Needs attention under every scope.
+19. With 200 rows loaded, a new alert appears without any request and does not move the scroll position.
+20. Paging through alerts that share a time, or have none, returns each exactly once, also when a new one arrives between pages.
+21. Load test, 1,000 open dashboards and 20 alerts in 10 s: the dashboards send no requests, the number of database queries for `activity` is the same as with one dashboard, and 95% show an alert within 2 s of its verdict.
+22. Load test, restart with 1,000 dashboards open: all are back within 60 s, and 95% of first pages take under 500 ms.
+23. An account with 100,000 trades loads its first page and roster in at most twice the time of one with 100.
+24. With two trader processes, a dashboard on either shows alerts and outcomes handled by the other.
+25. Stopping the ingest worker shows the banner within 2.5 minutes. A quiet room does not.
+26. Activity and Approve work at 390 px wide with no sideways page scroll.
 
 ## Testing Decisions
 
@@ -734,7 +761,8 @@ The owner's order is UI and API first, brokers after. In a new repo that holds a
 - Inverse or fade trading per Caller.
 - Merging several RelayDesk sources into one Caller from the UI.
 - Notifications outside the browser.
-- Changes to Performance and Recaps.
+- Changes to Recaps.
+- Moving users, trades or Following from this repo's database.
 
 ## Not verified
 
@@ -759,5 +787,4 @@ Exits and sizing:
 
 Wider:
 
-11. **What identifies a Caller from RelayDesk?** People follow Caller profiles, and [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) gives each one our own id. Which RelayDesk field maps to it is not known; the mapper on PR #21 uses the signal id. If no Discord id arrives, every account has to pick its Callers again.
-12. **New repo or this one?** The owner has asked for both. Paths and build order here are for this repo.
+11. **What identifies a Caller from RelayDesk?** People follow Caller profiles, and [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) gives each one our own id. Which RelayDesk field maps to it is not known; the mapper on PR #21 uses the signal id. Following is stored by our id, so this has to be settled before anyone follows a Caller there.
