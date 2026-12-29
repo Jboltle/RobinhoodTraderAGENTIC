@@ -4,8 +4,8 @@
  * REST and WebSocket at once, so coverage, shape and latency can be compared.
  * Read-only. No database, no Callout mapping, no trading.
  *
- *   RELAYDESK_BEARER='eyJ...' node listen-signals.mjs
- *   node listen-signals.mjs --duration 23400 --pretty
+ *   RELAYDESK_BEARER='eyJ...' node listen-signals.mjs --live
+ *   node listen-signals.mjs --live --duration 23400 --pretty
  *
  * RELAYDESK_BEARER   required; Firebase ID token (see poll-activity.mjs). Lasts ~1h:
  *                    paste a fresh one into .env and the running listener picks it up.
@@ -14,7 +14,8 @@
  * Appends to out/relaydesk-signals-research-YYYY-MM-DD.jsonl (UTC date). Do not
  * commit it: it holds account data.
  */
-import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -36,6 +37,17 @@ const ACTIVITY_PATH = "/api/activity";
 const MIN_POLL_SECONDS = 30;
 const MAX_CATCH_UP_PAGES = 5;
 const REQUEST_TIMEOUT_MS = 15_000;
+/** How long the slower transport gets to deliver its copy before an alert counts as missing. */
+const SETTLE_MS = 60_000;
+/** A single 401 or auth_error can be a hiccup; a second in a row means the token is dead. */
+const MAX_REFUSALS_IN_A_ROW = 2;
+const DEAD_CURSOR_STATUSES = new Set([400, 404, 410, 422]);
+
+const MAX_UPDATES_PER_ITEM = 20;
+const MAX_UPDATES_TOTAL = 5_000;
+/** A field that changes in most items, this many polls in a row, is an age or counter. */
+const VOLATILE_POLLS = 3;
+const VOLATILE_MIN_ITEMS = 3;
 
 const DEFAULT_SOCKET_TIMING = {
   pingMs: 25_000,
@@ -44,6 +56,7 @@ const DEFAULT_SOCKET_TIMING = {
   minReconnectMs: 1_000,
   maxReconnectMs: 30_000,
 };
+const ABNORMAL_CLOSE_CODE = 1006;
 const TOKEN_RECHECK_MS = 5_000;
 /** Longest delay a Node timer accepts; larger values fire immediately. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -54,7 +67,20 @@ const ALERT_ONLY_FIELDS = ["alertId", "alertPrice", "signalName"];
 const TIME_FIELDS = ["occurredAt", "receivedAt", "createdAt", "timestamp", "ts", "at"];
 const SIGNAL_FRAME_TYPE = /signal|alert/i;
 const ACCOUNT_FRAME_TYPE = /^(position_|bot_|trade_|broker_|research_|entitlements_)/;
+const ENGINE_SIGNAL_EVENTS = new Set(["signal_received", "signal_rejected"]);
+const REFUSED_LOGIN_TYPES = new Set(["auth_error", "auth_required"]);
 const EPOCH_MS_THRESHOLD = 1e11;
+const PLAUSIBLE_TIME_MS = { min: Date.UTC(2000, 0), max: Date.UTC(2100, 0) };
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const USABLE_TOKEN = /^[\x21-\x7e]+$/;
+const JWT = /eyJ[\w-]+(\.[\w-]*)*/g;
+const MAX_REASON_LENGTH = 200;
+const FRESH_TOKEN_HINT = "paste a fresh RELAYDESK_BEARER into .env";
+const RATE_LIMIT_HEADERS = ["limit", "remaining", "reset"].flatMap((name) => [
+  `ratelimit-${name}`,
+  `x-ratelimit-${name}`,
+]);
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -93,13 +119,45 @@ export function readBearers(envPath = ENV_PATH) {
     .sort((a, b) => tokenExpiresAtMs(b) - tokenExpiresAtMs(a));
 }
 
-/** Both transports share this, so a token refused by one is not retried by the other. */
+/**
+ * One per transport: RelayDesk may refuse a token on the socket and accept it on
+ * REST. Tokens with spaces or line breaks are never used, because `fetch` quotes
+ * a header it cannot send in its error message.
+ */
 export function createBearerSource(readCandidates) {
-  const rejected = new Set();
+  const refusalsInARow = new Map();
+  let candidates = [];
+  const isDead = (token) => (refusalsInARow.get(token) ?? 0) >= MAX_REFUSALS_IN_A_ROW;
   return {
-    current: () => readCandidates().find((token) => !rejected.has(token)) ?? null,
-    reject: (token) => rejected.add(token),
+    current() {
+      try {
+        candidates = readCandidates();
+      } catch {
+        /* .env is unreadable, perhaps mid-save: keep the tokens already read */
+      }
+      return candidates.find((token) => USABLE_TOKEN.test(token) && !isDead(token)) ?? null;
+    },
+    accept: (token) => refusalsInARow.delete(token),
+    refuse: (token) => refusalsInARow.set(token, (refusalsInARow.get(token) ?? 0) + 1),
   };
+}
+
+const withoutTokens = (text, token) =>
+  (token ? text.replaceAll(token, "<token>") : text).replace(JWT, "<token>");
+
+function refusalReason(body, token) {
+  const reason = isObject(body)
+    ? [body.error, body.code, body.reason, body.message].filter((v) => typeof v === "string").join(": ")
+    : String(body ?? "");
+  return withoutTokens(reason, token).slice(0, MAX_REASON_LENGTH) || null;
+}
+
+/** Keeps tests and quick checks off the real service unless a run asks for it. */
+function assertAllowed(url, isLive) {
+  const { hostname } = new URL(url);
+  if (!isLive && !LOOPBACK_HOSTS.has(hostname)) {
+    throw new Error(`Refusing to contact ${hostname}: add --live (or live: true) for a live run`);
+  }
 }
 
 /** The socket is sent the bearer token, so it may only go to RelayDesk over TLS. */
@@ -115,13 +173,25 @@ export function resolveWsUrl(raw) {
 
 // --- Interpreting events ---------------------------------------------------
 
-export function occurredAtMs(event) {
-  const value = firstField(event, TIME_FIELDS);
-  if (value == null) return null;
+function toEpochMs(value) {
   const numeric = Number(value);
-  if (Number.isFinite(numeric)) return numeric < EPOCH_MS_THRESHOLD ? numeric * 1000 : numeric;
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? null : parsed;
+  const seconds = Number.isFinite(numeric) && numeric < EPOCH_MS_THRESHOLD;
+  const ms = Number.isFinite(numeric) ? numeric * (seconds ? 1000 : 1) : Date.parse(value);
+  return ms >= PLAUSIBLE_TIME_MS.min && ms <= PLAUSIBLE_TIME_MS.max ? ms : null;
+}
+
+/**
+ * The best time the event carries, and which field it came from. Field names are
+ * tried before layers, so an alert's own `occurredAt` beats its frame's send time.
+ */
+export function eventTime(event) {
+  for (const name of TIME_FIELDS) {
+    for (const layer of fieldLayers(event)) {
+      const ms = layer[name] == null ? null : toEpochMs(layer[name]);
+      if (ms != null) return { ms, field: layer === event ? name : `data.${name}` };
+    }
+  }
+  return null;
 }
 
 function alertIdentities(event) {
@@ -133,12 +203,31 @@ const frameType = (frame) => String(frame.type ?? frame.event ?? "unknown");
 
 /** Events worth recording in a decoded frame; empty for account and quote traffic. */
 export function extractAlertEvents(frame) {
+  if (Array.isArray(frame)) return frame.filter(isObject).flatMap(extractAlertEvents);
+  if (!isObject(frame)) return [];
   if (Array.isArray(frame.signalEvents)) return frame.signalEvents.filter(isObject);
   if (isObject(frame.signalEvents)) return [frame.signalEvents];
+  // Engine events also report the account's own fills and exits.
+  if (frame.type == null && frame.event != null) {
+    return ENGINE_SIGNAL_EVENTS.has(frame.event) ? [frame] : [];
+  }
   const type = frameType(frame);
   if (ACCOUNT_FRAME_TYPE.test(type)) return [];
   const isAlert = SIGNAL_FRAME_TYPE.test(type) || firstField(frame, ALERT_ONLY_FIELDS) != null;
   return isAlert ? [frame] : [];
+}
+
+const isFieldName = (key) => /^[A-Za-z_]\w{0,39}$/.test(key);
+
+/** Nested field names without values. Keys that look like ids are masked. */
+function fieldPaths(value, prefix = "", depth = 0) {
+  const sample = Array.isArray(value) ? value[0] : value;
+  if (!isObject(sample) || depth > 3) return prefix ? [prefix] : [];
+  const paths = Object.entries(sample).flatMap(([key, child]) => {
+    const name = isFieldName(key) ? key : "<key>";
+    return fieldPaths(child, prefix ? `${prefix}.${name}` : name, depth + 1);
+  });
+  return [...new Set(paths)];
 }
 
 /** Null when the response is not a recognised activity list. */
@@ -163,15 +252,59 @@ export function summarizeEvent(event) {
 
 // --- Dedupe ----------------------------------------------------------------
 
-const contentHash = (event) => createHash("sha256").update(JSON.stringify(event)).digest("hex");
+/** Same text for the same content: key order, list order and null fields do not count. */
+function canonicalText(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalText).sort().join()}]`;
+  if (!isObject(value)) return JSON.stringify(value) ?? "null";
+  const fields = Object.keys(value)
+    .sort()
+    .filter((key) => value[key] != null)
+    .map((key) => `${JSON.stringify(key)}:${canonicalText(value[key])}`);
+  return `{${fields.join()}}`;
+}
 
-const changedFieldNames = (before, after) =>
-  [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(
-    (name) => JSON.stringify(before[name]) !== JSON.stringify(after[name]),
+const contentHash = (event) => createHash("sha256").update(canonicalText(event)).digest("hex");
+
+function changedFieldPaths(before, after, prefix = "") {
+  if (!isObject(before) || !isObject(after)) {
+    return canonicalText(before) === canonicalText(after) ? [] : [prefix];
+  }
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap((name) =>
+    changedFieldPaths(before[name], after[name], prefix ? `${prefix}.${name}` : name),
   );
+}
+
+/** Spots fields that change in most items on every poll, which say nothing about an alert. */
+function createVolatilityFilter() {
+  const volatile = new Set();
+  let streaks = new Map();
+  let changedItems = new Map();
+  let itemsSeenAgain = 0;
+  return {
+    meaningful(changedFields) {
+      itemsSeenAgain += 1;
+      for (const field of changedFields) changedItems.set(field, (changedItems.get(field) ?? 0) + 1);
+      return changedFields.filter((field) => !volatile.has(field));
+    },
+    /** Returns the fields found to be volatile by the poll that just ended. */
+    endPoll() {
+      const isTelling = itemsSeenAgain >= VOLATILE_MIN_ITEMS;
+      const next = new Map();
+      for (const [field, count] of isTelling ? changedItems : []) {
+        if (count > itemsSeenAgain / 2) next.set(field, (streaks.get(field) ?? 0) + 1);
+      }
+      if (isTelling) streaks = next;
+      changedItems = new Map();
+      itemsSeenAgain = 0;
+      const found = [...streaks].filter(([f, n]) => n >= VOLATILE_POLLS && !volatile.has(f));
+      for (const [field] of found) volatile.add(field);
+      return found.map(([field]) => field);
+    },
+  };
+}
 
 /**
- * `repeat`: this transport already delivered this exact event; nothing to record.
+ * `repeat`: this transport already delivered this event; nothing to record.
  * `updated`: a REST item came back under the same id with different content.
  * `new`: first sight of the alert. `duplicate`: another event for a known alert,
  * usually the other transport's copy. Duplicates are recorded because comparing
@@ -181,34 +314,64 @@ export function createDedupe() {
   const latestByDelivery = new Map();
   const alertsByIdentity = new Map();
   const alerts = new Set();
+  const volatility = createVolatilityFilter();
 
   // A REST item keeps its id across polls. One alert can cause several frames,
   // so frames only repeat when their whole content does.
   const deliveryKey = (source, event) =>
     source === "rest" && event.id != null ? `rest:${event.id}` : `${source}:${contentHash(event)}`;
 
-  const linkToAlert = (source, event, at, backlog) => {
+  const merge = (into, other) => {
+    if (other.firstSeenAt < into.firstSeenAt) {
+      into.firstSeenAt = other.firstSeenAt;
+      into.firstSource = other.firstSource;
+    }
+    into.possibleSince = Math.min(into.possibleSince, other.possibleSince);
+    into.backlog ||= other.backlog;
+    for (const source of other.sources) into.sources.add(source);
+    for (const id of other.identities) into.identities.add(id);
+    alerts.delete(other);
+  };
+
+  const linkToAlert = (source, event, { at, backlog, possibleSince }) => {
     const identities = alertIdentities(event);
-    const known = identities.map((id) => alertsByIdentity.get(id)).find(Boolean);
-    const alert = known ?? { sources: new Set(), firstSource: source, firstSeenAt: at, backlog };
+    const [known, ...others] = new Set(
+      identities.map((id) => alertsByIdentity.get(id)).filter(Boolean),
+    );
+    const alert = known ?? {
+      sources: new Set(),
+      identities: new Set(),
+      firstSource: source,
+      firstSeenAt: at,
+      possibleSince,
+      backlog,
+    };
+    for (const other of others) merge(alert, other);
     alert.sources.add(source);
+    for (const id of identities) alert.identities.add(id);
+    for (const id of alert.identities) alertsByIdentity.set(id, alert);
     alerts.add(alert);
-    for (const id of identities) alertsByIdentity.set(id, alert);
     return { alert, identities, isKnown: Boolean(known) };
   };
 
   return {
-    hasDelivered: (source, event) => latestByDelivery.has(deliveryKey(source, event)),
+    deliveryKey,
+    endPoll: volatility.endPoll,
 
-    classify(source, event, { at = Date.now(), backlog = false } = {}) {
+    /** `possibleSince` is the earliest the alert can have reached RelayDesk's feed. */
+    classify(source, event, { at = Date.now(), backlog = false, possibleSince = at } = {}) {
       const key = deliveryKey(source, event);
       const previous = latestByDelivery.get(key);
-      const changedFields = previous ? changedFieldNames(previous, event) : [];
+      const changedFields = previous
+        ? volatility.meaningful(changedFieldPaths(previous.event, event))
+        : [];
+      const updates = (previous?.updates ?? 0) + (changedFields.length > 0 ? 1 : 0);
+      latestByDelivery.set(key, { event, updates });
       if (previous && changedFields.length === 0) return { status: "repeat" };
-      latestByDelivery.set(key, event);
 
-      const { alert, identities, isKnown } = linkToAlert(source, event, at, backlog);
-      if (previous) return { status: "updated", identities, changedFields };
+      const link = linkToAlert(source, event, { at, backlog, possibleSince });
+      const { alert, identities, isKnown } = link;
+      if (previous) return { status: "updated", identities, changedFields, updates };
       if (!isKnown) return { status: "new", identities };
       return {
         status: "duplicate",
@@ -218,47 +381,104 @@ export function createDedupe() {
       };
     },
 
-    /** Live alerts only: the backlog was never offered to the socket. */
-    coverage() {
-      const totals = { restOnly: 0, wsOnly: 0, both: 0 };
-      for (const { sources, backlog } of alerts) {
-        if (backlog) continue;
-        if (sources.size > 1) totals.both += 1;
-        else if (sources.has("rest")) totals.restOnly += 1;
-        else totals.wsOnly += 1;
+    /**
+     * Live alerts by transport. One is called missing from a transport only when
+     * that transport was up and had time to deliver it; otherwise it is unknown.
+     * If no alert ever linked across the two, they may not share ids at all.
+     */
+    coverage({ couldSocketDeliver = () => false, couldRestDeliver = () => false } = {}) {
+      const totals = { both: 0, restOnly: 0, wsOnly: 0, unknown: 0, noId: 0 };
+      const live = [...alerts].filter((alert) => !alert.backlog);
+      const linkable = live.filter((alert) => alert.identities.size > 0);
+      const isFrom = (source) => (alert) => alert.sources.has(source);
+      const idsAreShared = [...alerts].some((alert) => alert.sources.size > 1);
+      const isComparable =
+        idsAreShared || !linkable.some(isFrom("rest")) || !linkable.some(isFrom("ws"));
+
+      totals.noId = live.length - linkable.length;
+      for (const alert of linkable) {
+        if (alert.sources.size > 1) totals.both += 1;
+        else if (!isComparable) totals.unknown += 1;
+        else if (alert.sources.has("rest")) totals[couldSocketDeliver(alert) ? "restOnly" : "unknown"] += 1;
+        else totals[couldRestDeliver(alert) ? "wsOnly" : "unknown"] += 1;
       }
       return totals;
     },
   };
 }
 
+/** When each transport was able to deliver, so an outage is not read as a missing alert. */
+function createAvailability(settleMs) {
+  const socketSpans = [];
+  let lastCompletePollAt = -Infinity;
+  return {
+    socketUp: () => socketSpans.push({ from: Date.now(), to: null }),
+    socketDown: (at) => {
+      const span = socketSpans.at(-1);
+      if (span?.to === null) span.to = at;
+    },
+    isSocketUp: () => socketSpans.at(-1)?.to === null,
+    pollCompleted: (startedAt) => {
+      lastCompletePollAt = startedAt;
+    },
+    couldSocketDeliver: ({ possibleSince, firstSeenAt }) =>
+      socketSpans.some(
+        ({ from, to }) => from <= possibleSince && (to ?? Date.now()) >= firstSeenAt + settleMs,
+      ),
+    couldRestDeliver: ({ firstSeenAt }) => lastCompletePollAt >= firstSeenAt + settleMs,
+  };
+}
+
 // --- Recording -------------------------------------------------------------
 
-function createRecorder({ outputDir, pretty, log }) {
+function createRecorder({ outputDir, pretty, log, runId, maxUpdatesPerItem }) {
   mkdirSync(outputDir, { recursive: true });
   const dedupe = createDedupe();
   const counts = { new: 0, duplicate: 0, updated: 0, repeat: 0 };
+  const updatesByField = {};
+  let updatesSaved = 0;
+  let isLimitReported = false;
 
   const append = (record) => {
     const day = new Date().toISOString().slice(0, 10);
     const path = join(outputDir, `relaydesk-signals-research-${day}.jsonl`);
-    appendFileSync(path, `${JSON.stringify(record)}\n`);
+    appendFileSync(path, `${JSON.stringify({ runId, ...record })}\n`, { mode: 0o600 });
+  };
+
+  /** Connection, auth and rate-limit facts, for the auth and rate-limit questions. */
+  const transport = (source, kind, details = {}, { isRoutine = false } = {}) => {
+    append({ record: "transport", at: new Date().toISOString(), source, kind, ...details });
+    if (isRoutine) return;
+    const text = Object.keys(details).length ? ` ${JSON.stringify(details)}` : "";
+    log(`[${source}] ${kind}${text}`);
+  };
+
+  const mayUpdateBeSaved = ({ changedFields, updates }) => {
+    for (const field of changedFields) updatesByField[field] = (updatesByField[field] ?? 0) + 1;
+    if (updates <= maxUpdatesPerItem && updatesSaved < MAX_UPDATES_TOTAL) {
+      updatesSaved += 1;
+      return true;
+    }
+    if (!isLimitReported) transport("listener", "update_limit_reached", { changedFields });
+    isLimitReported = true;
+    return false;
   };
 
   return {
     counts,
     dedupe,
+    updatesByField,
+    transport,
 
-    event(source, event, { backlog = false } = {}) {
+    event(source, event, { backlog = false, possibleSince } = {}) {
       const at = Date.now();
-      const { status, ...match } = dedupe.classify(source, event, { at, backlog });
+      const { status, ...match } = dedupe.classify(source, event, { at, backlog, possibleSince });
       counts[status] += 1;
-      if (status === "repeat") return;
+      if (status === "repeat" || (status === "updated" && !mayUpdateBeSaved(match))) return;
 
-      const occurredAt = occurredAtMs(event);
-      // `occurredAt` is when the alert happened, so it says nothing about an update's delay.
-      const hasLag = occurredAt != null && !backlog && status !== "updated";
-      const lagMs = hasLag ? at - occurredAt : null;
+      const time = eventTime(event);
+      // The event's time is when the alert happened, so it says nothing about an update's delay.
+      const lagMs = time && !backlog && status !== "updated" ? at - time.ms : null;
       append({
         record: "event",
         at: new Date(at).toISOString(),
@@ -266,23 +486,17 @@ function createRecorder({ outputDir, pretty, log }) {
         status,
         backlog,
         ...match,
-        occurredAt: occurredAt == null ? null : new Date(occurredAt).toISOString(),
+        eventTime: time && new Date(time.ms).toISOString(),
+        eventTimeField: time?.field ?? null,
         lagMs,
         raw: event,
       });
 
-      const lag = lagMs == null ? "" : ` lag=${(lagMs / 1000).toFixed(1)}s`;
+      const lag = lagMs == null ? "" : ` lag=${(lagMs / 1000).toFixed(1)}s from ${time.field}`;
       const label = backlog ? `${status}, backlog` : status;
       const changes = match.changedFields ? ` changed=${match.changedFields.join(",")}` : "";
       log(`[${label}] [${source}] ${summarizeEvent(event)}${lag}${changes}`);
       if (pretty) log(JSON.stringify(event, null, 2));
-    },
-
-    /** Connection, auth and rate-limit facts, for the auth and rate-limit questions. */
-    transport(source, kind, details = {}) {
-      append({ record: "transport", at: new Date().toISOString(), source, kind, ...details });
-      const text = Object.keys(details).length ? ` ${JSON.stringify(details)}` : "";
-      log(`[${source}] ${kind}${text}`);
     },
   };
 }
@@ -297,39 +511,54 @@ async function pause(ms, signal) {
 
 // --- REST ------------------------------------------------------------------
 
-function retryAfterMs(headers) {
-  const value = headers.get("retry-after");
+function retryAfterMs(value) {
   if (!value) return 0;
   const seconds = Number(value);
   const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - Date.now();
   return Math.max(0, ms || 0);
 }
 
-async function fetchActivityPage({ baseUrl, bearer, recorder, signal }, token, cursor) {
+function rateLimitOf(headers) {
+  const present = RATE_LIMIT_HEADERS.map((name) => [name, headers.get(name)]).filter(([, v]) => v);
+  return present.length > 0 ? Object.fromEntries(present) : null;
+}
+
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchActivityPage({ baseUrl, restBearer, recorder }, { token, cursor, signal }) {
   const url = new URL(ACTIVITY_PATH, baseUrl);
   if (cursor) url.searchParams.set("cursor", cursor);
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const res = await fetch(url, {
     headers: { accept: "application/json", authorization: `Bearer ${token}` },
-    signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
-  const text = await res.text();
+  const body = parseJson(await res.text());
+  const rateLimit = rateLimitOf(res.headers);
 
   if (!res.ok) {
-    if (res.status === 401) bearer.reject(token);
+    if (res.status === 401) restBearer.refuse(token);
+    const retryAfter = res.headers.get("retry-after");
     recorder.transport("rest", "http_error", {
       status: res.status,
-      retryAfter: res.headers.get("retry-after"),
-      rateLimitRemaining: res.headers.get("x-ratelimit-remaining"),
+      reason: refusalReason(body, token),
+      retryAfter,
+      rateLimit,
     });
-    return { items: null, waitMs: retryAfterMs(res.headers) };
+    return {
+      items: null,
+      waitMs: retryAfterMs(retryAfter),
+      isDeadCursor: Boolean(cursor) && DEAD_CURSOR_STATUSES.has(res.status),
+    };
   }
 
-  let body = null;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    /* reported below as an unrecognised body */
-  }
+  restBearer.accept(token);
   const items = activityItems(body);
   if (!items) {
     recorder.transport("rest", "unrecognized_body", {
@@ -337,58 +566,140 @@ async function fetchActivityPage({ baseUrl, bearer, recorder, signal }, token, c
       keys: isObject(body) ? Object.keys(body) : null,
     });
   }
-  return { items, nextCursor: body?.nextCursor ?? null, waitMs: 0 };
+  const serverTime = Date.parse(res.headers.get("date"));
+  return {
+    items,
+    nextCursor: body?.nextCursor ?? null,
+    waitMs: 0,
+    facts: {
+      activityEnabled: body?.activityEnabled ?? null,
+      rateLimit,
+      serverClockAheadMs: Number.isNaN(serverTime) ? null : serverTime - Date.now(),
+    },
+  };
 }
 
 /**
- * Always reads from the newest page. `nextCursor` leads to older items, so it is
- * followed only until it reaches something already seen, to fill a gap.
+ * Reads the feed from the top down to history it already holds. `nextCursor`
+ * leads to older items. A page ends the read only when its oldest item is known:
+ * a known item higher up may have moved there. When a read is cut short, the
+ * items above the hole and the cursor into it are kept, and the next poll
+ * continues from there.
  */
-async function pollActivityOnce(ctx, token, isBaseline) {
-  const { recorder } = ctx;
-  const head = await fetchActivityPage(ctx, token);
-  if (!head.items) return { succeeded: false, waitMs: head.waitMs };
+function createFeedReader(ctx) {
+  const keyOf = (item) => ctx.recorder.dedupe.deliveryKey("rest", item);
+  const joinedToHistory = new Set();
+  let openGaps = [];
 
-  const items = [...head.items];
-  const reachesKnown = (page) => page.some((item) => recorder.dedupe.hasDelivered("rest", item));
-  let page = head;
-  let pagesRead = 0;
-  let failed = false;
-  while (!isBaseline && page.nextCursor && page.items.length > 0 && !reachesKnown(page.items)) {
-    if (pagesRead === MAX_CATCH_UP_PAGES) {
-      failed = true;
-      break;
-    }
-    try {
-      page = await fetchActivityPage(ctx, token, page.nextCursor);
-    } catch {
-      failed = true;
-      break;
-    }
-    if (!page.items) {
-      failed = true;
-      break;
-    }
-    pagesRead += 1;
-    items.push(...page.items);
-  }
+  const readDown = async (head, request) => {
+    const items = [...head.items];
+    const readKeys = new Set(items.map(keyOf));
+    let page = head;
+    let pagesRead = 0;
 
-  for (const item of items) recorder.event("rest", item, { backlog: isBaseline });
-  if (failed) recorder.transport("rest", "possible_gap", { catchUpPagesRead: pagesRead });
-  return { succeeded: true, waitMs: page.waitMs };
+    const cutShort = (cursor, waitMs = 0) => {
+      openGaps.unshift({ keys: readKeys, cursor });
+      ctx.recorder.transport("rest", "possible_gap", { catchUpPagesRead: pagesRead });
+      return { items, isComplete: false, waitMs };
+    };
+
+    while (page.items.length > 0) {
+      const oldest = keyOf(page.items.at(-1));
+      if (joinedToHistory.has(oldest)) break;
+
+      let cursor = page.nextCursor;
+      const reached = openGaps.findIndex((gap) => gap.keys.has(oldest));
+      if (reached >= 0) {
+        const passed = openGaps.splice(0, reached + 1);
+        for (const gap of passed) for (const key of gap.keys) readKeys.add(key);
+        cursor = passed.at(-1).cursor ?? cursor;
+      }
+      if (!cursor) break;
+      if (pagesRead === MAX_CATCH_UP_PAGES) return cutShort(cursor);
+
+      let next;
+      try {
+        next = await fetchActivityPage(ctx, { ...request, cursor });
+      } catch {
+        return cutShort(cursor);
+      }
+      if (!next.items) return cutShort(next.isDeadCursor ? null : cursor, next.waitMs);
+      page = next;
+      pagesRead += 1;
+      items.push(...page.items);
+      for (const item of page.items) readKeys.add(keyOf(item));
+    }
+
+    for (const key of readKeys) joinedToHistory.add(key);
+    openGaps = [];
+    return { items, isComplete: true, waitMs: 0 };
+  };
+
+  return {
+    openGapCount: () => openGaps.length,
+    startFrom: (head) => {
+      for (const item of head.items) joinedToHistory.add(keyOf(item));
+      return { items: head.items, isComplete: true, waitMs: 0 };
+    },
+    readDown,
+  };
 }
 
-async function pollActivity(ctx) {
-  const { bearer, recorder, signal, pollMs, tokenRecheckMs } = ctx;
-  let isBaseline = true;
+function createActivityPoller(ctx) {
+  const { recorder, availability, startedAt } = ctx;
+  const reader = createFeedReader(ctx);
+  let lastPollAt = null;
+
+  const record = (item, isBaseline) => {
+    const occurredAt = eventTime(item)?.ms ?? null;
+    const isLive = !isBaseline || (occurredAt != null && occurredAt >= startedAt);
+    const sinceLastPoll = lastPollAt ?? startedAt;
+    recorder.event("rest", item, {
+      backlog: !isLive,
+      possibleSince: Math.min(sinceLastPoll, occurredAt ?? sinceLastPoll),
+    });
+  };
+
+  return {
+    hasPolled: () => lastPollAt != null,
+    openGapCount: reader.openGapCount,
+
+    async pollOnce(request) {
+      const pollStartedAt = Date.now();
+      const isBaseline = lastPollAt == null;
+      const head = await fetchActivityPage(ctx, request);
+      if (!head.items) return { waitMs: head.waitMs };
+
+      const hadGap = reader.openGapCount() > 0;
+      const read = isBaseline ? reader.startFrom(head) : await reader.readDown(head, request);
+      for (const item of read.items) record(item, isBaseline);
+      for (const field of recorder.dedupe.endPoll()) {
+        recorder.transport("rest", "volatile_field", { field });
+      }
+
+      lastPollAt = pollStartedAt;
+      if (read.isComplete) availability.pollCompleted(pollStartedAt);
+      if (read.isComplete && hadGap) recorder.transport("rest", "gap_filled");
+      const facts = {
+        ...head.facts,
+        items: read.items.length,
+        socketConnected: availability.isSocketUp(),
+      };
+      recorder.transport("rest", "poll", facts, { isRoutine: true });
+      return { waitMs: read.waitMs };
+    },
+  };
+}
+
+async function pollActivity(ctx, poller) {
+  const { restBearer, recorder, signal, pollMs, tokenRecheckMs } = ctx;
   let isWaitingForToken = false;
+  let quietUntil = 0;
 
   while (!signal.aborted) {
-    const token = bearer.current();
+    const token = restBearer.current();
     if (!token) {
-      if (!isWaitingForToken) {
-        recorder.transport("rest", "token_rejected", { fix: "paste a fresh RELAYDESK_BEARER into .env" });
-      }
+      if (!isWaitingForToken) recorder.transport("rest", "token_rejected", { fix: FRESH_TOKEN_HINT });
       isWaitingForToken = true;
       await pause(tokenRecheckMs, signal);
       continue;
@@ -397,38 +708,48 @@ async function pollActivity(ctx) {
 
     let waitMs = 0;
     try {
-      const result = await pollActivityOnce(ctx, token, isBaseline);
-      if (result.succeeded) isBaseline = false;
-      waitMs = result.waitMs;
+      ({ waitMs } = await poller.pollOnce({ token, signal }));
     } catch (err) {
-      if (signal.aborted) return;
-      recorder.transport("rest", "request_failed", { message: String(err.cause ?? err) });
+      if (signal.aborted) break;
+      const message = withoutTokens(String(err.cause ?? err), token);
+      recorder.transport("rest", "request_failed", { message });
     }
+    quietUntil = Date.now() + waitMs;
     await pause(Math.max(pollMs, waitMs), signal);
+  }
+  return { mayPollAgain: Date.now() >= quietUntil };
+}
+
+/** Gives REST a chance to show alerts the socket delivered after the last regular poll. */
+async function pollOneLastTime({ restBearer, recorder }, poller) {
+  const token = restBearer.current();
+  if (!token || !poller.hasPolled()) return;
+  try {
+    await poller.pollOnce({ token });
+  } catch (err) {
+    const message = withoutTokens(String(err.cause ?? err), token);
+    recorder.transport("rest", "request_failed", { message });
   }
 }
 
 // --- WebSocket -------------------------------------------------------------
 
-function createFrameHandler({ recorder, bearer, frameTypes }, { token, socket, onAuthenticated }) {
+function createFrameHandler(ctx, { token, socket, onAuthenticated }) {
+  const { recorder, socketBearer, frameTypes } = ctx;
   return (text) => {
-    let frame = null;
-    try {
-      frame = JSON.parse(text);
-    } catch {
-      /* counted below as non_json */
-    }
-    const type = isObject(frame) ? frameType(frame) : "non_json";
+    const frame = parseJson(text);
+    const type = Array.isArray(frame) ? "list" : isObject(frame) ? frameType(frame) : "non_json";
     if (type === "pong") return;
 
     if (type === "authenticated") {
+      socketBearer.accept(token);
       onAuthenticated();
       recorder.transport("ws", "authenticated");
       return;
     }
-    if (type === "auth_error") {
-      bearer.reject(token);
-      recorder.transport("ws", "auth_error", { fix: "paste a fresh RELAYDESK_BEARER into .env" });
+    if (REFUSED_LOGIN_TYPES.has(type)) {
+      socketBearer.refuse(token);
+      recorder.transport("ws", type, { reason: refusalReason(frame, token) });
       socket.close();
       return;
     }
@@ -436,31 +757,31 @@ function createFrameHandler({ recorder, bearer, frameTypes }, { token, socket, o
     const isFirstOfType = !frameTypes.has(type);
     frameTypes.set(type, (frameTypes.get(type) ?? 0) + 1);
 
-    const events = isObject(frame) ? extractAlertEvents(frame) : [];
+    const events = extractAlertEvents(frame);
     for (const event of events) recorder.event("ws", event);
     if (events.length === 0 && isFirstOfType) {
-      // Field names only: these frames carry positions and other account data.
-      recorder.transport("ws", "ignored_frame_type", {
-        type,
-        keys: isObject(frame) ? Object.keys(frame) : null,
-      });
+      // Never values, and for account frames not even the nested names.
+      const fields = ACCOUNT_FRAME_TYPE.test(type) ? Object.keys(frame) : fieldPaths(frame);
+      recorder.transport("ws", "ignored_frame_type", { type, fields });
     }
   };
 }
 
-/** Resolves when the socket closes, with how long it stayed authenticated. */
+/** Resolves when the socket closes, with how long it was logged in and any Retry-After. */
 function runSocketSession(ctx, token) {
-  const { wsUrl, recorder, signal, socketTiming } = ctx;
+  const { wsUrl, recorder, availability, signal, socketTiming } = ctx;
   return new Promise((resolve) => {
     const socket = new WebSocket(wsUrl, { handshakeTimeout: REQUEST_TIMEOUT_MS });
     let authenticatedAt = null;
     let lastFrameAt = Date.now();
+    let waitMs = 0;
 
     const handleFrame = createFrameHandler(ctx, {
       token,
       socket,
       onAuthenticated: () => {
         authenticatedAt = Date.now();
+        availability.socketUp();
       },
     });
 
@@ -482,36 +803,55 @@ function runSocketSession(ctx, token) {
     });
     socket.on("message", (data) => {
       lastFrameAt = Date.now();
-      handleFrame(data.toString());
+      try {
+        handleFrame(data.toString());
+      } catch (err) {
+        recorder.transport("ws", "frame_failed", { message: withoutTokens(String(err), token) });
+      }
+    });
+    socket.on("unexpected-response", (_request, response) => {
+      const retryAfter = response.headers["retry-after"] ?? null;
+      waitMs = retryAfterMs(retryAfter);
+      recorder.transport("ws", "upgrade_refused", { status: response.statusCode, retryAfter });
+      socket.terminate();
     });
     socket.on("error", (err) => {
-      if (!signal.aborted) recorder.transport("ws", "error", { message: err.message });
+      const message = withoutTokens(err.message, token);
+      if (!signal.aborted) recorder.transport("ws", "error", { message });
     });
     socket.on("close", (code) => {
       clearInterval(heartbeat);
       clearTimeout(authTimer);
       signal.removeEventListener("abort", terminate);
+      // A dropped connection may have been dead since the last frame it delivered.
+      const wasCleanClose = signal.aborted || code !== ABNORMAL_CLOSE_CODE;
+      availability.socketDown(wasCleanClose ? Date.now() : lastFrameAt);
       if (!signal.aborted) recorder.transport("ws", "closed", { code });
-      resolve(authenticatedAt == null ? 0 : Date.now() - authenticatedAt);
+      resolve({ authenticatedMs: authenticatedAt == null ? 0 : Date.now() - authenticatedAt, waitMs });
     });
   });
 }
 
 async function streamSignalEvents(ctx) {
-  const { bearer, signal, socketTiming, tokenRecheckMs } = ctx;
+  const { socketBearer, recorder, signal, socketTiming, tokenRecheckMs } = ctx;
   const { minReconnectMs, maxReconnectMs } = socketTiming;
   let reconnectMs = minReconnectMs;
+  let isWaitingForToken = false;
 
   while (!signal.aborted) {
-    const token = bearer.current();
+    const token = socketBearer.current();
     if (!token) {
+      if (!isWaitingForToken) recorder.transport("ws", "token_rejected", { fix: FRESH_TOKEN_HINT });
+      isWaitingForToken = true;
       await pause(tokenRecheckMs, signal);
       continue;
     }
-    const authenticatedMs = await runSocketSession(ctx, token);
+    isWaitingForToken = false;
+
+    const { authenticatedMs, waitMs } = await runSocketSession(ctx, token);
     // A server that accepts and drops at once must not be redialled every second.
     if (authenticatedMs >= maxReconnectMs) reconnectMs = minReconnectMs;
-    await pause(reconnectMs, signal);
+    await pause(Math.max(reconnectMs, waitMs), signal);
     reconnectMs = Math.min(reconnectMs * 2, maxReconnectMs);
   }
 }
@@ -522,15 +862,22 @@ export async function runListener({
   readCandidates = readBearers,
   baseUrl = BASE_URL,
   wsUrl = DEFAULT_WS_URL,
+  live = false,
+  commit = null,
   outputDir = OUTPUT_DIR,
   pollMs = MIN_POLL_SECONDS * 1000,
   tokenRecheckMs = TOKEN_RECHECK_MS,
+  settleMs = SETTLE_MS,
+  maxUpdatesPerItem = MAX_UPDATES_PER_ITEM,
   socketTiming = {},
   pretty = false,
   log = console.log,
   signal,
 }) {
-  const recorder = createRecorder({ outputDir, pretty, log });
+  for (const url of [baseUrl, wsUrl]) assertAllowed(url, live);
+
+  const recorder = createRecorder({ outputDir, pretty, log, runId: randomUUID(), maxUpdatesPerItem });
+  const availability = createAvailability(settleMs);
   const ctx = {
     baseUrl,
     wsUrl,
@@ -538,19 +885,37 @@ export async function runListener({
     tokenRecheckMs,
     signal,
     recorder,
-    bearer: createBearerSource(readCandidates),
+    availability,
+    startedAt: Date.now(),
+    restBearer: createBearerSource(readCandidates),
+    socketBearer: createBearerSource(readCandidates),
     frameTypes: new Map(),
     socketTiming: { ...DEFAULT_SOCKET_TIMING, ...socketTiming },
   };
-  await Promise.all([pollActivity(ctx), streamSignalEvents(ctx)]);
+  recorder.transport("listener", "started", { commit, pollMs, settleMs });
+
+  const poller = createActivityPoller(ctx);
+  const [{ mayPollAgain }] = await Promise.all([pollActivity(ctx, poller), streamSignalEvents(ctx)]);
+  if (mayPollAgain) await pollOneLastTime(ctx, poller);
 
   const summary = {
     events: recorder.counts,
-    liveCoverage: recorder.dedupe.coverage(),
+    updatesByField: recorder.updatesByField,
+    liveCoverage: recorder.dedupe.coverage(availability),
+    openGaps: poller.openGapCount(),
     frameTypes: Object.fromEntries(ctx.frameTypes),
   };
   recorder.transport("listener", "summary", summary);
   return summary;
+}
+
+function currentCommit() {
+  try {
+    const options = { cwd: SCRIPT_DIR, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] };
+    return execFileSync("git", ["rev-parse", "HEAD"], options).trim();
+  } catch {
+    return null;
+  }
 }
 
 function parseSeconds(name, value, minimum) {
@@ -567,29 +932,38 @@ async function main() {
       interval: { type: "string", default: String(MIN_POLL_SECONDS) },
       duration: { type: "string" },
       pretty: { type: "boolean", default: false },
+      live: { type: "boolean", default: false },
     },
   });
   const pollMs = parseSeconds("interval", values.interval, MIN_POLL_SECONDS) * 1000;
   const durationMs = values.duration ? parseSeconds("duration", values.duration, 1) * 1000 : null;
   const wsUrl = resolveWsUrl(process.env.RELAYDESK_WS_URL || readEnvFile().RELAYDESK_WS_URL);
+  assertAllowed(BASE_URL, values.live);
 
-  const [token] = readBearers();
+  const token = createBearerSource(readBearers).current();
   if (!token) {
     throw new Error(
-      "Set RELAYDESK_BEARER to a Firebase ID token from your logged-in session (see poll-activity.mjs).",
+      "Set RELAYDESK_BEARER to a Firebase ID token from your logged-in session (see poll-activity.mjs). " +
+        "It must be one unbroken line.",
     );
   }
   const expiresAt = tokenExpiresAtMs(token);
   if (expiresAt) console.log(`Token expires ${new Date(expiresAt).toISOString()}`);
 
   const stop = new AbortController();
-  process.once("SIGINT", () => stop.abort());
-  process.once("SIGTERM", () => stop.abort());
+  for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(name, () => stop.abort());
   const durationTimer =
     durationMs && setTimeout(() => stop.abort(), Math.min(durationMs, MAX_TIMER_MS));
 
   console.log(`Listening on REST and WebSocket, writing to ${OUTPUT_DIR}. Ctrl+C to stop.`);
-  await runListener({ wsUrl, pollMs, pretty: values.pretty, signal: stop.signal });
+  await runListener({
+    wsUrl,
+    live: values.live,
+    commit: currentCommit(),
+    pollMs,
+    pretty: values.pretty,
+    signal: stop.signal,
+  });
   clearTimeout(durationTimer);
 }
 

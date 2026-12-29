@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { WebSocketServer } from "ws";
 
 import {
   activityItems,
+  createBearerSource,
   createDedupe,
+  eventTime,
   extractAlertEvents,
-  occurredAtMs,
   readBearers,
   resolveWsUrl,
   runListener,
@@ -49,9 +52,9 @@ async function waitFor(condition, description) {
 }
 
 /** Fake RelayDesk plus a running listener. Handlers may be swapped mid-test. */
-async function startHarness(t, { onActivity, onAuth, tokens = ["good"], listener = {} }) {
+async function startHarness(t, { onActivity, onAuth, onUpgrade, answersPing = true, tokens = ["good"], listener = {} }) {
   const outputDir = mkdtempSync(join(tmpdir(), "relaydesk-listen-"));
-  const harness = { requests: [], authFrames: [], sockets: [], tokens, onActivity, logs: [] };
+  const harness = { requests: [], authFrames: [], sockets: [], tokens, onActivity, onAuth, outputDir, logs: [], acceptsSockets: true };
 
   const http = createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
@@ -64,14 +67,21 @@ async function startHarness(t, { onActivity, onAuth, tokens = ["good"], listener
     res.end(typeof body === "string" ? body : JSON.stringify(body ?? {}));
   });
   await new Promise((resolve) => http.listen(0, "127.0.0.1", resolve));
-  const wss = new WebSocketServer({ server: http });
+  const wss = new WebSocketServer({ noServer: true });
+  harness.upgrades = 0;
+  http.on("upgrade", (req, socket, head) => {
+    harness.upgrades += 1;
+    if (onUpgrade?.(socket) || !harness.acceptsSockets) return socket.destroy();
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws));
+  });
   wss.on("connection", (socket) => {
     harness.sockets.push(socket);
     socket.on("message", (data) => {
       const frame = JSON.parse(data.toString());
+      if (frame.type === "ping" && answersPing) socket.send(JSON.stringify({ type: "pong" }));
       if (frame.type !== "auth") return;
       harness.authFrames.push(frame);
-      const reply = onAuth ? onAuth(frame) : { type: "authenticated" };
+      const reply = harness.onAuth ? harness.onAuth(frame) : { type: "authenticated" };
       if (reply) socket.send(JSON.stringify(reply));
     });
   });
@@ -93,11 +103,16 @@ async function startHarness(t, { onActivity, onAuth, tokens = ["good"], listener
     outputDir,
     pollMs: FAST_POLL_MS,
     tokenRecheckMs: FAST_POLL_MS,
+    settleMs: 0,
     log: (line) => harness.logs.push(line),
     signal: stop.signal,
     ...listener,
     socketTiming: { minReconnectMs: 10, maxReconnectMs: 40, ...listener.socketTiming },
   });
+  harness.nextPolls = async (count) => {
+    const target = harness.requests.length + count;
+    await waitFor(() => harness.requests.length >= target, `${count} more polls`);
+  };
   harness.stop = () => {
     stop.abort();
     return running;
@@ -121,7 +136,7 @@ test("dedupe drops repeats and links one alert across transports", () => {
   assert.equal(restCopy.status, "duplicate");
   assert.equal(restCopy.firstSource, "ws");
   assert.equal(restCopy.msAfterFirst, 4_000);
-  assert.deepEqual(dedupe.coverage(), { restOnly: 0, wsOnly: 0, both: 1 });
+  assert.equal(dedupe.coverage().both, 1);
 });
 
 test("dedupe keeps a later frame about a known alert", () => {
@@ -141,7 +156,6 @@ test("a REST item that changes under the same id is an update each time", () => 
   assert.deepEqual(update.changedFields.sort(), ["eventType", "state"]);
   assert.equal(dedupe.classify("rest", closed).status, "repeat");
   assert.equal(dedupe.classify("rest", open).status, "updated");
-  assert.deepEqual(dedupe.coverage(), { restOnly: 1, wsOnly: 0, both: 0 });
 });
 
 test("an item that gains its alertId in an update links to the socket copy", () => {
@@ -149,7 +163,7 @@ test("an item that gains its alertId in an update links to the socket copy", () 
   dedupe.classify("rest", entry(1, { alertId: null }));
   dedupe.classify("rest", entry(1));
   assert.equal(dedupe.classify("ws", signalFrame(1)).status, "duplicate");
-  assert.deepEqual(dedupe.coverage(), { restOnly: 0, wsOnly: 0, both: 1 });
+  assert.equal(dedupe.coverage().both, 1);
 });
 
 test("alerts that share only a signalId are different alerts", () => {
@@ -167,12 +181,25 @@ test("only alert-like frames are extracted", () => {
 });
 
 test("event times accept ISO, epoch seconds and epoch milliseconds", () => {
-  const expected = Date.parse("2026-12-29T15:00:00Z");
-  assert.equal(occurredAtMs({ createdAt: "2026-12-29T15:00:00Z" }), expected);
-  assert.equal(occurredAtMs({ ts: expected / 1000 }), expected);
-  assert.equal(occurredAtMs({ ts: expected }), expected);
-  assert.equal(occurredAtMs({ createdAt: "soon" }), null);
-  assert.equal(occurredAtMs({}), null);
+  const ms = Date.parse("2026-12-29T15:00:00Z");
+  assert.deepEqual(eventTime({ createdAt: "2026-12-29T15:00:00Z" }), { ms, field: "createdAt" });
+  assert.deepEqual(eventTime({ ts: ms / 1000 }), { ms, field: "ts" });
+  assert.deepEqual(eventTime({ ts: ms }), { ms, field: "ts" });
+  assert.equal(eventTime({ createdAt: "soon" }), null);
+  assert.equal(eventTime({}), null);
+});
+
+test("the alert's own time beats the time its frame was sent", () => {
+  const frame = { ts: "2026-12-29T15:00:20Z", data: { occurredAt: "2026-12-29T15:00:00Z" } };
+  assert.deepEqual(eventTime(frame), {
+    ms: Date.parse("2026-12-29T15:00:00Z"),
+    field: "data.occurredAt",
+  });
+});
+
+test("times in an unexpected unit are ignored", () => {
+  assert.equal(eventTime({ ts: 1_798_556_400_000_000 }), null);
+  assert.equal(eventTime({ ts: 1_798_556_400_000_000_000 }), null);
 });
 
 test("activity bodies with an unknown shape are not mistaken for empty ones", () => {
@@ -228,7 +255,7 @@ test("records the backlog, then live alerts from both transports", async (t) => 
     [["rest", "new", true], ["ws", "new", false], ["rest", "duplicate", false]],
   );
   assert.deepEqual(h.events()[2].raw, entry(2));
-  assert.deepEqual(summary.liveCoverage, { restOnly: 0, wsOnly: 0, both: 1 });
+  assert.deepEqual(summary.liveCoverage, { both: 1, restOnly: 0, wsOnly: 0, unknown: 0, noId: 0 });
   assert.deepEqual(h.authFrames[0], { type: "auth", token: "good", signalEvents: true });
   assert.ok(h.requests.every((r) => r.method === "GET" && r.path === "/api/activity"));
 
@@ -272,32 +299,358 @@ test("pages back only to fill a gap and always polls the newest page", async (t)
   assert.equal(h.transport("possible_gap").length, 0);
 });
 
-test("reports a gap it could not fill", async (t) => {
-  let isFlooded = false;
-  let next = 100;
-  const h = await startHarness(t, {
-    onActivity: () => ({ body: { items: [entry(isFlooded ? next++ : 1)], nextCursor: "more" } }),
-  });
+/** Activity as RelayDesk serves it: newest first, `size` a page, cursor = offset of an older item. */
+function pagedActivity(size = 2) {
+  const feed = { items: [], failNextCursor: null };
+  feed.handler = ({ cursor }) => {
+    if (cursor && feed.failNextCursor) {
+      const failure = feed.failNextCursor;
+      feed.failNextCursor = null;
+      return failure;
+    }
+    const start = cursor ? feed.items.findIndex((item) => item.id === cursor) : 0;
+    return { body: { items: feed.items.slice(start, start + size), nextCursor: feed.items[start + size]?.id ?? null } };
+  };
+  feed.add = (...ids) => feed.items.unshift(...ids.map((id) => entry(id)));
+  return feed;
+}
+
+const savedIds = (h) => new Set(h.events().map((r) => r.raw.id));
+
+test("retries a gap after a catch-up page fails", async (t) => {
+  const feed = pagedActivity();
+  feed.add(1);
+  const h = await startHarness(t, { onActivity: feed.handler });
   await waitFor(() => h.events().length === 1, "baseline");
-  isFlooded = true;
-  await waitFor(() => h.transport("possible_gap").length > 0, "gap report");
-  assert.equal(h.transport("possible_gap")[0].catchUpPagesRead, 5);
+  feed.failNextCursor = { status: 500 };
+  feed.add(7, 6, 5, 4, 3, 2);
+  await waitFor(() => savedIds(h).size === 7, "every alert");
+  assert.equal(h.transport("possible_gap").length, 1);
+  assert.equal(h.transport("gap_filled").length, 1);
 });
 
-test("a rejected token stops both transports until a new one appears", async (t) => {
+test("fills a burst longer than one poll may read, even while more arrives", async (t) => {
+  const feed = pagedActivity();
+  feed.add(1);
+  const h = await startHarness(t, { onActivity: feed.handler });
+  await waitFor(() => h.events().length === 1, "baseline");
+  feed.add(...Array.from({ length: 30 }, (_, i) => 31 - i));
+  await waitFor(() => h.transport("possible_gap").length === 1, "first partial read");
+  feed.add(...Array.from({ length: 20 }, (_, i) => 51 - i));
+  await waitFor(() => savedIds(h).size === 51, "every alert");
+  await waitFor(() => h.transport("gap_filled").length > 0, "gap closed");
+});
+
+test("a known item that moves to the top does not hide a gap", async (t) => {
+  const feed = pagedActivity(3);
+  feed.add(2, 1);
+  const h = await startHarness(t, { onActivity: feed.handler });
+  await waitFor(() => h.events().length === 2, "baseline");
+  const [second, first] = feed.items;
+  feed.items = [{ ...first, state: "bumped" }, entry(6), entry(5), entry(4), entry(3), second];
+  await waitFor(() => savedIds(h).size === 6, "alerts on the second page");
+});
+
+test("starts again from the top when a saved cursor is refused", async (t) => {
+  const feed = pagedActivity();
+  feed.add(1);
+  const h = await startHarness(t, { onActivity: feed.handler });
+  await waitFor(() => h.events().length === 1, "baseline");
+  let refusals = 0;
+  h.onActivity = (request) => {
+    const isDeadCursor = request.cursor === "activity-5" && (refusals += 1) <= 2;
+    return isDeadCursor ? { status: 400 } : feed.handler(request);
+  };
+  feed.add(7, 6, 5, 4, 3, 2);
+  await waitFor(() => savedIds(h).size === 7, "every alert");
+});
+
+test("a token refused twice pauses until a new one appears", async (t) => {
   const h = await startHarness(t, {
     tokens: ["expired"],
     onActivity: ({ token }) =>
       token === "expired" ? { status: 401 } : { body: { items: [entry(1)] } },
     onAuth: ({ token }) => ({ type: token === "expired" ? "auth_error" : "authenticated" }),
   });
-  await waitFor(() => h.transport("token_rejected").length === 1, "rejection");
-  const requestsAtRejection = h.requests.length;
+  await waitFor(() => h.transport("token_rejected").length === 2, "both transports to pause");
+  assert.equal(h.requests.length, 2);
   await new Promise((resolve) => setTimeout(resolve, FAST_POLL_MS * 5));
-  assert.equal(h.requests.length, requestsAtRejection);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.authFrames.length, 2);
 
   h.tokens = ["fresh", "expired"];
   await waitFor(() => h.events().length === 1 && h.transport("authenticated").length === 1, "recovery");
+});
+
+test("one stray 401 does not stop REST", async (t) => {
+  let calls = 0;
+  const h = await startHarness(t, {
+    onActivity: () => ((calls += 1) % 2 ? { status: 401 } : { body: { items: [entry(1)] } }),
+  });
+  await waitFor(() => h.requests.length >= 8, "polling to continue");
+  assert.equal(h.transport("token_rejected").length, 0);
+});
+
+test("a token refused by the socket keeps working on REST, and the reason is saved", async (t) => {
+  const h = await startHarness(t, {
+    tokens: ["secret-token"],
+    onActivity: () => ({ body: { items: [entry(1)] } }),
+    onAuth: ({ token }) => ({ type: "auth_error", message: `socket plan required for ${token}` }),
+  });
+  await waitFor(() => h.transport("token_rejected").length === 1, "socket to pause");
+  await h.nextPolls(3);
+  assert.match(h.transport("auth_error")[0].reason, /socket plan required/);
+  assert.ok(!JSON.stringify(h.records()).includes("secret-token"));
+  assert.ok(!h.logs.join().includes("secret-token"));
+});
+
+test("auth_required mid-session logs in again", async (t) => {
+  const h = await startHarness(t, { onActivity: () => ({ body: { items: [] } }) });
+  await waitFor(() => h.transport("authenticated").length === 1, "first login");
+  h.push({ type: "auth_required" });
+  await waitFor(() => h.transport("authenticated").length === 2, "second login");
+});
+
+test("a token with a line break is never used or written", async (t) => {
+  const h = await startHarness(t, {
+    tokens: ["broken-start\nbroken-end"],
+    onActivity: () => ({ body: { items: [] } }),
+  });
+  await waitFor(() => h.records().length > 0, "a record");
+  await new Promise((resolve) => setTimeout(resolve, FAST_POLL_MS * 3));
+  assert.ok(!(JSON.stringify(h.records()) + h.logs.join()).includes("broken-"));
+  assert.equal(h.requests.length + h.authFrames.length, 0);
+});
+
+test("the last good token is kept while .env cannot be read", () => {
+  let isReadable = true;
+  const bearer = createBearerSource(() => {
+    if (!isReadable) throw new Error("EACCES");
+    return ["good"];
+  });
+  assert.equal(bearer.current(), "good");
+  isReadable = false;
+  assert.equal(bearer.current(), "good");
+});
+
+test("an event with an unreadable time is saved without stopping the run", async (t) => {
+  const badTime = 1_798_556_400_000_000_000;
+  let items = [];
+  const h = await startHarness(t, { onActivity: () => ({ body: { items } }) });
+  await waitFor(() => h.transport("authenticated").length === 1, "login");
+  h.push({ ...signalFrame(1), ts: badTime });
+  items = [entry(2, { occurredAt: badTime })];
+  await waitFor(() => h.events().length === 2, "both events");
+  assert.ok(h.events().every((r) => r.lagMs === null));
+  await h.nextPolls(1);
+});
+
+const coverageAfter = async (t, act, options = {}) => {
+  const state = { items: [entry(1)] };
+  const h = await startHarness(t, { onActivity: () => ({ body: { items: state.items } }), ...options });
+  await waitFor(() => h.events().length === 1 && h.transport("authenticated").length === 1, "baseline");
+  await h.nextPolls(1);
+  await act(h, state);
+  return (await h.stop()).liveCoverage;
+};
+
+test("coverage: an alert REST shows while the socket is connected is missing from the socket", async (t) => {
+  const coverage = await coverageAfter(t, async (h, state) => {
+    state.items = [entry(2), entry(1)];
+    await waitFor(() => h.events().length === 2, "REST alert");
+    await h.nextPolls(2);
+  });
+  assert.deepEqual(coverage, { both: 0, restOnly: 1, wsOnly: 0, unknown: 0, noId: 0 });
+});
+
+test("coverage: an alert only the socket sends is missing from REST after a later poll", async (t) => {
+  const coverage = await coverageAfter(t, async (h) => {
+    h.push(signalFrame(2));
+    await waitFor(() => h.events().length === 2, "socket alert");
+    await h.nextPolls(2);
+  });
+  assert.deepEqual(coverage, { both: 0, restOnly: 0, wsOnly: 1, unknown: 0, noId: 0 });
+});
+
+test("coverage: alerts that arrive while the socket is down are unknown", async (t) => {
+  const coverage = await coverageAfter(t, async (h, state) => {
+    h.acceptsSockets = false;
+    h.sockets.at(-1).terminate();
+    await waitFor(() => h.transport("closed").length > 0, "drop");
+    state.items = [entry(3), entry(2), entry(1)];
+    await waitFor(() => h.events().length === 3, "REST alerts");
+    await h.nextPolls(2);
+  });
+  assert.deepEqual(coverage, { both: 0, restOnly: 0, wsOnly: 0, unknown: 2, noId: 0 });
+});
+
+test("coverage: one last poll catches an alert the socket sent just before the end", async (t) => {
+  const coverage = await coverageAfter(
+    t,
+    async (h, state) => {
+      state.items = [entry(2), entry(1)];
+      h.push(signalFrame(2));
+      await waitFor(() => h.events().length === 2, "socket alert");
+    },
+    { listener: { pollMs: 200 } },
+  );
+  assert.equal(coverage.both, 1);
+});
+
+test("coverage: without any shared id, nothing is called missing", async (t) => {
+  const coverage = await coverageAfter(t, async (h, state) => {
+    state.items = [entry(2), entry(1)];
+    h.push({ v: 1, event: "signal_received", data: { alertId: "other-scheme-2" } });
+    h.push({ v: 1, event: "signal_received", data: { symbol: "XYZ" } });
+    await waitFor(() => h.events().length === 4, "all events");
+    await h.nextPolls(2);
+  });
+  assert.deepEqual(coverage, { both: 0, restOnly: 0, wsOnly: 0, unknown: 2, noId: 1 });
+});
+
+test("coverage: an update that links two known alerts merges them", () => {
+  const dedupe = createDedupe();
+  dedupe.classify("rest", entry(1, { alertId: null }));
+  dedupe.classify("ws", signalFrame(1));
+  dedupe.classify("rest", entry(1));
+  const { both, unknown } = dedupe.coverage();
+  assert.deepEqual({ both, unknown }, { both: 1, unknown: 0 });
+});
+
+test("an alert that arrived before a late first poll is not backlog", async (t) => {
+  let isUp = false;
+  const h = await startHarness(t, {
+    onActivity: () =>
+      isUp
+        ? { body: { items: [entry(2, { occurredAt: new Date(Date.now() + 5).toISOString() }), entry(1, { occurredAt: "2026-01-01T00:00:00Z" })] } }
+        : { status: 503 },
+  });
+  await waitFor(() => h.transport("http_error").length > 1, "failed polls");
+  isUp = true;
+  await waitFor(() => h.events().length >= 2, "first good poll");
+  assert.deepEqual(h.events().slice(0, 2).map((r) => r.backlog), [false, true]);
+});
+
+test("reordered or null-versus-absent fields are not updates, and real ones are named in full", () => {
+  const dedupe = createDedupe();
+  const item = entry(1, { counts: { filled: 0, queued: 1 }, bots: [{ id: "a" }, { id: "b" }], note: null });
+  dedupe.classify("rest", item);
+  const { note, ...withoutNote } = item;
+  const shuffled = { ...withoutNote, counts: { queued: 1, filled: 0 }, bots: [{ id: "b" }, { id: "a" }] };
+  assert.equal(dedupe.classify("rest", shuffled).status, "repeat");
+
+  const update = dedupe.classify("rest", { ...item, counts: { filled: 1, queued: 1 } });
+  assert.deepEqual(update.changedFields, ["counts.filled"]);
+});
+
+test("a field that changes on every poll is reported once, then ignored", async (t) => {
+  let tick = 0;
+  let state = "open";
+  const h = await startHarness(t, {
+    onActivity: () => {
+      tick += 1;
+      return { body: { items: [1, 2, 3, 4].map((id) => entry(id, { ageMs: tick, state: id === 1 ? state : "open" })) } };
+    },
+  });
+  await waitFor(() => h.transport("volatile_field").length === 1, "volatile report");
+  assert.equal(h.transport("volatile_field")[0].field, "ageMs");
+  const saved = h.events().length;
+  await h.nextPolls(5);
+  assert.equal(h.events().length, saved);
+
+  state = "closed";
+  await waitFor(() => h.events().length === saved + 1, "the real update");
+  assert.deepEqual(h.events().at(-1).changedFields, ["state"]);
+});
+
+test("one item cannot fill the file with updates", async (t) => {
+  let tick = 0;
+  const h = await startHarness(t, {
+    onActivity: () => ({ body: { items: [entry(1, { flips: (tick += 1) })] } }),
+    listener: { maxUpdatesPerItem: 3 },
+  });
+  await waitFor(() => h.requests.length > 10, "many changes");
+  const summary = await h.stop();
+  assert.equal(h.events().filter((r) => r.status === "updated").length, 3);
+  assert.equal(h.transport("update_limit_reached").length, 1);
+  assert.ok(summary.events.updated > 3);
+  assert.equal(summary.updatesByField.flips, summary.events.updated);
+});
+
+test("the file shows the run was alive, with rate limits and clock offset", async (t) => {
+  const h = await startHarness(t, {
+    onActivity: () => ({ headers: { "ratelimit-remaining": "985" }, body: { activityEnabled: false, items: [] } }),
+  });
+  await waitFor(() => h.transport("poll").length > 2 && h.transport("authenticated").length === 1, "polls");
+  await h.nextPolls(2);
+  const [start] = h.records();
+  assert.equal(start.kind, "started");
+  assert.ok(start.runId);
+  assert.ok(h.records().every((r) => r.runId === start.runId));
+  const poll = h.transport("poll").at(-1);
+  assert.equal(poll.activityEnabled, false);
+  assert.equal(poll.rateLimit["ratelimit-remaining"], "985");
+  assert.equal(typeof poll.serverClockAheadMs, "number");
+  assert.equal(poll.socketConnected, true);
+  assert.ok(!h.logs.some((line) => line.startsWith("[rest] poll")), "routine polls stay off the console");
+});
+
+test("fills and exits are not saved, even when they carry a signal name", () => {
+  for (const event of ["entry_filled", "tp_filled", "partial_exit", "closed"]) {
+    assert.deepEqual(extractAlertEvents({ v: 1, event, data: { signalName: "Caller A", alertId: "a" } }), []);
+  }
+});
+
+test("signals sent as a bare array are saved, and unknown frames show nested field names only", async (t) => {
+  const h = await startHarness(t, { onActivity: () => ({ body: { items: [] } }) });
+  await waitFor(() => h.transport("authenticated").length === 1, "login");
+  h.push([signalFrame(1), signalFrame(2)]);
+  h.push({ type: "mystery", data: { amount: 987654, "trade-111": { size: 1 } } });
+  await waitFor(() => h.events().length === 2 && h.transport("ignored_frame_type").length === 1, "frames");
+  const written = JSON.stringify(h.records());
+  assert.deepEqual(h.transport("ignored_frame_type")[0].fields, ["type", "data.amount", "data.<key>.size"]);
+  assert.ok(!written.includes("987654") && !written.includes("trade-111"));
+});
+
+test("waits out Retry-After when the socket upgrade is rate limited", async (t) => {
+  const h = await startHarness(t, {
+    onActivity: () => ({ body: { items: [] } }),
+    onUpgrade: (socket) => {
+      socket.write("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n");
+      return true;
+    },
+  });
+  await waitFor(() => h.transport("upgrade_refused").length === 1, "refusal");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(h.upgrades, 1);
+  assert.equal(h.transport("upgrade_refused")[0].status, 429);
+});
+
+test("only the owner can read the output file", async (t) => {
+  const h = await startHarness(t, { onActivity: () => ({ body: { items: [entry(1)] } }) });
+  await waitFor(() => h.events().length === 1, "a record");
+  const [name] = readdirSync(h.outputDir);
+  assert.equal(statSync(join(h.outputDir, name)).mode & 0o777, 0o600);
+});
+
+test("RelayDesk is refused unless live mode is asked for", async () => {
+  const stop = new AbortController();
+  const outputDir = mkdtempSync(join(tmpdir(), "relaydesk-guard-"));
+  const options = { readCandidates: () => ["fake"], outputDir, log: () => {}, signal: stop.signal };
+  setTimeout(() => stop.abort(), 200);
+  const local = "http://127.0.0.1:9";
+  await assert.rejects(runListener(options), /live/);
+  await assert.rejects(runListener({ ...options, baseUrl: local }), /live/);
+  await assert.rejects(runListener({ ...options, wsUrl: "ws://127.0.0.1:9/ws" }), /live/);
+  rmSync(outputDir, { recursive: true, force: true });
+
+  const script = fileURLToPath(new URL("./listen-signals.mjs", import.meta.url));
+  const cli = spawnSync(process.execPath, [script, "--duration", "1"], {
+    env: { PATH: process.env.PATH, RELAYDESK_BEARER: "fake" },
+    encoding: "utf8",
+  });
+  assert.equal(cli.status, 1);
+  assert.match(cli.stderr, /--live/);
 });
 
 test("waits out Retry-After on 429", async (t) => {
@@ -313,6 +666,7 @@ test("waits out Retry-After on 429", async (t) => {
 test("reconnects after a drop and after a silent socket", async (t) => {
   const h = await startHarness(t, {
     onActivity: () => ({ body: { items: [] } }),
+    answersPing: false,
     listener: { socketTiming: { pingMs: 20, silenceMs: 60 } },
   });
   await waitFor(() => h.authFrames.length === 1, "first connection");
