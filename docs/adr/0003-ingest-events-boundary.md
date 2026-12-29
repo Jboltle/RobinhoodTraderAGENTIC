@@ -125,8 +125,8 @@ payload's fields in
   event is late once it is more than two minutes old.
   - A late buy is `missed` and never bought.
   - A late trim or sell always asks first (owner's decision, Dec 29, 2026). It
-    stays a `callout`. For each account still holding a purchase from that Caller
-    that copies exits, it becomes a sale waiting for the user's approval,
+    stays a `callout`. For each account still holding a purchase from that
+    Caller that copies exits, it becomes a sale waiting for the user's approval,
     whatever their execution mode. It cannot be `missed`, because a `missed`
     verdict stores no `parse`, so the contract to sell would be lost.
 - **Judging makes no broker calls.** Today's price check runs before fan-out
