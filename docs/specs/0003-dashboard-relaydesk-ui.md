@@ -615,7 +615,7 @@ The existing `ConnectDialog`, opened from Settings, the banner or the account me
 |   Robinhood     LIVE                                       [Continue]   |
 |   Alpaca        PAPER                                      [Continue]   |
 |                                                                         |
-| Robinhood: you sign in on its own page. We never see your password.      |
+| Robinhood: you sign in on its own page. We never see your password.     |
 | Alpaca: you enter the keys of your paper account.                       |
 +-------------------------------------------------------------------------+
 ```
