@@ -14,6 +14,8 @@
  * Ingestion has no HTTP surface any more; the poller is tested in poller.test.ts.
  */
 
+import type { ServerResponse } from 'node:http';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Decision } from '../../shared/types.js';
@@ -1616,6 +1618,32 @@ describe('GET /api/stream', () => {
       });
       await readUntil((t) => t.includes('event: stage') && t.includes('"stage":"executing"'));
     } finally {
+      abort.abort();
+      await harness.app.close();
+    }
+  }, 10_000);
+
+  it('logs a failed stream write', async () => {
+    let stream: ServerResponse | undefined;
+    harness.app.addHook('onRequest', async (_request, reply) => {
+      stream = reply.raw;
+    });
+    await harness.app.listen({ port: 0, host: '127.0.0.1' });
+    const { port } = harness.app.server.address() as { port: number };
+    const abort = new AbortController();
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+
+    try {
+      await fetch(`http://127.0.0.1:${port}/api/stream`, {
+        signal: abort.signal,
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      stream!.emit('error', new Error('write failed'));
+
+      const lines = stderr.mock.calls.map(([line]) => String(line));
+      expect(lines).toContainEqual(expect.stringMatching(/"live stream write failed","error":"write failed"/));
+    } finally {
+      stderr.mockRestore();
       abort.abort();
       await harness.app.close();
     }
