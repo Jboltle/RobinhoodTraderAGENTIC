@@ -569,6 +569,19 @@ select pg_temp.set_order('sending', '{"limitPrice":1.5,"quantity":2}');
 select pg_temp.assert(
   (select kind = 'sending' and open_quantity is null from public.trades where id = pg_temp.id('d5')),
   'approving a buy at a live price gives it its size and limit');
+-- README, "Selling": an answer may not overwrite the size or limit, and a failed buy keeps both.
+select pg_temp.assert_refused(
+  format('select pg_temp.set_order(''submitted'', %L)', '{"orderId":"o5","status":"filled","filledQuantity":2}'::jsonb || overwritten),
+  refused_by)
+  from (values ('{"limitPrice":null}'::jsonb, 'trades_copied_buy_has_limit'),
+               ('{"quantity":0}', 'trades_copied_buy_has_size')) answers (overwritten, refused_by);
+select pg_temp.set_order('execution_failed', '{"status":"rejected"}');
+select pg_temp.assert_refused(format($$
+  update public.trades set order_payload = order_payload - %L where id = pg_temp.id('d5');
+  select pg_temp.set_order('submitted', '{"orderId":"o5","status":"filled","filledQuantity":2}')$$, lost), refused_by)
+  from (values ('limitPrice', 'trades_copied_buy_has_limit'), ('quantity', 'trades_copied_buy_has_size')) fields (lost, refused_by);
+select pg_temp.set_order('submitted', '{"orderId":"o5","status":"filled","filledQuantity":2}');
+select pg_temp.assert(pg_temp.open_quantity('d5') = 2, 'a failed buy that went through after all gets its fill');
 delete from public.trades where id = pg_temp.id('d5');
 
 -- Open quantity ---------------------------------------------------------------

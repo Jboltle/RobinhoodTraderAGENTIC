@@ -50,7 +50,7 @@ select client_order_id,
 
 `open_quantity` already counts those contracts as sold, while the broker still holds them. Without this, they look like nobody's, and Max Loss sells another Caller's contracts. Subtract each sale once: if the broker lists it as working, by its `client_order_id`, leave it out here. An unanswered sale of the unrecorded contracts themselves is sent again under its own id. If such a sale did fill, this sells too few until its answer is saved. If the broker cannot settle it, alert the user.
 
-**Read the broker's open orders first, then its position, then our buys' fills**, here and for a Close button. A contract that fills in between then only makes the sale too small, and the next check sells the rest. If the fill is read before the position, that contract is sold as nobody's and [never linked to its buy](#linking-sales-to-a-buy), and a later exit can sell another Caller's.
+**Read the position before our buys' fills**, and save `countedPurchaseIds`, [as a Close button does](#contracts-without-a-recorded-purchase). That section also says how Max Loss does it without waiting.
 
 Never let Max Loss wait for `peak_price` either. Save the peak in a statement of its own with a short `lock_timeout`, and judge Max Loss even if that fails.
 
@@ -232,7 +232,7 @@ Max Loss or a Close button can sell contracts before we know whose they are. Thi
 - **Whenever a fill is saved for any buy**, link every sale of that contract saved since the buy's row that has contracts without a link: oldest first, up to the buy's `open_quantity`, in the same transaction. Read that after saving the fill: another sale may have sold part of the buy already. **The transaction locks the `accounts` row with `for no key update` first**, then the purchase, or two buys filled at once are both linked to the same sale. If the commit is refused as `trades_sale_not_oversold`, Max Loss sold the same contracts in between: run it again, and it links only what is still open. A sale without an answer is linked too.
 - **Leave out a sale whose order the broker created before the buy's first fill.** It was sized before the account held any of these contracts, so it can't be selling them, even if it fills later. Compare the sale's `createdAt` with the buy's [`firstFilledAt`](#the-times-of-an-order). Without `firstFilledAt`, use the buy's own `createdAt`, never `filledAt`. If a time is still missing, link the sale. Also leave out a Max Loss sale whose key names another purchase.
 - **If the broker later shows that a linked sale is one of those, remove its link.** A sale without an answer is linked first, and its order can then turn out to be older than the buy's first fill. Do it in the transaction that saves the answer, after locking the account and then the purchase, and link the other sales without a link again in the same step. Otherwise contracts the user still holds show as sold. The database checks the links only at commit, so delete and insert them in any order.
-- **Also leave out a sale that already counted this buy.** Every sale of contracts without a recorded purchase, Max Loss and `manual:` alike, saves `countedPurchaseIds` in its `order_payload`: the purchases whose fill above 0 had been read and subtracted when the sale was sized. It sold other contracts than theirs. The condition is `not coalesce(order_payload -> 'countedPurchaseIds' ? $purchase::text, false)`; without the `coalesce` it also leaves out every sale without the key, and those are linked by the rules above. Keep the key when later broker answers are saved.
+- **Also leave out a sale that already counted this buy.** Every sale [of contracts without a recorded purchase](#contracts-without-a-recorded-purchase), Max Loss and `manual:` alike, saves `countedPurchaseIds` in its `order_payload`: the buys whose fill had been read when it was sized. It sold other contracts than theirs. This also goes for the part without a link of a `manual:` sale that has some. The condition is `not coalesce(order_payload -> 'countedPurchaseIds' ? $purchase::text, false)`; without the `coalesce` it also leaves out every sale without the key, and those are linked by the rules above. Keep the key when a broker answer is saved, when the sale is sent again, and when Max Loss takes it over.
 
 ### The times of an order
 
@@ -383,10 +383,10 @@ A copied exit, an own exit, an approved sale, a button and Max Loss can all want
 1. Begin. **A Close or Trim button first locks the `accounts` row** with `for no key update`: contracts without a recorded purchase have nothing else to lock, and two clicks would both sell them. Then lock the purchases: `select id from trades where id = any ($purchases) order by id for no key update`. Always in `id` order, or two sales can deadlock.
 2. **In a second statement**, run `update trades set open_quantity = open_quantity where id = any ($purchases)`, then read it. Locking and reading in one statement misses a sale that committed while it waited. The update counts a Max Loss sale that was saved while the purchase was locked, with or without a link; without it, this sale is refused until Max Loss has its answer.
 3. For a target, **now** read which gains `exit_lots.gain_pcts` lists for the purchase, over all its sales and all days. Read before the lock, two traders both sell the target. A listed gain has sold, except for contracts its sale left unsold when it ended: those may be sold again. The database refuses a repeat only on the same day.
-4. Size the sale from those purchases only, and never above what the broker says is held. With nothing open, send nothing. A Close button on a position with no recorded purchase sells the broker's position, less what our purchases still hold, less what working sales can still sell, less all our saved sales without an answer; subtract each sale once, and read all of these numbers after locking the account, in [the same order as Max Loss](#max-loss-comes-first). The current code falls back to the whole position; do not port that.
+4. Size the sale from those purchases only, and never above what the broker says is held. With nothing open, send nothing. A Close button also sells [contracts without a recorded purchase](#contracts-without-a-recorded-purchase), which are sized differently.
 5. Save the `trades` row as `sending`, with `exit_lots`, and commit. No lock is ever held during a broker call.
 6. Send only if your own insert created the row, passing `client_order_id`. Set `sent_at`.
-7. Save the broker's answer. A timeout is not a failure: the row stays `sending`.
+7. Add the broker's answer to `order_payload`. A timeout is not a failure: the row stays `sending`. **Never overwrite `quantity` or `limitPrice` with the broker's values**, and keep both when a buy is saved as `execution_failed`: it can turn out to have gone through. A copied buy's answer with `limitPrice` null or `quantity` 0 is refused, and its fill isn't saved.
 
 A buy follows steps 5 to 7 as well, and first locks its `accounts` row with `for share`, so that a settings copy at the same moment either sees the buy or finishes first. The buy's fill is saved in a later transaction, which takes the stronger lock from the start. Max Loss takes neither. An approval saves by changing `pending_approval` to `sending`, and only the request that made that change sends the order.
 
@@ -395,6 +395,23 @@ A buy follows steps 5 to 7 as well, and first locks its `accounts` row with `for
 At commit the database refuses a sale whose quantity differs from its links (a `manual:` sale may be larger), or that takes more than a purchase has left. **An unknown fill counts as nothing filled**, never as the quantity ordered. So read a working buy's fill from the broker first and save it in `filledQuantity`, also when it is 0. A Close button leaves out the link to a purchase whose fill the broker can't say; it is [linked once the fill is saved](#linking-sales-to-a-buy). Max Loss is not checked. Nothing has been sent at that point. It judges new sales only: what the broker did afterwards can always be saved. A cancelled or refused sale counts only what it filled. A sale waiting for approval reserves nothing, and may have no order at all.
 
 These rules need the default `read committed` isolation.
+
+### Contracts without a recorded purchase
+
+This is how a Close button sizes a sale of them, and the part without a link of a sale that has some:
+
+1. Note our buys and sales of that contract, and read the broker's open orders.
+2. Read the broker's position, **then** the fills of our buys that can still fill, and save them. A contract that fills in between then only makes the sale too small. The other way round it is sold as nobody's, and a later exit can sell another Caller's.
+3. Lock the `accounts` row and read our rows again. If another buy, fill, sale or answer was saved since step 1, roll back and start again. The fills you saved in step 2 don't count as a change.
+4. Sell the position, less what our purchases still hold, less what working sales can still sell, less all our saved sales without an answer. Subtract each sale once. The current code falls back to the whole position; do not port that.
+5. Save in `countedPurchaseIds` every buy whose fill was read, also one read as 0 or with nothing open any more. A 0 read after the position shows that the position didn't include that buy. The recorded fill of a buy that has ended counts as read. Leave out a buy whose fill the broker can't say: the sale may be [linked to it later](#linking-sales-to-a-buy).
+
+**Max Loss does the same without waiting:**
+
+- **It never locks the account.** It saves the fills from step 2 only after its sale, because saving a fill takes that lock.
+- **It reads again once at most.** If our rows changed, it does steps 1 and 2 once more, then sells the lower of the two numbers, with the `countedPurchaseIds` of that reading.
+- **A failed read never stops it.** If the second reading fails, it sells the first number. If a buy's fill can't be read, it uses the recorded one and leaves that buy out of the list.
+- It subtracts only [the sales without an answer that belong to a purchase](#max-loss-comes-first).
 
 ### Trims
 
