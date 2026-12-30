@@ -530,7 +530,7 @@ describe('ladder — what a placement asks of the broker and records', () => {
     expect(await sweep(deps)).toBe(1);
 
     expect(place.mock.calls).toEqual([
-      [{ instrument: QQQ_CALL, side: 'sell', quantity: 2, type: 'limit', limitPrice: 1.5 }],
+      [{ instrument: QQQ_CALL, side: 'sell', quantity: 2, type: 'limit', limitPrice: 1.5, clientOrderId: expect.any(String) }],
     ]);
     expect(cancel).not.toHaveBeenCalled();
     const [decision] = await ladderRows(db);

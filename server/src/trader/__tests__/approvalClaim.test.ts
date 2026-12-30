@@ -6,7 +6,7 @@ import type { Decision, SubmittedOrder } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { TraderEvents } from '../events.js';
 import { buildServer } from '../server.js';
-import { fakeTokens, firstAccountId } from './fakeDb.js';
+import { BUYING, fakeTokens, firstAccountId } from './fakeDb.js';
 import { makeHarness, type Harness } from './harness.js';
 
 const USER = { id: 'user-1', email: 'user@example.com' };
@@ -40,7 +40,7 @@ beforeEach(() => {
   harness = makeHarness();
   harness.db.addUser(USER, TOKEN);
   harness.db.seedBrokerTokens(ACCOUNT_ID, fakeTokens('access-token'));
-  harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: true });
+  harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: true });
   otherProcess = buildServer({
     db: harness.db,
     events: new TraderEvents(),
@@ -153,7 +153,9 @@ describe.each(HELD)('approving $name', ({ order }) => {
       return PLACED as never;
     });
 
-    expect((await post('approve')).statusCode).toBe(500);
+    const answer = await post('approve');
+    expect(answer.statusCode).toBe(200);
+    expect(answer.json()).toMatchObject({ decision: { kind: 'execution_failed', code: 'order_unknown' } });
 
     expect(await stored()).toMatchObject({ kind: 'execution_failed', code: 'order_unknown' });
     expect((await post('approve')).statusCode).toBe(404);

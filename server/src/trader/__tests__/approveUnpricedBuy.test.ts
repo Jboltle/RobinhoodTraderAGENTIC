@@ -8,7 +8,7 @@ import type { Decision, SubmittedOrder } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { BrokerUnavailableError } from '../broker/errors.js';
 import type { BuyQuote } from '../broker/types.js';
-import { fakeTokens, firstAccountId } from './fakeDb.js';
+import { BUYING, fakeTokens, firstAccountId } from './fakeDb.js';
 import { BROKER_READ_TIMEOUT_MS } from '../pipeline/unpricedBuy.js';
 import { makeHarness, placedOrders, type BrokerStubOptions, type Harness } from './harness.js';
 
@@ -45,7 +45,7 @@ beforeEach(() => {
   harness = makeHarness();
   harness.db.addUser(USER, TOKEN);
   harness.db.seedBrokerTokens(ACCOUNT_ID, fakeTokens('access-token'));
-  harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: true });
+  harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: true });
 });
 
 const post = (verb: 'approve' | 'reject' = 'approve') =>
@@ -99,7 +99,7 @@ describe('approving a held unpriced buy', () => {
   });
 
   it('uses the slippage set now, not the one it was held with', async () => {
-    harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: true, slippagePct: 10 });
+    harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: true, slippagePct: 10 });
 
     const { placed } = await approve(HELD_OPTION, { optionMark: 0.8 });
 
@@ -111,7 +111,7 @@ describe('approving a held unpriced buy', () => {
     { name: 'held at market before this rule', order: HELD_AT_MARKET },
     { name: 'for stock', order: HELD_STOCK },
   ])('buys nothing once the setting is off: $name', async ({ order }) => {
-    harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: false });
+    harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: false });
 
     const { decision, stored, placed, fake } = await approve(order, { optionMark: 0.8 });
 
@@ -122,7 +122,7 @@ describe('approving a held unpriced buy', () => {
   });
 
   it('cuts the quantity to the size cap when the price has risen, and says so', async () => {
-    // Full is 2% of $10,000: two contracts at $1.05, one at $4.20.
+    // 2% of $10,000: two contracts at $1.05, one at $4.20.
     const { stored, placed } = await approve(HELD_OPTION, { optionMark: 4 });
 
     expect(placed).toMatchObject([{ limitPrice: 4.2, quantity: 1 }]);
@@ -131,7 +131,7 @@ describe('approving a held unpriced buy', () => {
   });
 
   it.each([
-    // The $125 a lotto was given buys one contract at $84; Full would have allowed eleven.
+    // The $125 a lotto was given buys one contract at $84; 2% would have allowed eleven.
     { name: 'a lotto', order: { ...HELD_OPTION, quantity: 11, limitPrice: 0.11, budgetUsd: 125 }, broker: { optionMark: 0.8 }, bought: 1 },
     { name: 'stock', order: { ...HELD_STOCK, quantity: 47, limitPrice: 10.5, budgetUsd: 500 }, broker: { equityMark: 40 }, bought: 11 },
     { name: 'a row held before budgets were stored', order: { ...HELD_OPTION, quantity: 11, limitPrice: 0.11 }, broker: { optionMark: 0.8 }, bought: 11 },
@@ -141,8 +141,8 @@ describe('approving a held unpriced buy', () => {
     expect(placed).toMatchObject([{ quantity: bought }]);
   });
 
-  it('keeps to Full when that is below the budget the trade was given', async () => {
-    // Full is 2% of the $5,000 left: one contract at $0.84.
+  it('keeps to the entry amount set now when that is below the budget the trade was given', async () => {
+    // 2% of the $5,000 left: one contract at $0.84.
     const { placed } = await approve({ ...HELD_OPTION, budgetUsd: 1_000 }, { optionMark: 0.8, buyingPowerUsd: 5_000 });
 
     expect(placed).toMatchObject([{ quantity: 1 }]);
@@ -216,7 +216,7 @@ describe('approving a held unpriced buy', () => {
 
   it('stays pending when no price step fits under the slippage limit', async () => {
     hold(HELD_OPTION, { optionMark: 0.145 });
-    harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: true, slippagePct: 2 });
+    harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: true, slippagePct: 2 });
 
     const response = await post();
 
@@ -282,6 +282,7 @@ describe('approving a held unpriced buy', () => {
   });
 
   it('re-quotes stock and caps its share count', async () => {
+    harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 5, buyUnpricedCallouts: true });
     // 5% of $10,000 at an $84 limit is 5 shares.
     const { placed } = await approve(HELD_STOCK, { equityMark: 80 });
 
@@ -310,7 +311,7 @@ describe('approving a held unpriced buy', () => {
 
 describe('approving anything else is unchanged', () => {
   it("a priced buy goes out at the caller's price with no quote or account read, and the setting off", async () => {
-    harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: false, slippagePct: 10 });
+    harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: false, slippagePct: 10 });
     const { limitFromQuote: _, ...priced } = HELD_OPTION;
     const { fake, placed } = await approve(priced, { optionMark: 4 });
 
@@ -320,7 +321,7 @@ describe('approving anything else is unchanged', () => {
   });
 
   it('a sell goes out at market with no quote, no cash and the setting off', async () => {
-    harness.db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: false });
+    harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: false });
     const { fake, placed } = await approve({ ...HELD_AT_MARKET, side: 'sell' }, { optionMark: null, buyingPowerUsd: 0 });
 
     expect(placed).toMatchObject([{ side: 'sell', type: 'market', quantity: 2 }]);

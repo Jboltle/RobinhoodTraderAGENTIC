@@ -125,7 +125,7 @@ describe('mapRelayDeskAlertToCallout — entries', () => {
   });
 
   it('produces a callout the existing risk check accepts at the strictest confidence', () => {
-    const settings = { ...defaultSettings(), minConfidence: 1 };
+    const settings = { ...defaultSettings(), minConfidence: 1, tradingEnabled: true, entryPct: 1 };
     const risk = checkRisk(mapToCallout(entry).callout, settings, NO_TRADES_YET, DURING_MARKET_HOURS);
     expect(risk).toMatchObject({ allow: true, assetType: 'option', orderType: 'limit', limitPrice: 1.25 });
   });

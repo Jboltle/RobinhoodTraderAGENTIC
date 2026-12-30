@@ -10,7 +10,7 @@ import type { Decision } from '../../shared/types.js';
 import { ACCOUNT_CHANGED_CODE, ACCOUNT_NOT_NAMED_CODE, VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import type { AccountRow } from '../broker/types.js';
 import type { AccountsResponse } from '../server.js';
-import { fakeAccount, fakeTokens } from './fakeDb.js';
+import { BUYING, callerIdOf, fakeAccount, fakeTokens } from './fakeDb.js';
 import { makeHarness, placedOrders, type Harness } from './harness.js';
 
 const OWNER = { id: 'user-owner', email: 'owner@example.com' };
@@ -105,9 +105,12 @@ beforeEach(() => {
   harness.db.seedBrokerTokens(ROBINHOOD.id, fakeTokens('robinhood-token'));
   harness.db.seedBrokerTokens(STRANGER_ROBINHOOD.id, fakeTokens('stranger-token'));
   harness.db.seedSettings(ROBINHOOD.id, {
+    ...BUYING,
+    closeOrTrimPct: 25,
+    maxLossPct: 20,
     maxTradesPerDay: ROBINHOOD_MAX_TRADES,
     executionMode: 'immediate',
-    followedCallerIds: ['caller-1', 'caller-2'],
+    followedCallerIds: ['caller-1', 'caller-2'].map(callerIdOf),
   });
   harness.db.seedSettings(PAPER.id, { maxTradesPerDay: PAPER_MAX_TRADES });
   harness.db.seedDecision(ROBINHOOD.id, trade('robinhood-order'));
@@ -170,23 +173,6 @@ describe('GET /api/accounts', () => {
 
     expect(response.body).not.toContain(ROBINHOOD.id);
     expect(response.body).not.toContain(PAPER.id);
-  });
-
-  it('counts the whole roster for an account that follows every Caller', async () => {
-    harness.db.seedSettings(PAPER.id, { followedCallerIds: null });
-    for (const authorId of ['caller-1', 'caller-2', 'caller-3']) {
-      await harness.db.upsertCaller({
-        authorId,
-        displayName: authorId,
-        avatarUrl: null,
-        lastSeenAt: '2026-07-20T14:00:00.000Z',
-      });
-    }
-
-    const paper = (await accounts()).brokers.flatMap((entry) =>
-      entry.adapter === 'alpaca' ? Object.values(entry.accounts) : []
-    );
-    expect(paper.map((account) => account.followedCallerCount)).toEqual([3]);
   });
 
   it('carries the reconnect flag', async () => {
@@ -421,7 +407,7 @@ describe('a page still showing an account that is no longer selected', () => {
   });
 
   it('a page showing the selected account goes through', async () => {
-    const response = await asPageShowing(ROBINHOOD.id, 'PUT', '/api/settings', { maxTradesPerDay: 1 });
+    const response = await asPageShowing(ROBINHOOD.id, 'PUT', '/api/settings', { maxTradesPerDay: 1, maxLossPct: 20 });
 
     expect(response.statusCode).toBe(200);
     expect((await harness.db.getSettings(ROBINHOOD.id)).maxTradesPerDay).toBe(1);
@@ -491,7 +477,7 @@ describe('a request that changes something, from a page that names no account', 
   }
 
   it('each goes through once the page names the selected account', async () => {
-    const settings = await asPageShowing(ROBINHOOD.id, 'PUT', '/api/settings', { maxTradesPerDay: 1 });
+    const settings = await asPageShowing(ROBINHOOD.id, 'PUT', '/api/settings', { maxTradesPerDay: 1, maxLossPct: 20 });
     expect(settings.statusCode).toBe(200);
     expect((await harness.db.getSettings(ROBINHOOD.id)).maxTradesPerDay).toBe(1);
 

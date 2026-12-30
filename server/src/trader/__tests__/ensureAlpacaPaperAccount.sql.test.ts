@@ -1,6 +1,6 @@
 /**
- * Opt-in: ensureAlpacaPaperAccount on a database from supabase/migrations, including
- * the credentials_key_version column and the paired-credentials check RelayDesk uses.
+ * Opt-in: ensureAlpacaPaperAccount on a database from sql/greenfield, beside an account
+ * that already holds a saved login.
  *
  *   ENSURE_ALPACA_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:54877/ensure_alpaca_test \
  *     npx vitest run src/trader/__tests__/ensureAlpacaPaperAccount.sql.test.ts
@@ -61,9 +61,9 @@ describe.skipIf(!RUN)('ensureAlpacaPaperAccount when the viewed account is alrea
     await sql.end();
   });
 
-  it('creates a paper row with credentials and version both null, not copied from the template', async () => {
+  it('creates a paper row with credentials and version both null, not taken from the connected account', async () => {
     const paperExternal = randomUUID();
-    const account = await db.ensureAlpacaPaperAccount(userId, robinhoodAccountId, {
+    const account = await db.ensureAlpacaPaperAccount(userId, {
       externalAccountId: paperExternal,
       accountNumber: 'PA123',
     });

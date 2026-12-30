@@ -7,8 +7,8 @@
  *   - Per-ticker cooldown
  *   - Confidence threshold
  *   - Regular-hours gate
- *   - Portfolio-percentage sizing for all keywords (small / medium / full)
- *   - Explicit quantity hints (shares / contracts)
+ *   - What an account must have set before it buys
+ *   - The one entry amount
  *   - Options-specific guards
  */
 
@@ -32,14 +32,8 @@ const SETTINGS: ResolvedTradeSettings = TradeSettingsSchema.parse({
   regularHoursOnly: false,     // disabled by default in tests
   maxTradesPerDay: 3,
   cooldownSeconds: 60,
-  // Each value is a plain % of buying power. `full` is also the ceiling.
-  equitySmallPct: 1.25,
-  equityMediumPct: 2.5,
-  equityFullPct: 5,
-  optionsSmallPct: 0.5,
-  optionsMediumPct: 1,
-  optionsFullPct: 2,
-  optionsLottoPct: 0.25,
+  tradingEnabled: true,
+  entryPct: 2.5,
   maxSingleContractPct: 5,
   buyUnpricedCallouts: true,   // BASE_EQUITY states no price
 });
@@ -184,8 +178,17 @@ describe('riskFilter — rejection codes', () => {
     ).toBe('ticker_not_allowed');
   });
 
-  it('lotto_blocked for a lotto entry while lotto trades are off', async () => {
-    expect(await codeOf({ ...BASE_OPTION, isLotto: true })).toBe('lotto_blocked');
+  it.each([{ isLotto: true }, { isRisky: true }])('risky_blocked for %j while risky trades are off', async (label) => {
+    expect(await codeOf({ ...BASE_OPTION, ...label })).toBe('risky_blocked');
+  });
+
+  it('entry_size_required without an entry amount, whether trading is on or off', async () => {
+    expect(await codeOf(BASE_OPTION, { ...SETTINGS, entryPct: null })).toBe('entry_size_required');
+    expect(await codeOf(BASE_OPTION, { ...SETTINGS, entryPct: null, tradingEnabled: false })).toBe('entry_size_required');
+  });
+
+  it('trading_off while trading is off', async () => {
+    expect(await codeOf(BASE_OPTION, { ...SETTINGS, tradingEnabled: false })).toBe('trading_off');
   });
 
   it('outside_market_hours when the gate is on', async () => {
@@ -249,156 +252,42 @@ describe('riskFilter — per-user settings', () => {
     expect(result.allow).toBe(false);
     expect((result as { reason: string }).reason).toMatch(/AAPL is blocked/);
   });
+});
 
-  it('sizing comes from the settings object', async () => {
-    const result = checkRiskWithSettings(
-      { ...BASE_EQUITY, positionSize: 'full' },
-      { ...SETTINGS, equityFullPct: 8 }
-    );
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.portfolioPct).toBeCloseTo(8);
-  });
+// ---------------------------------------------------------------------------
+// Risky callouts and exits
+// ---------------------------------------------------------------------------
 
-  it('a size keyword is read straight off its setting, not scaled by anything', async () => {
-    const result = checkRiskWithSettings(
-      { ...BASE_EQUITY, positionSize: 'medium' },
-      { ...SETTINGS, equityMediumPct: 3, equityFullPct: 9 }
-    );
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.portfolioPct).toBeCloseTo(3);
-  });
+describe('riskFilter — what never stops an exit', () => {
+  it('no entry amount, trading off and risky trades off', () => {
+    const exit: Callout = { ...BASE_OPTION, isLotto: true, action: 'sell', orderType: 'market', limitPrice: null };
+    const result = checkRiskWithSettings(exit, { ...SETTINGS, entryPct: null, tradingEnabled: false });
 
-  it('a Medium set above Full is clamped to Full, so no keyword outsizes a full-size callout', async () => {
-    const result = checkRiskWithSettings(
-      { ...BASE_EQUITY, positionSize: 'medium' },
-      { ...SETTINGS, equityMediumPct: 10, equityFullPct: 5 }
-    );
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.portfolioPct).toBeCloseTo(5);
-  });
-
-  it('an options Small set above the options ceiling clamps to it', async () => {
-    const result = checkRiskWithSettings(
-      { ...BASE_OPTION, positionSize: 'small' },
-      { ...SETTINGS, optionsSmallPct: 9, optionsFullPct: 2 }
-    );
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.portfolioPct).toBeCloseTo(2);
+    expect(result).toMatchObject({ allow: true, orderType: 'market', limitPrice: null });
   });
 });
 
 // ---------------------------------------------------------------------------
-// Lotto toggle — off by default, entries only
+// Entry amount
 // ---------------------------------------------------------------------------
 
-describe('riskFilter — lotto trades', () => {
-  const lottoEntry: Callout = { ...BASE_OPTION, isLotto: true };
-
-  it('skips a lotto entry by default', () => {
-    const result = checkRiskWithSettings(lottoEntry, SETTINGS);
-    expect(result.allow).toBe(false);
-    expect((result as { reason: string }).reason).toMatch(/lotto trades are off/);
-  });
-
-  it('takes the same entry once the user turns lotto trades on', () => {
-    expect(checkRiskWithSettings(lottoEntry, { ...SETTINGS, allowLottoTrades: true }).allow).toBe(true);
-  });
-
-  it('never gates an exit: a lotto already held must still be sold', () => {
-    const lottoExit: Callout = { ...lottoEntry, action: 'sell', orderType: 'market', limitPrice: null };
-    expect(checkRiskWithSettings(lottoExit, SETTINGS).allow).toBe(true);
-  });
-
-  it('leaves an entry the Caller did not call a lotto alone', () => {
-    expect(checkRiskWithSettings(BASE_OPTION, SETTINGS).allow).toBe(true);
-  });
-
-  describe('sizing', () => {
-    const LOTTO_ON: ResolvedTradeSettings = { ...SETTINGS, allowLottoTrades: true };
-    const pctOf = (callout: Callout, settings = LOTTO_ON) => {
-      const result = checkRiskWithSettings(callout, settings);
-      expect(result.allow).toBe(true);
-      return result.allow ? result.portfolioPct : NaN;
-    };
-
-    it('a lotto entry deploys optionsLottoPct, not Small', () => {
-      expect(pctOf(lottoEntry)).toBeCloseTo(0.25);
-    });
-
-    it('the lotto label outranks a size word in the same message', () => {
-      expect(pctOf({ ...lottoEntry, positionSize: 'medium' })).toBeCloseTo(0.25);
-    });
-
-    it('a Lotto set above the options ceiling clamps to it', () => {
-      expect(pctOf(lottoEntry, { ...LOTTO_ON, optionsLottoPct: 9, optionsFullPct: 2 })).toBeCloseTo(2);
-    });
-
-    it('a stated contract count does not change the lotto size', () => {
-      expect(pctOf({ ...lottoEntry, sizeHint: { kind: 'contracts', value: 3 } })).toBeCloseTo(0.25);
-    });
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Portfolio-percentage sizing
-// ---------------------------------------------------------------------------
-
-describe('riskFilter — equity keyword sizing', () => {
-  it('no size keyword → medium (equityMediumPct = 2.5% of portfolio)', async () => {
-    const result = await checkRisk({ ...BASE_EQUITY, positionSize: null });
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.portfolioPct).toBeCloseTo(2.5);
-  });
-
-  it('positionSize=small → equitySmallPct = 1.25% of portfolio', async () => {
-    const result = await checkRisk({ ...BASE_EQUITY, positionSize: 'small' });
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.portfolioPct).toBeCloseTo(1.25);
-  });
-
-  it('positionSize=full → equityFullPct = 5% of portfolio', async () => {
-    const result = await checkRisk({ ...BASE_EQUITY, positionSize: 'full' });
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.portfolioPct).toBeCloseTo(5);
-  });
-
+describe('riskFilter — entry amount', () => {
   it.each([
-    { sizeHint: { kind: 'shares', value: 10 }, positionSize: null, pct: 2.5 },
-    { sizeHint: { kind: 'usd', value: 250 }, positionSize: null, pct: 2.5 },
-    { sizeHint: { kind: 'shares', value: 10 }, positionSize: 'small', pct: 1.25 },
-  ] as const)('a buy stating $sizeHint.value $sizeHint.kind is sized by its size word ($positionSize)', async ({ sizeHint, positionSize, pct }) => {
-    const result = await checkRisk({ ...BASE_EQUITY, sizeHint, positionSize });
-
-    expect(result).toMatchObject({ allow: true, portfolioPct: pct });
-  });
-});
-
-describe('riskFilter — options keyword sizing', () => {
-  it('no size keyword on option → small (optionsSmallPct = 0.5% of portfolio)', async () => {
-    const result = await checkRisk({ ...BASE_OPTION, positionSize: null });
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.portfolioPct).toBeCloseTo(0.5);
+    { name: 'stock', callout: BASE_EQUITY },
+    { name: 'an option', callout: BASE_OPTION },
+    { name: 'a size word', callout: { ...BASE_OPTION, positionSize: 'full' } },
+    { name: 'a stated count', callout: { ...BASE_OPTION, sizeHint: { kind: 'contracts', value: 3 } } },
+    { name: 'a stated dollar amount', callout: { ...BASE_EQUITY, sizeHint: { kind: 'usd', value: 250 } } },
+  ] as const)('is the same percentage for $name', ({ callout }) => {
+    expect(checkRisk(callout)).toMatchObject({ allow: true, portfolioPct: 2.5 });
   });
 
-  it('positionSize=full on option → optionsFullPct = 2% of portfolio', async () => {
-    const result = await checkRisk({ ...BASE_OPTION, positionSize: 'full' });
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.portfolioPct).toBeCloseTo(2);
-  });
-
-  it('a buy stating a contract count is sized as if it stated none', async () => {
-    const result = await checkRisk({ ...BASE_OPTION, positionSize: 'medium', sizeHint: { kind: 'contracts', value: 3 } });
-
-    expect(result).toEqual(await checkRisk({ ...BASE_OPTION, positionSize: 'medium' }));
+  it('is the same for a risky callout the account takes', () => {
+    const result = checkRiskWithSettings(
+      { ...BASE_OPTION, isLotto: true },
+      { ...SETTINGS, allowRiskyTrades: true, riskyMaxUsd: 100 }
+    );
+    expect(result).toMatchObject({ allow: true, portfolioPct: 2.5 });
   });
 
   it('limit order sets limitPrice from callout', async () => {
@@ -414,46 +303,6 @@ describe('riskFilter — options keyword sizing', () => {
     expect(result.allow).toBe(true);
     if (!result.allow) return;
     expect(result.limitPrice).toBeNull();
-  });
-
-  it('TRIM sell callout → market sell allowed with medium sizing', async () => {
-    const trimSell: Callout = {
-      isCallout: true,
-      isAddition: false,
-      assetType: 'option',
-      action: 'sell',
-      ticker: 'QQQ',
-      orderType: 'market',
-      limitPrice: null,
-      sizeHint: null,
-      positionSize: 'medium',
-      option: { optionType: 'call', strike: 707, expiration: '2026-06-11' },
-      confidence: 0.88,
-      rationale: 'TRIM QQQ 707C',
-    };
-    const result = await checkRisk(trimSell);
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.orderType).toBe('market');
-    expect(result.limitPrice).toBeNull();
-    expect(result.portfolioPct).toBeCloseTo(1); // optionsMediumPct
-  });
-
-  it('RUNNERS ONLY sell → optionsFullPct sizing', async () => {
-    const runnersSell: Callout = {
-      ...BASE_OPTION,
-      action: 'sell',
-      orderType: 'market',
-      limitPrice: null,
-      positionSize: 'full',
-      ticker: 'QQQ',
-      option: { optionType: 'call', strike: 707, expiration: '2026-06-11' },
-      rationale: 'RUNNERS ONLY QQQ 707C',
-    };
-    const result = await checkRisk(runnersSell);
-    expect(result.allow).toBe(true);
-    if (!result.allow) return;
-    expect(result.portfolioPct).toBeCloseTo(2);
   });
 });
 

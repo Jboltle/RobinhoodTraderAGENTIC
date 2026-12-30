@@ -19,8 +19,7 @@
  *     -o "-p 54877 -c listen_addresses=127.0.0.1 -c unix_socket_directories=/tmp/pg-ownership"
  *   URL=postgresql://postgres@127.0.0.1:54877/ownership_test
  *   psql postgresql://postgres@127.0.0.1:54877/postgres -X -c "create database ownership_test"
- *   psql "$URL" -X -1 -v ON_ERROR_STOP=1 -f server/src/trader/__tests__/fixtures/supabasePrelude.sql
- *   for f in supabase/migrations/*.sql; do psql "$URL" -X -1 -v ON_ERROR_STOP=1 -f "$f" || break; done
+ *   for f in sql/greenfield/*.sql; do psql "$URL" -X -1 -v ON_ERROR_STOP=1 -f "$f" || break; done
  *
  * and afterwards: pg_ctl -D /tmp/pg-ownership/data stop && rm -rf /tmp/pg-ownership
  *
@@ -58,6 +57,8 @@ vi.mock('../../shared/config.js', async (importOriginal) => {
 });
 
 const SESSION_LIFETIME_MS = 60_000;
+const DEMON = randomUUID();
+const BOB = randomUUID();
 
 /** One user of this test: a live session token and the account they signed up with. */
 interface TestUser {
@@ -163,28 +164,16 @@ describe.skipIf(!RUN)('account ownership, in the real SQL', () => {
     }
   });
 
-  // Nothing in the schema stops users.selected_account_id from naming another
-  // user's account (a plain foreign key). The statements must not follow it.
-  it("a selection that names another user's account is never followed", async () => {
-    const ownersOwn = { id: owner.robinhoodAccountId, userId: owner.id };
-    await sql`update public.users set selected_account_id = ${other.robinhoodAccountId} where id = ${owner.id}`;
-    try {
-      const session = await db.verifyAccessToken(owner.token);
-      expect(session?.user.id).toBe(owner.id);
-      expect(session?.account).toMatchObject(ownersOwn);
-      expect(await db.getSelectedAccount(owner.id)).toMatchObject(ownersOwn);
-      // And the other user is still resolved their own.
-      expect((await db.verifyAccessToken(other.token))?.account?.id).toBe(other.robinhoodAccountId);
-      expect((await db.getSelectedAccount(other.id))?.id).toBe(other.robinhoodAccountId);
-    } finally {
-      await sql`update public.users set selected_account_id = ${owner.robinhoodAccountId} where id = ${owner.id}`;
-    }
+  it("the schema refuses a selection that names another user's account", async () => {
+    await expect(
+      sql`update public.users set selected_account_id = ${other.robinhoodAccountId} where id = ${owner.id}`
+    ).rejects.toThrow(/foreign key/);
   });
 
   // Which columns a save leaves alone is decided by the UPDATE, so the fake cannot show it.
   it('a settings save that omits Following keeps it, a Following save keeps the rest, and both stay on one account', async () => {
     const accountId = owner.robinhoodAccountId;
-    for (const followedCallerIds of [['demon', 'bob'], null, []]) {
+    for (const followedCallerIds of [[DEMON, BOB], []]) {
       const followed = await db.saveFollowing(accountId, followedCallerIds);
       expect(followed.followedCallerIds).toEqual(followedCallerIds);
 
@@ -192,8 +181,8 @@ describe.skipIf(!RUN)('account ownership, in the real SQL', () => {
       expect(saved).toMatchObject({ followedCallerIds, maxTradesPerDay: 2 });
       expect(await db.getSettings(accountId)).toEqual(saved);
     }
-    const settings = await db.saveFollowing(accountId, ['demon']);
-    expect(settings).toMatchObject({ followedCallerIds: ['demon'], maxTradesPerDay: 2 });
+    const settings = await db.saveFollowing(accountId, [DEMON]);
+    expect(settings).toMatchObject({ followedCallerIds: [DEMON], maxTradesPerDay: 2 });
     for (const untouched of [ownerPaperAccountId, other.robinhoodAccountId]) {
       expect(await db.getSettings(untouched)).toMatchObject({ followedCallerIds: [], maxTradesPerDay: 10 });
     }
@@ -221,17 +210,11 @@ describe.skipIf(!RUN)('account ownership, in the real SQL', () => {
     expect(await listed()).toEqual(['skipped-5', 'waiting-2', 'waiting-1']);
   });
 
-  it('an Alpaca account is connected by its row alone; a legacy SnapTrade row never is', async () => {
-    const [legacy] = await sql<{ id: string }[]>`
-      insert into public.accounts
-        (user_id, adapter, institution, external_account_id, label, is_paper, adapter_data)
-      values
-        (${owner.id}, 'snaptrade', 'alpaca-paper', 'external-legacy', 'Old paper', true,
-         ${sql.json({ connectionId: 'connection-1', institutionSlug: 'ALPACA-PAPER', maskedAccountNumber: null })})
-      returning id`;
+  it('an Alpaca account is connected by its row alone, until it is disconnected', async () => {
+    const connected = async () => (await db.listConnectedAccounts()).map((account) => account.id);
+    expect(await connected()).toContain(ownerPaperAccountId);
 
-    const connected = (await db.listConnectedAccounts()).map((account) => account.id);
-    expect(connected).toContain(ownerPaperAccountId);
-    expect(connected).not.toContain(legacy!.id);
+    await sql`update public.accounts set disconnected_at = now() where id = ${ownerPaperAccountId}`;
+    expect(await connected()).not.toContain(ownerPaperAccountId);
   });
 });

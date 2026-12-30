@@ -11,12 +11,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Callout, Decision, ResolvedTradeSettings } from '../../../shared/types.js';
 import { TradeSettingsSchema } from '../../../shared/types.js';
-import { createFakeDb, type FakeDb } from '../../__tests__/fakeDb.js';
+import { BUYING, createFakeDb, type FakeDb } from '../../__tests__/fakeDb.js';
 
 const USER = 'user-1';
 const OTHER_USER = 'user-2';
 
 const SETTINGS: ResolvedTradeSettings = TradeSettingsSchema.parse({
+  ...BUYING,
   maxTradesPerDay: 3,
   cooldownSeconds: 60,
   regularHoursOnly: false,
