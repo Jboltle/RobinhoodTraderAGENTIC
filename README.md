@@ -171,7 +171,7 @@ On restart the trader reconnects every account that already had stored tokens, s
 
 `GET /health` is public and returns `{ ok }` — it is a liveness signal, not an auth report. Per-user Robinhood state is at `GET /api/broker/status`.
 
-### RelayDesk ingest worker (not deployed)
+### RelayDesk ingest worker (callout-trader)
 
 `server/src/relaydesk/` copies RelayDesk activity into `ingest_events` and does nothing else. `npm run dev` does not start it, and nothing trades on `ingest_events` yet.
 

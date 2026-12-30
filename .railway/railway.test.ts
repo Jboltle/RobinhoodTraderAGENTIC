@@ -33,6 +33,7 @@ test("callout-trader includes enabled callout-trader services", async () => {
     "RobinhoodTradingServer",
     "Postgres",
     "RobinhoodTraderWebsite",
+    "RelayDeskWorker",
   ]);
 });
 

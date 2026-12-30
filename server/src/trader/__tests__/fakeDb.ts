@@ -585,6 +585,19 @@ export function createFakeDb(): FakeDb {
     async listenForMessages() {
       return false;
     },
+    async listPendingIngestEvents() {
+      return [];
+    },
+    async claimIngestVerdict() {
+      return false;
+    },
+    async saveIngestVerdict() {},
+    async listenForIngestEvents() {
+      return false;
+    },
+    async probeIngestMode() {
+      return { hasIngestEvents: false, hasMessages: true };
+    },
     async listCallouts(limit) {
       return feedRows(limit).map(
         (row): StoredCallout => ({

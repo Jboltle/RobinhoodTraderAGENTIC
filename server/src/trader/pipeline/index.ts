@@ -92,6 +92,10 @@ export interface ProcessOptions {
    * placed and the LLM is never called.
    */
   readonly missed?: boolean;
+  /** RelayDesk ingest: verdict from mapRelayDeskAlertToCallout, not the LLM. */
+  readonly preParsed?: ParsedCallout;
+  /** RelayDesk ingest: `ingest_events.caller_id`, already resolved by triggers. */
+  readonly callerId?: string;
 }
 
 export interface MessageProcessor {
@@ -144,23 +148,21 @@ export function createMessageProcessor(deps: PipelineDeps): MessageProcessor {
         });
       }
 
-      // Roster upsert at ingest, once globally: the Caller's identity rides
-      // every envelope, so the picker stays current without maintenance. A
-      // failure fails the message, which the poller then retries: without the
-      // Caller's id nobody can be found to follow them.
-      const callerId = await deps.db.upsertCaller({
-        authorId: envelope.authorId,
-        displayName: envelope.authorName,
-        avatarUrl: envelope.authorAvatarUrl,
-        lastSeenAt: envelope.timestamp,
-      });
+      const callerId =
+        options.callerId ??
+        (await deps.db.upsertCaller({
+          authorId: envelope.authorId,
+          displayName: envelope.authorName,
+          avatarUrl: envelope.authorAvatarUrl,
+          lastSeenAt: envelope.timestamp,
+        }));
 
-      const parsed = await resolveCallout(envelope, deps, options);
+      const judged = options.preParsed ?? (await resolveCallout(envelope, deps, options));
 
       // Channel chatter: the outcome is identical for everyone and is already
       // recorded on the shared callouts row, so there is nothing to fan out
       // and no reason to write the same "not a callout" to N trade rows.
-      if (parsed.status === 'not_callout') {
+      if (judged.status === 'not_callout') {
         for (const account of accounts) {
           deps.events.emitStage(account.id, {
             messageId: envelope.messageId,
@@ -172,7 +174,7 @@ export function createMessageProcessor(deps: PipelineDeps): MessageProcessor {
       }
 
       const runs = accounts.map((account) =>
-        queueForAccount(account.id, () => runForAccount(account, envelope, callerId, parsed, deps)).catch(
+        queueForAccount(account.id, () => runForAccount(account, envelope, callerId, judged, deps)).catch(
           (err: unknown) =>
             log.error('account pipeline crashed', {
               accountId: account.id,
