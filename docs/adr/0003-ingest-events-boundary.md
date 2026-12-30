@@ -323,16 +323,24 @@ payload's fields in
   - A limit sale of a stop or Max Loss that is already placed stays if the price
     recovers.
   - Closing exits leave each other's limit sale above that buy alone.
+  - All of this ends at the market close. The next session checks the exit
+    again and sells only if it is still due.
 
   Both of these rules are our defaults, not the owner's decisions. He was told
   on Dec 29, 2026 and can still change them.
 - **Contracts without a recorded purchase are sized in a fixed read order**, for
   the Close and Trim buttons and Max Loss:
-  1. Note our buys and sales of that contract, and read the open orders.
+  1. Note our buys and sales of that contract, and read the open orders. A sale
+     of ours that filled in the last 30 seconds still counts, because the
+     position may not show it yet. The 30 seconds are our own number until a
+     broker test confirms it.
   2. Read the broker's position, then our buys' fills. The other way round, a
      contract that fills in between would be sold as nobody's.
-  3. Lock the account and read our rows again. If something was saved since
+  3. Lock the account and read our rows again. If something else was saved since
      step 1, start again.
+  4. Save the sale, then read our rows once more before sending. If there is a
+     sale this one didn't count, a button sends nothing and its sale ends as
+     `execution_failed`. Max Loss sends only what is left.
 
   The sale lists every buy whose fill was read, also one read as 0, in
   `countedPurchaseIds`. It is never linked to those buys.
@@ -353,8 +361,18 @@ database.
   nor more than the broker's position less what working sales could still sell.
   If the position can't be read it sells nothing, alerts and tries again.
 - **For contracts without a recorded purchase it doesn't lock the account.** If
-  our rows changed while it was reading, it reads once more, then sells the
-  lower of the two numbers.
+  our rows changed while it was reading, it reads everything once more, then
+  sells the lower of the two numbers.
+  - A buy saved during its last read is subtracted at its full ordered quantity.
+    It goes on `countedPurchaseIds` although its fill was not read.
+  - If the second reading fails, it sells the first number, less any buy saved
+    since. If one buy's fill can't be read, it uses the recorded fill and leaves
+    that buy off the list.
+  - If its look after saving leaves nothing to send, the sale is saved as
+    `execution_failed` with code `never_sent` and holds no contracts. The next
+    check sends it under the same id if Max Loss is still due, after reading
+    everything again, and never for more than before. Only the trader whose save
+    removes the mark sends it. Without the mark, its outcome counts as unknown.
 - **Without a price it sells nothing.** After 2 minutes without one in market
   hours, the user is told once, with Close beside it. This is a default: the
   owner was told on Dec 29, 2026, hasn't replied yet and can still change it.
@@ -388,8 +406,17 @@ out can exist before the broker shows it.
   that broker can't list the orders either, there is no automatic retry and the
   user is alerted.
 
-The id closes the gap only at a broker that refuses used ids, and none is proven
-yet. Until one is, three cases can still sell twice:
+The id stops a repeat of the same sale, not a second sale with another id or one
+that is too large. So two cases remain at every broker, both for contracts
+without a recorded purchase:
+
+- the database stops answering before Max Loss has seen a sale that the Close
+  button saved at the same moment, so both can sell the same contracts;
+- one of our buys' fills can't be read. If more has filled than we recorded, Max
+  Loss can sell those contracts as nobody's.
+
+The id helps only at a broker that refuses used ids, and none is proven yet.
+Until one is, three more cases can sell twice:
 
 - an order first shows up after the wait and the retry;
 - two traders overlap while the database can't answer, so neither sees the
@@ -397,7 +424,7 @@ yet. Until one is, three cases can still sell twice:
 - a trader freezes after saving its record and before sending, for longer than
   another one waits. The other retries, then the first wakes up and sends too.
 
-An approved retry shares the first and third case.
+An approved retry shares the first and third of these three.
 
 Every sale is marked as closing a position. That should keep a second sale
 within what the account holds, but it could take another purchase's contracts.
@@ -462,7 +489,9 @@ record.
 - Both broker adapters have to accept an order id we saved. Today Robinhood's
   makes a random one inside the call and resends by itself after most errors,
   and Alpaca's sends no id.
-- #23 has the tables and checks this needs, as of `2e33d8d`.
+- #23 has the tables and checks this needs. It is merged, as of `2e33d8d`. Its
+  README still forbids every sale to go from `execution_failed` back to
+  `sending`, so it needs the exception for `never_sent`.
 - #21 reads trims and exits from messages. It is merged, but nothing calls the
   mapper yet.
 - In market hours, a callout the socket doesn't announce waits up to 5 seconds
