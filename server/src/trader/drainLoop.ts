@@ -13,9 +13,15 @@ export interface DrainLoop {
   readonly drain: () => Promise<number>;
   /** A batch this large means there is probably more. */
   readonly batchSize: number;
-  /** Subscribes to the queue's notifications; resolves whether they arrive. */
-  readonly listen: (wake: () => void) => Promise<boolean>;
+  /** Subscribes to the queue's notifications; resolves whether they arrive. Without it the queue is polled every second. */
+  readonly listen?: (wake: () => void) => Promise<boolean>;
   readonly log: Logger;
+}
+
+export interface RunningLoop {
+  /** Drain now, or right after the batch that is running. */
+  readonly wake: () => void;
+  readonly stop: () => void;
 }
 
 /**
@@ -23,7 +29,7 @@ export interface DrainLoop {
  * then on every notification and on a timer. Polls every second until a probe
  * proves notifications arrive, then idles at NOTIFIED_POLL_INTERVAL_MS.
  */
-export function startDrainLoop({ drain, batchSize, listen, log }: DrainLoop): () => void {
+export function startDrainLoop({ drain, batchSize, listen, log }: DrainLoop): RunningLoop {
   let draining = false;
   let drainAgain = false;
   let stopped = false;
@@ -62,7 +68,7 @@ export function startDrainLoop({ drain, batchSize, listen, log }: DrainLoop): ()
       });
   };
 
-  void listen(tick)
+  void listen?.(tick)
     .then((delivered) => {
       if (delivered) {
         idleIntervalMs = NOTIFIED_POLL_INTERVAL_MS;
@@ -78,8 +84,11 @@ export function startDrainLoop({ drain, batchSize, listen, log }: DrainLoop): ()
     );
 
   tick();
-  return () => {
-    stopped = true;
-    clearTimeout(timer);
+  return {
+    wake: tick,
+    stop: () => {
+      stopped = true;
+      clearTimeout(timer);
+    },
   };
 }

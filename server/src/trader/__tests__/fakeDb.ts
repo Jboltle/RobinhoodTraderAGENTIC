@@ -151,6 +151,16 @@ export const fakeTokens = (accessToken: string, refreshToken?: string): Persiste
   },
 });
 
+/** What readBuyer knows of an event: a followed Caller's own feed unless a test says otherwise. */
+export interface FakeEvent {
+  readonly signalId?: string | null;
+  readonly isFollowing?: boolean;
+  readonly isTestFeed?: boolean;
+  readonly isAlwaysRisky?: boolean;
+  /** The account's exceptions for the event's Caller. */
+  readonly exceptions?: Partial<ResolvedTradeSettings>;
+}
+
 export interface FakeDb extends TraderDb {
   /** Every scoped query this db has served, in order. */
   readonly calls: ScopedCall[];
@@ -172,6 +182,8 @@ export interface FakeDb extends TraderDb {
   account(accountId: string): AccountRow;
   seedSettings(accountId: string, settings: TradeSettings): void;
   seedDecision(accountId: string, decision: Decision): void;
+  /** Store a RelayDesk event, or change what is known of it. */
+  seedEvent(eventId: string, event?: FakeEvent): void;
   seedBrokerTokens(accountId: string, state: PersistedState): void;
   /** Connect an Alpaca account with keys of its own. */
   seedAlpacaKeys(accountId: string): void;
@@ -207,6 +219,7 @@ export function createFakeDb(): FakeDb {
     return value;
   };
   const trades: FakeTradeRow[] = [];
+  const events = new Map<string, FakeEvent>();
   const brokerTokens = new Map<string, PersistedState>();
   const alpacaCredentials = new Map<string, import('../alpaca/credentials.js').AlpacaStoredCredentials>();
   /** Accounts with disconnected_at set: disconnected here, or found gone by a sync. */
@@ -498,6 +511,37 @@ export function createFakeDb(): FakeDb {
         .update(JSON.stringify([accountId, rows, decisions]))
         .digest('hex');
       return record('feedVersion', accountId, version);
+    },
+    seedEvent(eventId, event = {}) {
+      events.set(eventId, event);
+    },
+    async readBuyer(accountId, eventId) {
+      const event = events.get(eventId);
+      if (!event) return record('readBuyer', accountId, null);
+      const account = ensureAccount(accountId);
+      return record('readBuyer', accountId, {
+        account,
+        isConnected: isConnected(account),
+        isFollowing: event.isFollowing ?? true,
+        isTestFeed: event.isTestFeed ?? false,
+        isAlwaysRisky: event.isAlwaysRisky ?? false,
+        settings: { ...settingsOf(accountId), ...event.exceptions },
+      });
+    },
+    async listHoldings(accountId, symbol, option) {
+      const open = new Map(openOptionLots(lotRows(accountId)).map((lot) => [lot.lotId, lot.openQty]));
+      const holdings = trades
+        .filter(({ accountId: owner, decision: { action, order, kind } }) =>
+          owner === accountId && action === 'buy' && (kind === 'submitted' || kind === 'sending') &&
+          order?.symbol === symbol && order.option != null && optionLabel(order.option) === optionLabel(option))
+        .map(({ decision: { messageId, order } }) => ({
+          signalId: events.get(messageId)?.signalId ?? null,
+          openQuantity: open.get(messageId) ?? 0,
+          mayStillFill: order?.status !== 'filled' && !isTerminalOrderState(order?.status ?? null),
+          isNotFound: false,
+        }))
+        .filter(({ openQuantity, mayStillFill }) => openQuantity > 0 || mayStillFill);
+      return record('listHoldings', accountId, holdings);
     },
     async countEntriesSince(accountId, since) {
       const count = decisionsFor(accountId).filter(

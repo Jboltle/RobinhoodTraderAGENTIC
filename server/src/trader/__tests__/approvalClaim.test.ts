@@ -6,7 +6,7 @@ import type { Decision, SubmittedOrder } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { TraderEvents } from '../events.js';
 import { buildServer } from '../server.js';
-import { BUYING, fakeTokens, firstAccountId } from './fakeDb.js';
+import { BUYING, fakeTokens, firstAccountId, type FakeEvent } from './fakeDb.js';
 import { makeHarness, type Harness } from './harness.js';
 
 const USER = { id: 'user-1', email: 'user@example.com' };
@@ -215,4 +215,60 @@ it('approving a sell with nothing left to sell loses to a reject that is saved f
 
   expect(broker.placeOrder).not.toHaveBeenCalled();
   expect((await stored()).reason).not.toContain('already closed');
+});
+
+describe('approving a buy that came from a RelayDesk event', () => {
+  const EVENT_ID = '22222222-2222-4222-8222-222222222222';
+  const approve = () =>
+    harness.as(TOKEN, {
+      method: 'POST',
+      url: `/api/trades/${EVENT_ID}/approve`,
+      headers: { 'content-type': 'application/json', [VIEWED_ACCOUNT_HEADER]: ACCOUNT_ID },
+      payload: '{}',
+    });
+
+  /** The event's own trade, waiting; `event` is what changed since. */
+  const holdEvent = (event: FakeEvent, order: SubmittedOrder = PRICED) => {
+    harness.configureBroker(ACCOUNT_ID, { connected: true, optionMark: 1 });
+    harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, maxLossPct: 20, closeOrTrimPct: 25 });
+    harness.db.seedEvent(EVENT_ID, event);
+    harness.db.seedDecision(ACCOUNT_ID, {
+      at: new Date().toISOString(), messageId: EVENT_ID, kind: 'pending_approval', code: null, reason: 'held', ticker: 'XYZ', action: 'buy', order,
+    });
+    return harness.fakeBroker(ACCOUNT_ID);
+  };
+
+  it('sends it while nothing changed', async () => {
+    const broker = holdEvent({});
+    expect((await approve()).json()).toMatchObject({ decision: { kind: 'submitted' } });
+    expect(broker.placeOrder).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['unfollowed', { isFollowing: false }],
+    ['renamed_to_test', { isTestFeed: true }],
+  ] as const)('ends the wait as %s, and sends nothing', async (code, event) => {
+    const broker = holdEvent(event);
+    const response = await approve();
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ decision: { kind: 'risk_rejected', code } });
+    expect(await stored()).toMatchObject({ kind: 'risk_rejected', code });
+    expect(broker.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the exceptions for the Caller leave no Max Loss', { exceptions: { maxLossPct: 0 } }],
+    ['trading is off', { exceptions: { tradingEnabled: false } }],
+  ] as const)('keeps it waiting when %s', async (_, event) => {
+    const broker = holdEvent(event);
+    expect((await approve()).statusCode).toBe(409);
+    expect((await stored()).kind).toBe('pending_approval');
+    expect(broker.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it("cuts a risky one to the Caller's own risky limit", async () => {
+    const broker = holdEvent({ exceptions: { allowRiskyTrades: true, riskyMaxUsd: 110 } }, { ...PRICED, isRisky: true });
+    await approve();
+    expect(broker.placeOrder.mock.calls[0]![0].quantity).toBe(1);
+  });
 });

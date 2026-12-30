@@ -95,7 +95,7 @@ async function readUsableQuote(order: OrderedInstrument, broker: Broker): Promis
 }
 
 /** A read that never answers would hold up the account's queue, or a trade's Approve and Reject. */
-async function withinTimeLimit<T>(read: Promise<T>, what: string): Promise<T> {
+export async function withinTimeLimit<T>(read: Promise<T>, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_, reject) => {
     timer = setTimeout(

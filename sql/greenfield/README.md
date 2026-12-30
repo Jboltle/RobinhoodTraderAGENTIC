@@ -165,7 +165,7 @@ update account_work
 returning 1;
 ```
 
-`account_work_one_claim_uidx` refuses a second claim in the same account with an error. Treat it as "not mine". Look for an existing `trades` row before doing anything: if there is one, an earlier run already saved this decision.
+`account_work_one_claim_uidx` refuses a second claim in the same account with an error. Treat it as "not mine". That includes a claim that expired, so take an account's claimed row over before its oldest one. Look for an existing `trades` row before doing anything: if there is one, an earlier run already saved this decision.
 
 - **No `trades` row:** no order can exist. Run it from the start.
 - **`sending`:** the order may exist. Look it up at the broker by `client_order_id`, and never send it again by itself. Only Max Loss may, or [the user](#a-sale-that-seems-never-to-have-arrived), with the same order id and never for more than the first attempt. If the broker cannot settle it, set `needs_review_at` and tell the user. It keeps counting as a working order.

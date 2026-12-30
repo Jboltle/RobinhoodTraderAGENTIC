@@ -3,13 +3,15 @@
  * An event is untouched or fully planned: its verdict, the work it leaves each
  * account and the notices to its holders are saved together or not at all.
  */
-import { and, asc, eq, isNull, lt, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, lt, lte, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 
 import { callerSignals } from '../../relaydesk/schema.js';
 import { INGEST_CHANNEL } from '../../relaydesk/store.js';
-import { guardDatabase } from '../db/errors.js';
+import type { Callout } from '../../shared/types.js';
+import type { BrokerId } from '../broker/types.js';
+import { brokenConstraint, guardDatabase } from '../db/errors.js';
 import { listenOn } from '../db/listen.js';
 import { CONNECTED, accounts } from '../db/schema.js';
 import type { Judgement, StoredEvent, Verdict } from './judge.js';
@@ -20,6 +22,13 @@ import { accountWork, ingestEvents, ingestVerdicts } from './tables.js';
  * so a longer claim belongs to a trader that died, and an exit is waiting.
  */
 const CLAIM_LENGTH_SECONDS = 30;
+/**
+ * How long a row of work stays with the trader running it. One that takes
+ * longer can be taken over safely: only who saves the trade sends its order.
+ */
+const WORK_CLAIM_SECONDS = 60;
+/** Refuses a second row of one account while another is being run. */
+const ONE_CLAIM_PER_ACCOUNT = 'account_work_one_claim_uidx';
 /** One locked row gives up its event for now instead of holding up the ones after it. */
 const PLAN_LOCK_TIMEOUT = '3s';
 
@@ -31,12 +40,42 @@ export type PlanOutcome =
   /** The feed moved to another Caller since the event was read. Nothing was changed; judge it again. */
   | { readonly kind: 'caller_changed' };
 
+/** One buy one account has to decide on. */
+export interface BuyWork {
+  readonly eventId: string;
+  readonly occurredAt: Date | null;
+  readonly signalId: string | null;
+  /** The feed's name as sent, risk label included. */
+  readonly callerLabel: string | null;
+  readonly callout: Callout;
+  /** Why the last try was put off. */
+  readonly lastError: string | null;
+  /** This try included. */
+  readonly attempts: number;
+}
+
+export interface WaitingAccount {
+  readonly accountId: string;
+  readonly adapter: BrokerId;
+}
+
 export interface IngestQueue {
   /** Events nobody is judging, oldest first, without the ones in `skip`. */
   listPending(skip: readonly string[], limit: number): Promise<string[]>;
   /** Takes the event and reads it as it is now. Null when another trader has it. */
   claim(eventId: string): Promise<StoredEvent | null>;
   plan(event: StoredEvent, judgement: Judgement): Promise<PlanOutcome>;
+  /** Accounts with work that is due. Some of it may be with another trader. */
+  listWaitingAccounts(): Promise<WaitingAccount[]>;
+  /**
+   * Takes the account's oldest work. Null when there is none, when it is not
+   * due yet, or when another trader runs this account.
+   */
+  claimWork(accountId: string): Promise<BuyWork | null>;
+  /** The decision is saved: this work is over. */
+  finishWork(accountId: string, eventId: string): Promise<void>;
+  /** Puts the work back. The account's later work waits behind it. */
+  postponeWork(accountId: string, eventId: string, delayMs: number, reason: string): Promise<void>;
   /** See listenOn. */
   listen(wake: () => void): Promise<boolean>;
 }
@@ -100,6 +139,62 @@ class PostgresIngestQueue implements IngestQueue {
     }
   }
 
+  async listWaitingAccounts(): Promise<WaitingAccount[]> {
+    return this.db
+      .selectDistinct({ accountId: accountWork.accountId, adapter: accounts.adapter })
+      .from(accountWork)
+      .innerJoin(accounts, eq(accounts.id, accountWork.accountId))
+      .where(and(eq(accountWork.state, 'waiting'), this.isDue()));
+  }
+
+  async claimWork(accountId: string): Promise<BuyWork | null> {
+    // A row whose trader died goes first: until it is taken over, the database refuses the account's others.
+    const next = this.db
+      .select({ eventId: accountWork.ingestEventId })
+      .from(accountWork)
+      .innerJoin(ingestEvents, eq(ingestEvents.id, accountWork.ingestEventId))
+      .where(and(eq(accountWork.accountId, accountId), eq(accountWork.state, 'waiting')))
+      .orderBy(
+        desc(sql`${accountWork.claimedBy} is not null`),
+        asc(sql`coalesce(${ingestEvents.occurredAt}, ${ingestEvents.capturedAt})`),
+        asc(ingestEvents.id)
+      )
+      .limit(1);
+    try {
+      const [claimed] = await this.db
+        .update(accountWork)
+        .set({
+          claimedBy: this.instanceId,
+          claimExpiresAt: sql`now() + make_interval(secs => ${WORK_CLAIM_SECONDS})`,
+          attempts: sql`${accountWork.attempts} + 1`,
+        })
+        .where(
+          and(eq(accountWork.accountId, accountId), eq(accountWork.ingestEventId, next), eq(accountWork.state, 'waiting'), this.isDue())
+        )
+        .returning({ eventId: accountWork.ingestEventId, attempts: accountWork.attempts, lastError: accountWork.lastError });
+      return claimed ? { ...claimed, ...(await this.readBuy(claimed.eventId)) } : null;
+    } catch (err) {
+      if (brokenConstraint(err) === ONE_CLAIM_PER_ACCOUNT) return null;
+      throw err;
+    }
+  }
+
+  async finishWork(accountId: string, eventId: string): Promise<void> {
+    await this.db.update(accountWork).set({ state: 'done', lastError: null }).where(this.isOurWork(accountId, eventId));
+  }
+
+  async postponeWork(accountId: string, eventId: string, delayMs: number, reason: string): Promise<void> {
+    await this.db
+      .update(accountWork)
+      .set({
+        claimedBy: null,
+        claimExpiresAt: null,
+        nextAttemptAt: sql`now() + make_interval(secs => ${delayMs / 1_000})`,
+        lastError: reason,
+      })
+      .where(this.isOurWork(accountId, eventId));
+  }
+
   listen(wake: () => void): Promise<boolean> {
     return listenOn(this.client, INGEST_CHANNEL, wake);
   }
@@ -114,6 +209,41 @@ class PostgresIngestQueue implements IngestQueue {
         lt(ingestVerdicts.claimedAt, sql`now() - make_interval(secs => ${CLAIM_LENGTH_SECONDS})`)
       )
     );
+  }
+
+  private isDue(): SQL | undefined {
+    return and(
+      lte(accountWork.nextAttemptAt, sql`now()`),
+      or(
+        isNull(accountWork.claimedBy),
+        eq(accountWork.claimedBy, this.instanceId),
+        lt(accountWork.claimExpiresAt, sql`now()`)
+      )
+    );
+  }
+
+  private isOurWork(accountId: string, eventId: string): SQL | undefined {
+    return and(
+      eq(accountWork.accountId, accountId),
+      eq(accountWork.ingestEventId, eventId),
+      eq(accountWork.claimedBy, this.instanceId),
+      eq(accountWork.state, 'waiting')
+    );
+  }
+
+  private async readBuy(eventId: string): Promise<Omit<BuyWork, 'eventId' | 'attempts' | 'lastError'>> {
+    const [row] = await this.db
+      .select({
+        occurredAt: ingestEvents.occurredAt,
+        signalId: ingestEvents.signalId,
+        callerLabel: ingestEvents.callerLabel,
+        callout: ingestVerdicts.parse,
+      })
+      .from(ingestEvents)
+      .innerJoin(ingestVerdicts, eq(ingestVerdicts.ingestEventId, ingestEvents.id))
+      .where(eq(ingestEvents.id, eventId));
+    if (!row?.callout) throw new Error(`the callout of event ${eventId} is gone`);
+    return { ...row, callout: row.callout };
   }
 
   private async savePlan(tx: PostgresJsDatabase, event: StoredEvent, judgement: Judgement): Promise<PlanOutcome> {

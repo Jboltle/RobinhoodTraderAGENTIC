@@ -127,11 +127,13 @@ export const trades = pgTable('trades', {
     .notNull()
     .references(() => accounts.id),
   /**
-   * What the row is about: the Discord message id, or a Max Loss or own-target
-   * key. The column is empty only on a trade that came from an ingest event,
-   * and nothing in the trader writes those yet.
+   * What the row is about when no RelayDesk event is: the Discord message id, or
+   * a Max Loss or own-target key. Exactly one of this and `ingestEventId` is set.
    */
-  messageId: text('system_key').notNull(),
+  messageId: text('system_key'),
+  /** The RelayDesk event behind the trade, and whose event it was. */
+  ingestEventId: uuid('ingest_event_id'),
+  callerId: uuid('caller_id'),
   kind: text('kind').$type<Decision['kind']>().notNull(),
   code: text('code').$type<Decision['code']>(),
   reason: text('reason').notNull(),
@@ -294,6 +296,29 @@ export const recapInsights = pgTable('recap_insights', {
   generatedAt: isoTimestamp('generated_at').notNull(),
   content: text('content').notNull(),
 });
+
+/** An account's exceptions for one Caller. Null means the account's own setting, 0 means off. */
+export const callerSettings = pgTable(
+  'caller_settings',
+  {
+    accountId: uuid('account_id').notNull(),
+    callerId: uuid('caller_id').notNull(),
+    entryPct: numericAsNumber('entry_pct'),
+    maxSingleContractPct: numericAsNumber('max_single_contract_pct'),
+    exitMode: text('exit_mode').$type<ResolvedTradeSettings['exitMode']>(),
+    trimLevels: jsonb('trim_levels').$type<ResolvedTradeSettings['trimLevels']>(),
+    closeOrTrimPct: numericAsNumber('close_or_trim_pct'),
+    maxLossPct: numericAsNumber('max_loss_pct'),
+    maxLossUsd: numericAsNumber('max_loss_usd'),
+    cooldownSeconds: numericAsNumber('cooldown_seconds'),
+    allowRiskyTrades: boolean('allow_risky_trades'),
+    riskyMaxPct: numericAsNumber('risky_max_pct'),
+    riskyMaxUsd: numericAsNumber('risky_max_usd'),
+    /** Not an exception: every callout from this Caller counts as risky. */
+    alwaysRisky: boolean('always_risky').notNull().default(false),
+  },
+  (table) => [primaryKey({ columns: [table.accountId, table.callerId] })]
+);
 
 /** The invite list: an email here gets its users row when its password is first set. */
 export const allowedEmails = pgTable('allowed_emails', {

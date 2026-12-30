@@ -197,5 +197,5 @@ export function startPoller(deps: PollerDeps): () => void {
     batchSize: POLL_BATCH_SIZE,
     listen: (wake) => deps.db.listenForMessages(wake),
     log,
-  });
+  }).stop;
 }

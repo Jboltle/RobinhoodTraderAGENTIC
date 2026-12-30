@@ -69,6 +69,7 @@ import type { AccountRow } from './broker/types.js';
 import { hashSessionToken } from './credentials.js';
 import {
   CONNECTED,
+  callerSettings,
   accounts,
   allowedEmails,
   callers,
@@ -86,6 +87,8 @@ import {
 import { realizedOptionPnl } from './dailyLoss.js';
 import { brokenConstraint, guardDatabase, isMissingTable, isSaleRefusal } from './db/errors.js';
 import { listenOn } from './db/listen.js';
+import { ingestEvents } from './ingest/tables.js';
+import { callerSignals } from '../relaydesk/schema.js';
 import { applyStartupSchema } from './db/startupSchema.js';
 import { openOptionLots, type LotRow, type OpenLotsOptions, type OpenOptionLot } from './lots.js';
 import { parseAlpacaCredentials, serializeAlpacaCredentials, type AlpacaStoredCredentials } from './alpaca/credentials.js';
@@ -223,6 +226,30 @@ export interface SendingAnswer {
   readonly order: Pick<SubmittedOrder, 'orderId' | 'status'>;
   /** What looking the order up came to, when it settled nothing. */
   readonly doubt?: 'not_found' | 'needs_review';
+}
+
+/** An account about to act on one RelayDesk event, and what that event's feed is now. */
+export interface EventBuyer {
+  readonly account: AccountRow;
+  readonly isConnected: boolean;
+  /** Follows the Caller the event belongs to. */
+  readonly isFollowing: boolean;
+  /** The feed has a test name now, so nothing may be bought from it. */
+  readonly isTestFeed: boolean;
+  /** The user marked every callout from this Caller as risky. */
+  readonly isAlwaysRisky: boolean;
+  /** The account's settings with its exceptions for this Caller. */
+  readonly settings: ResolvedTradeSettings;
+}
+
+/** A purchase the account still has, or may still get. */
+export interface Holding {
+  /** The feed it was bought from; null for a trade from before RelayDesk. */
+  readonly signalId: string | null;
+  readonly openQuantity: number;
+  readonly mayStillFill: boolean;
+  /** Its order left no trace at the broker, and may still turn up. */
+  readonly isNotFound: boolean;
 }
 
 /** A trade whose order went out, or was about to, and whose answer is not saved. */
@@ -371,6 +398,14 @@ export interface TraderDb {
 
   /** Buys sent since `since`, answered or not: the daily cap counter. */
   countEntriesSince(accountId: string, since: Date): Promise<number>;
+  /**
+   * The account as a buyer of one RelayDesk event, everything read at once: a
+   * settings copy is seen whole or not at all. Null when either is gone, and
+   * for the key of a trade that no event is behind.
+   */
+  readBuyer(accountId: string, eventId: string): Promise<EventBuyer | null>;
+  /** The account's purchases of a contract that are open, or whose order may still fill. */
+  listHoldings(accountId: string, symbol: string, option: OptionContract): Promise<Holding[]>;
   /** When this account last sent an order for `ticker`, answered or not; null if never. */
   lastSubmittedAt(accountId: string, ticker: string): Promise<Date | null>;
 
@@ -615,7 +650,8 @@ class DrizzleTraderDb implements TraderDb {
   private async lotRows(accountId: string): Promise<LotRow[]> {
     const trade = {
       id: trades.id,
-      messageId: trades.messageId,
+      messageId: TRADE_KEY,
+      callerId: trades.callerId,
       kind: trades.kind,
       action: trades.action,
       at: trades.timestamp,
@@ -637,7 +673,8 @@ class DrizzleTraderDb implements TraderDb {
       id: row.id,
       messageId: row.messageId,
       action: row.action,
-      authorId: row.authorId,
+      // A lot bought from a RelayDesk event names its Caller by id: no message has an author for it.
+      authorId: row.authorId ?? row.callerId,
       at: row.at.toISOString(),
       order: row.order,
       isSending: row.kind === 'sending',
@@ -693,7 +730,7 @@ class DrizzleTraderDb implements TraderDb {
       const [saved] = await tx
         .insert(trades)
         .values(tradeValues(accountId, decision))
-        .onConflictDoNothing(ONE_PER_MESSAGE)
+        .onConflictDoNothing(onePerCause(decision.messageId))
         .returning({ id: trades.id });
       if (saved) await linkPurchases(tx, saved.id, decision.order);
     });
@@ -716,8 +753,7 @@ class DrizzleTraderDb implements TraderDb {
       .set({ kind: sale.kind, code: sale.code, reason: sale.reason })
       .where(
         and(
-          eq(trades.accountId, accountId),
-          eq(trades.messageId, sale.messageId),
+          tradeKey(accountId, sale.messageId),
           eq(trades.code, 'order_unknown'),
           sql`${trades.orderPayload} ->> 'orderId' = ${orderId}`
         )
@@ -730,7 +766,7 @@ class DrizzleTraderDb implements TraderDb {
       const [saved] = await tx
         .insert(trades)
         .values({ ...tradeValues(accountId, decision), clientOrderId, sentAt: SENT_NOW })
-        .onConflictDoNothing(ONE_PER_MESSAGE)
+        .onConflictDoNothing(onePerCause(decision.messageId))
         .returning({ id: trades.id });
       if (saved) {
         await linkPurchases(tx, saved.id, decision.order);
@@ -743,8 +779,7 @@ class DrizzleTraderDb implements TraderDb {
         .from(trades)
         .where(
           and(
-            eq(trades.accountId, accountId),
-            eq(trades.messageId, decision.messageId),
+            tradeKey(accountId, decision.messageId),
             eq(trades.clientOrderId, clientOrderId),
             eq(trades.kind, 'sending')
           )
@@ -847,7 +882,7 @@ class DrizzleTraderDb implements TraderDb {
     await this.db
       .update(trades)
       .set({ orderPayload: order })
-      .where(and(eq(trades.accountId, accountId), eq(trades.messageId, messageId)));
+      .where(tradeKey(accountId, messageId));
   }
 
   async listOpenOrders(since: Date): Promise<OpenOrderRow[]> {
@@ -877,11 +912,16 @@ class DrizzleTraderDb implements TraderDb {
     const rows = await this.db
       .select()
       .from(trades)
-      .where(and(eq(trades.accountId, accountId), inArray(trades.messageId, [...messageIds])))
+      .where(
+        and(
+          eq(trades.accountId, accountId),
+          or(inArray(trades.messageId, [...messageIds]), inArray(trades.ingestEventId, messageIds.filter(isEventId)))
+        )
+      )
       .orderBy(asc(trades.timestamp));
     // Ascending order means the last write for a message id wins, which is the
     // newest outcome — a retried message shows its final state.
-    return new Map(rows.map((row) => [row.messageId, toDecision(row)]));
+    return new Map(rows.map(toDecision).map((decision) => [decision.messageId, decision]));
   }
 
   async feedVersion(accountId: string, limit: number): Promise<string> {
@@ -922,6 +962,61 @@ class DrizzleTraderDb implements TraderDb {
         )
       );
     return row?.value ?? 0;
+  }
+
+  async readBuyer(accountId: string, eventId: string): Promise<EventBuyer | null> {
+    if (!isEventId(eventId)) return null;
+    const [row] = await this.db
+      .select({
+        account: accountColumns,
+        isConnected: CONNECTED,
+        exceptions: callerSettings,
+        isFollowing: sql<boolean>`coalesce(${ingestEvents.callerId} = any(${accounts.followedCallerIds}), false)`,
+        isTestFeed: sql<boolean>`coalesce(${callerSignals.isTest}, false)`,
+      })
+      .from(accounts)
+      .innerJoin(ingestEvents, eq(ingestEvents.id, eventId))
+      .leftJoin(callerSignals, eq(callerSignals.signalId, ingestEvents.signalId))
+      .leftJoin(callerSettings, and(eq(callerSettings.accountId, accounts.id), eq(callerSettings.callerId, ingestEvents.callerId)))
+      .where(eq(accounts.id, accountId));
+    if (!row) return null;
+    return {
+      account: toAccount(row.account),
+      isConnected: row.isConnected,
+      isFollowing: row.isFollowing,
+      isTestFeed: row.isTestFeed,
+      isAlwaysRisky: row.exceptions?.alwaysRisky ?? false,
+      settings: withCallerSettings(toSettings(row.account), row.exceptions),
+    };
+  }
+
+  async listHoldings(accountId: string, symbol: string, option: OptionContract): Promise<Holding[]> {
+    // From the ledger, not open_quantity: that column does not know what Max Loss sold yet.
+    const openLots = new Map((await this.listOpenOptionLots(accountId)).map((lot) => [lot.lotId, lot.openQty]));
+    const contract = sql`${trades.orderPayload} -> 'option'`;
+    const purchases = await this.db
+      .select({
+        id: trades.id,
+        signalId: ingestEvents.signalId,
+        mayStillFill: sql<boolean>`public.purchase_may_still_fill(trades)`,
+        isNotFound: sql<boolean>`${trades.notFoundAt} is not null`,
+      })
+      .from(trades)
+      .leftJoin(ingestEvents, eq(ingestEvents.id, trades.ingestEventId))
+      .where(
+        and(
+          eq(trades.accountId, accountId),
+          eq(trades.action, 'buy'),
+          inArray(trades.kind, SENT_KINDS),
+          sql`upper(${trades.orderPayload} ->> 'symbol') = ${symbol.toUpperCase()}`,
+          sql`${contract} ->> 'optionType' = ${option.optionType}`,
+          sql`(${contract} ->> 'strike')::numeric = ${option.strike}`,
+          sql`${contract} ->> 'expiration' = ${option.expiration}`
+        )
+      );
+    return purchases
+      .map(({ id, ...purchase }) => ({ ...purchase, openQuantity: openLots.get(id) ?? 0 }))
+      .filter(({ openQuantity, mayStillFill }) => openQuantity > 0 || mayStillFill);
   }
 
   async lastSubmittedAt(accountId: string, ticker: string): Promise<Date | null> {
@@ -1603,17 +1698,36 @@ export const SENDING_REASON = 'Sent to your broker. Waiting for its answer.';
 
 type Transaction = Parameters<Parameters<PostgresJsDatabase['transaction']>[0]>[0];
 
-/** One decision per account per message: a second write for the same pair is dropped. */
-const ONE_PER_MESSAGE = { target: [trades.accountId, trades.messageId] };
+/** Decision.messageId as stored: a uuid is the RelayDesk event the trade came from, anything else is a key. */
+const EVENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isEventId = (messageId: string): boolean => EVENT_ID.test(messageId);
+const TRADE_KEY = sql<string>`coalesce(${trades.messageId}, ${trades.ingestEventId}::text)`;
+
+/**
+ * One decision per account per message or event: a second write for the same
+ * pair is dropped. Named, because a clash on anything else must not pass.
+ */
+const onePerCause = (messageId: string) => ({
+  target: [trades.accountId, isEventId(messageId) ? trades.ingestEventId : trades.messageId],
+});
 
 const tradeKey = (accountId: string, messageId: string): SQL | undefined =>
-  and(eq(trades.accountId, accountId), eq(trades.messageId, messageId));
+  and(eq(trades.accountId, accountId), eq(isEventId(messageId) ? trades.ingestEventId : trades.messageId, messageId));
+
+/** A trade from an event belongs to the event's Caller, as the event says at that moment. */
+const causeValues = (messageId: string) =>
+  isEventId(messageId)
+    ? {
+        ingestEventId: messageId,
+        callerId: sql`(select ${ingestEvents.callerId} from ${ingestEvents} where ${ingestEvents.id} = ${messageId}::uuid)`,
+      }
+    : { messageId };
 
 /** user_id is the account's owner, read in the same statement. */
 const tradeValues = (accountId: string, decision: Decision) => ({
   userId: sql`(select ${accounts.userId} from ${accounts} where ${accounts.id} = ${accountId})`,
   accountId,
-  messageId: decision.messageId,
+  ...causeValues(decision.messageId),
   kind: decision.kind,
   code: decision.code,
   reason: decision.reason,
@@ -1709,6 +1823,7 @@ const CREDENTIALS_KEY_VERSION = 1;
  */
 const { credentials: _credentials, ...accountColumns } = getTableColumns(accounts);
 type AccountRecord = Omit<typeof accounts.$inferSelect, 'credentials'>;
+type CallerSettingsRecord = typeof callerSettings.$inferSelect;
 
 /** Orders a user's accounts (joined to users) so the selected one is first, then the oldest. */
 const SELECTED_ACCOUNT_FIRST = [
@@ -1785,6 +1900,25 @@ function toAccount(row: AccountIdentityRecord): AccountRow {
   }
 }
 
+/** An account's settings with its exceptions for one Caller. 0 means off there: a risky limit that is off is no limit. */
+function withCallerSettings(settings: ResolvedTradeSettings, own: CallerSettingsRecord | null): ResolvedTradeSettings {
+  if (own === null) return settings;
+  return {
+    ...settings,
+    entryPct: own.entryPct ?? settings.entryPct,
+    maxSingleContractPct: own.maxSingleContractPct ?? settings.maxSingleContractPct,
+    exitMode: own.exitMode ?? settings.exitMode,
+    trimLevels: own.trimLevels ?? settings.trimLevels,
+    closeOrTrimPct: own.closeOrTrimPct ?? settings.closeOrTrimPct,
+    maxLossPct: own.maxLossPct ?? settings.maxLossPct,
+    maxLossUsd: own.maxLossUsd ?? settings.maxLossUsd,
+    cooldownSeconds: own.cooldownSeconds ?? settings.cooldownSeconds,
+    allowRiskyTrades: own.allowRiskyTrades ?? settings.allowRiskyTrades,
+    riskyMaxPct: (own.riskyMaxPct ?? settings.riskyMaxPct) || null,
+    riskyMaxUsd: (own.riskyMaxUsd ?? settings.riskyMaxUsd) || null,
+  };
+}
+
 function toSettings(row: AccountRecord): ResolvedTradeSettings {
   return {
     executionMode: row.executionMode,
@@ -1816,7 +1950,8 @@ function toSettings(row: AccountRecord): ResolvedTradeSettings {
 function toDecision(row: typeof trades.$inferSelect): Decision {
   return {
     at: row.timestamp.toISOString(),
-    messageId: row.messageId,
+    // The table sees to it that one of the two is set.
+    messageId: row.messageId ?? row.ingestEventId ?? '',
     kind: row.kind,
     code: row.code,
     reason: row.reason,

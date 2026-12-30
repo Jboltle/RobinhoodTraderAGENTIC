@@ -24,6 +24,7 @@ import {
   type Decision,
   type ExecutionMode,
   type OptionType,
+  type ResolvedTradeSettings,
   type SubmittedOrder,
   type TradeExecutionMode,
 } from '../shared/types.js';
@@ -50,6 +51,7 @@ import {
   withinRiskyLimit,
 } from './pipeline/execute.js';
 import { summarize, summarizeApprovalChanges } from './pipeline/summarize.js';
+import { refuseBuyer } from './ingest/buy.js';
 import { UNPRICED_BUYS_OFF, entryRefusal } from './pipeline/riskFilter.js';
 import { needsFreshQuote, requoteHeldBuy } from './pipeline/unpricedBuy.js';
 import {
@@ -502,9 +504,18 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // The settings may have changed while it waited. It goes on waiting: the
     // user is one setting away from being able to approve it.
     if (pending.order.side === 'buy') {
-      const refusal = await buyRefusal(deps, account.id, pending.order);
+      const refusal = await buyRefusal(deps, account.id, messageId, pending.order);
+      if (refusal !== null && ENDS_THE_WAIT.has(refusal.code)) {
+        const closed = await closeWithoutSending(deps, account.id, pending, {
+          kind: 'risk_rejected',
+          ...refusal,
+          order: pending.order,
+          approvedAt: new Date().toISOString(),
+        });
+        return closed === null ? reply.status(409).send({ error: ALREADY_HANDLED }) : reply.send(closed);
+      }
       if (refusal !== null) {
-        return reply.status(409).send({ error: `${refusal}. ${APPROVE_AGAIN}`, code: STILL_PENDING_CODE });
+        return reply.status(409).send({ error: `${refusal.reason}. ${APPROVE_AGAIN}`, code: STILL_PENDING_CODE });
       }
     }
 
@@ -1056,24 +1067,38 @@ async function parkedOrderStillHeld(
   return quantity < 1 ? null : { ...order, quantity, lots };
 }
 
-/** Why the account's settings, as they are now, do not allow this held buy, or why they could not be read. */
-async function buyRefusal(deps: ServerDeps, accountId: string, held: SubmittedOrder): Promise<string | null> {
+/** Refusals that no setting of the user's undoes for this trade: it stops waiting. */
+const ENDS_THE_WAIT: ReadonlySet<Decision['code']> = new Set<Decision['code']>(['unfollowed', 'renamed_to_test']);
+
+/** Why the account, as it is now, may not make this held buy, or why that could not be read. */
+async function buyRefusal(
+  { db }: ServerDeps,
+  accountId: string,
+  messageId: string,
+  held: SubmittedOrder
+): Promise<Pick<Decision, 'code' | 'reason'> | null> {
   try {
-    return entryRefusal(await deps.db.getSettings(accountId), held.isRisky === true)?.reason ?? null;
+    const buyer = await db.readBuyer(accountId, messageId);
+    return buyer ? refuseBuyer(buyer, held) : entryRefusal(await db.getSettings(accountId), held.isRisky === true);
   } catch (err) {
-    return errorText(err).replace(/\.$/, '');
+    return { code: null, reason: errorText(err).replace(/\.$/, '') };
   }
 }
+
+/** The settings a held buy goes by: with the account's exceptions for the Caller when a RelayDesk event is behind it. */
+const settingsForBuy = async ({ db }: ServerDeps, accountId: string, messageId: string): Promise<ResolvedTradeSettings> =>
+  (await db.readBuyer(accountId, messageId))?.settings ?? db.getSettings(accountId);
 
 /** A held buy at its stated price. One from a risky callout is cut to the account's risky limit as it is now. */
 async function buyWithinLimits(
   deps: ServerDeps,
   accountId: string,
+  messageId: string,
   held: SubmittedOrder,
   broker: Broker
 ): Promise<SubmittedOrder> {
   if (held.isRisky !== true) return held;
-  const [settings, account] = await Promise.all([deps.db.getSettings(accountId), broker.getAccount()]);
+  const [settings, account] = await Promise.all([settingsForBuy(deps, accountId, messageId), broker.getAccount()]);
   return withinRiskyLimit(held, riskyLimitUsd(settings, account));
 }
 
@@ -1092,7 +1117,7 @@ async function approveAsHeld(
   try {
     order =
       held.side === 'buy'
-        ? await buyWithinLimits(deps, accountId, held, broker)
+        ? await buyWithinLimits(deps, accountId, pending.messageId, held, broker)
         : await parkedOrderStillHeld(deps, accountId, held, broker);
   } catch (err) {
     if (err instanceof CapitalConstraintError) {
@@ -1136,7 +1161,7 @@ async function approveUnpricedBuy(
   // trade waiting, unless the user's own money or settings refuse it.
   let requoted: SubmittedOrder;
   try {
-    const settings = await deps.db.getSettings(accountId);
+    const settings = await settingsForBuy(deps, accountId, pending.messageId);
     if (!settings.buyUnpricedCallouts) {
       return await closeWithoutSending(deps, accountId, pending, {
         kind: 'risk_rejected',
