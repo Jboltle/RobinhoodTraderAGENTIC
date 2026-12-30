@@ -324,7 +324,8 @@ payload's fields in
     recovers.
   - Closing exits leave each other's limit sale above that buy alone.
   - All of this ends at the market close. The next session checks the exit
-    again and sells only if it is still due.
+    again and sells only if it is still due. If Close was blocked until then, a
+    notice stays that the contracts are still held.
 
   Both of these rules are our defaults, not the owner's decisions. He was told
   on Dec 29, 2026 and can still change them.
@@ -371,8 +372,10 @@ database.
   - If its look after saving leaves nothing to send, the sale is saved as
     `execution_failed` with code `never_sent` and holds no contracts. The next
     check sends it under the same id if Max Loss is still due, after reading
-    everything again, and never for more than before. Only the trader whose save
-    removes the mark sends it. Without the mark, its outcome counts as unknown.
+    everything again, and never for more than before. It looks once more after
+    that save too. Only the trader whose save removes the mark sends it. Without
+    the mark, its outcome counts as unknown. A sale that another trader has
+    already sent never gets the mark.
 - **Without a price it sells nothing.** After 2 minutes without one in market
   hours, the user is told once, with Close beside it. This is a default: the
   owner was told on Dec 29, 2026, hasn't replied yet and can still change it.
