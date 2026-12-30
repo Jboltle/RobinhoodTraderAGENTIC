@@ -154,6 +154,33 @@ describe('PostgresIngestStore', () => {
     expect(output).not.toContain(PRIVATE_TEXT);
   });
 
+  it('reports refused events together, once each, also when the database goes down after them', async () => {
+    let isDown = false;
+    const refuse: Answer = async ({ text, params }) => {
+      if (text.includes('left join "callers"')) return [['Example Alerts — High Risk', 'Example Alerts']];
+      if (!text.includes('insert into "ingest_events"')) return [];
+      const isWhole = params.some((param) => String(param).includes(PRIVATE_TEXT));
+      if (isDown && params.includes('later') && !params.includes('before')) throw databaseError('connect refused', 'ECONNREFUSED');
+      if (isWhole) throw databaseError(PRIVATE_TEXT, DATE_OUT_OF_RANGE);
+      return params.includes('taken') ? [] : [['stored']];
+    };
+    const onRefused = vi.fn();
+    const store = new PostgresIngestStore(() => fakeClient(statements, refuse), undefined, onRefused);
+    const entry = { ...eventFrom('entry'), raw: { eventType: 'entry', messagePreview: PRIVATE_TEXT } };
+    await store.insertNew([eventFrom('exit'), entry, eventFrom('taken')]);
+
+    const feed = { signalId: 'signal-a', signalName: 'Example Alerts — High Risk', callerName: 'Example Alerts' };
+    const refused = { ...feed, code: DATE_OUT_OF_RANGE };
+    expect(onRefused).toHaveBeenCalledExactlyOnceWith([
+      { ...refused, externalId: 'exit', isEntry: false },
+      { ...refused, externalId: 'entry', isEntry: true },
+    ]);
+
+    isDown = true;
+    await expect(store.insertNew([eventFrom('before'), eventFrom('later')])).rejects.toThrow();
+    expect(onRefused).toHaveBeenLastCalledWith([{ ...refused, externalId: 'before', isEntry: false }]);
+  });
+
   it('does not take a database that is down for a bad event', async () => {
     const store = new PostgresIngestStore(() =>
       fakeClient(statements, async ({ text }) => {
