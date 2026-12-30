@@ -55,5 +55,5 @@ test("callout-trader allows Robinhood connect and Alpaca paper", async () => {
   const trader = resources.flat().find((resource) => resource.name === "RobinhoodTradingServer");
   const variables = (trader as { variables?: Record<string, unknown> }).variables ?? {};
   assert.deepEqual(variables.TRADE_EXECUTION_MODE, APPROVAL);
-  assert.equal(variables.ALPACA_API_KEY?.type, "preserve");
+  assert.deepEqual(variables.ALPACA_API_KEY, { type: "preserve" });
 });
