@@ -657,16 +657,78 @@ update public.trades set kind = 'submitted', order_payload = '{"quantity":4,"sta
 select pg_temp.assert(
   pg_temp.open_quantity('f6') = 0 and pg_temp.open_quantity('f5') = 1, 'a partly filled sale closes the oldest purchase first');
 
--- Fill unknown: judged against what was ordered.
+-- An unknown fill counts as nothing filled, not as what was ordered.
 select pg_temp.add_buy('f8', '17', 'c1', '{"quantity":4,"status":"unconfirmed"}');
-select pg_temp.assert_refused(
-  $$select pg_temp.add_sale('f9', '18', 'c1', 'sending', '{"quantity":5}'); select pg_temp.link('f9', 'f8', 5);
-    select pg_temp.check_now()$$,
-  'trades_sale_not_oversold');
-select pg_temp.add_sale('f9', '18', 'c1', 'sending', '{"quantity":4}');
-select pg_temp.link('f9', 'f8', 4);
+create function pg_temp.sell_f8(contracts integer) returns void
+  language sql as $$
+  select pg_temp.add_sale('f9', '18', 'c1', 'sending', jsonb_build_object('quantity', contracts));
+  select pg_temp.link('f9', 'f8', contracts);
+  select pg_temp.check_now();
+$$;
+select pg_temp.assert_refused('select pg_temp.sell_f8(1)', 'trades_sale_not_oversold');
+update public.trades set order_payload = order_payload || '{"filledQuantity":null}' where id = pg_temp.id('f8');
+select pg_temp.assert_refused('select pg_temp.sell_f8(1)', 'trades_sale_not_oversold');
+update public.trades set order_payload = order_payload || '{"filledQuantity":0}' where id = pg_temp.id('f8');
+select pg_temp.assert_refused('select pg_temp.sell_f8(1)', 'trades_sale_not_oversold');
+insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload) values
+  (pg_temp.id('fc'), pg_temp.id('a1'), pg_temp.id('b1'), 'max-loss:f8', 'sending', 'sale', 'sell', '{"quantity":4}');
+select pg_temp.link('fc', 'f8', 4);
 select pg_temp.check_now();
-select pg_temp.assert(pg_temp.open_quantity('f8') = 0, 'a purchase sold up to what was ordered holds nothing');
+select pg_temp.assert(pg_temp.open_quantity('f8') = 0, 'Max Loss sells whatever the record says has filled');
+delete from public.trades where id = pg_temp.id('fc');
+update public.trades set order_payload = order_payload || '{"filledQuantity":2}' where id = pg_temp.id('f8');
+select pg_temp.assert_refused('select pg_temp.sell_f8(3)', 'trades_sale_not_oversold');
+select pg_temp.sell_f8(2);
+select pg_temp.assert(pg_temp.open_quantity('f8') = 0, 'what filled can be sold while the rest still works');
+
+-- A closing sale blocked by the user's own buy, refused or still working. Each
+-- further try is a new row with a numbered key.
+select pg_temp.add_buy('f0', '17', 'c1', '{"quantity":4,"filledQuantity":4,"status":"filled"}', account => 'b4');
+create function pg_temp.try_to_close(sale text, cause text, sale_kind text, status text) returns void
+  language sql as $$
+  insert into public.trades (id, user_id, account_id, system_key, kind, code, reason, action, order_payload)
+  values (pg_temp.id(sale), pg_temp.id('a1'), pg_temp.id('b4'), cause, sale_kind, 'blocked_by_user_buy', 'sale', 'sell',
+          jsonb_build_object('quantity', 4, 'status', status, 'orderId', sale));
+  select pg_temp.link(sale, 'f0', 4);
+  select pg_temp.check_now();
+$$;
+create function pg_temp.end_try(sale text) returns void
+  language sql as $$
+  update public.trades set order_payload = order_payload || '{"status":"cancelled","filledQuantity":0}' where id = pg_temp.id(sale);
+  update public.trades set code = 'was_blocked_by_user_buy' where id = pg_temp.id(sale);
+  select pg_temp.check_now();
+$$;
+do $$
+declare
+  first_key text;
+  attempt integer;
+  sale text;
+begin
+  foreach first_key in array array['manual:77', 'exit-rest:' || pg_temp.id('18') || ':' || pg_temp.id('f0'),
+                                   'max-loss:' || pg_temp.id('f0') || ':2027-01-05'] loop
+    for attempt in 1..3 loop
+      sale := right(md5(first_key || attempt), 12);
+      -- The first two are refused at once; the last one works beside the buy.
+      perform pg_temp.try_to_close(sale,
+        first_key || case when attempt > 1 or first_key like 'max-loss%' then ':' || attempt else '' end,
+        case when attempt < 3 then 'execution_failed' else 'submitted' end,
+        case when attempt < 3 then 'rejected' else 'working' end);
+      perform pg_temp.assert(
+        pg_temp.open_quantity('f0') = case when attempt < 3 then 4 else 0 end,
+        'a blocked sale counts by its order, not by its code');
+      perform pg_temp.assert(
+        (select count(*) = 1 from public.trades where account_id = pg_temp.id('b4') and code = 'blocked_by_user_buy'),
+        'only the latest try is blocked');
+      perform pg_temp.end_try(sale);
+      perform pg_temp.assert(pg_temp.open_quantity('f0') = 4, 'a try that ended gives its contracts back');
+    end loop;
+  end loop;
+end $$;
+select pg_temp.assert(
+  (select count(*) = 9 from public.trades where code = 'was_blocked_by_user_buy'), 'every try keeps its row');
+select pg_temp.assert_refused(
+  $$insert into public.trades (user_id, account_id, system_key, kind, reason) values
+    (pg_temp.id('a1'), pg_temp.id('b4'), 'manual:77:2', 'sending', 'again')$$, 'trades_account_system_key');
 
 -- JavaScript's 0.1 + 0.2.
 select pg_temp.add_event(event, 'c1') from unnest(array['21', '22', '23']) event;
@@ -965,10 +1027,10 @@ begin
     from public.trades where order_payload ->> 'symbol' = traded and action = 'buy'
   on conflict (account_id, caller_id, symbol, option) do update set trim_fraction = caller_positions.trim_fraction
   returning * into held;
-  select sum(open_quantity) into still_open from public.trades where order_payload ->> 'symbol' = traded;
+  select coalesce(sum(open_quantity), 0) into still_open from public.trades where order_payload ->> 'symbol' = traded;
   share := still_open * pct / 100 + held.trim_fraction;
   sold := greatest(least(floor(share), still_open - 1), 0);
-  kept := case when still_open - sold <= 1 then 0 else share - sold end;
+  kept := case when still_open = 0 then held.trim_fraction when still_open - sold <= 1 then 0 else share - sold end;
   if sold > 0 then
     sale := gen_random_uuid();
     insert into public.trades (id, user_id, account_id, ingest_event_id, caller_id, kind, reason, action, order_payload)
@@ -984,8 +1046,8 @@ begin
       to_link := to_link - least(to_link, bought.open_quantity);
     end loop;
   end if;
-  insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, quantity, fraction_kept, sale_id)
-  values (pg_temp.id(event), held.account_id, held.id, pct, sold, kept, sale);
+  insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, held_before, quantity, fraction_kept, sale_id)
+  values (pg_temp.id(event), held.account_id, held.id, pct, still_open, sold, kept, sale);
   update public.caller_positions set trim_fraction = kept where id = held.id;
   return sold;
 end $$;
@@ -1000,6 +1062,9 @@ select pg_temp.assert(pg_temp.open_quantity('ba') = 1, 'the last contract stays'
 select pg_temp.assert(
   (select count(*) = 1 from public.caller_trims where quantity = 0 and sale_id is null and ingest_event_id = pg_temp.id('a5')),
   'a trim that sold nothing is recorded too');
+select pg_temp.assert(
+  (select array_agg(held_before order by ingest_event_id) = array[10, 8, 6, 4, 3, 3, 2, 1]::numeric[] from public.caller_trims),
+  'each trim keeps what was held before it');
 
 -- Two buys of 1 are one position of 2: 25% of it is half a contract each time.
 select pg_temp.buy_call('a9', 'a9', 1, 'QQQ');
@@ -1007,8 +1072,8 @@ select pg_temp.buy_call('aa', 'aa', 1, 'QQQ');
 select pg_temp.assert(pg_temp.trim('ab', 'QQQ', 25) = 0 and pg_temp.carried('QQQ') = 0.5, 'two buys share one fraction');
 -- A message sold nothing the first time, so no sale stops it: only its record does.
 select pg_temp.assert_refused(
-  $$insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, quantity, fraction_kept)
-    values (pg_temp.id('ab'), pg_temp.id('b1'), pg_temp.position_id('QQQ'), 25, 0, 0)$$, 'caller_trims_pkey');
+  $$insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, held_before, quantity, fraction_kept)
+    values (pg_temp.id('ab'), pg_temp.id('b1'), pg_temp.position_id('QQQ'), 25, 2, 0, 0)$$, 'caller_trims_pkey');
 select pg_temp.buy_call('ac', 'ac', 1, 'QQQ');
 select pg_temp.assert(pg_temp.carried('QQQ') = 0.5, 'adding to a position keeps what it carries');
 select pg_temp.assert(pg_temp.trim('ad', 'QQQ', 25) = 1 and pg_temp.carried('QQQ') = 0.25, 'the fraction counts for all buys');
@@ -1044,40 +1109,59 @@ select pg_temp.assert(pg_temp.carried('QQQ') = 0, 'only purchases that copy the 
 update public.trades set kind = 'execution_failed' where id = pg_temp.id('af');
 
 select pg_temp.assert_refused(
-  format($$insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, quantity, fraction_kept)
-    values (pg_temp.id('a0'), pg_temp.id(%L), pg_temp.position_id('SPY'), 25, %s, %s)$$, account, sold, kept), refused_by)
-  from (values ('b1', '1', '0', 'caller_trims_quantity_needs_sale'),
-               ('b1', 'null', 'null', 'caller_trims_quantity_needs_sale'),
-               ('b1', '0', 'null', 'caller_trims_worked_out_together'),
-               ('b5', '0', '0', 'caller_trims_position_account_fkey')) trims (account, sold, kept, refused_by);
+  format($$insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, held_before, quantity, fraction_kept)
+    values (pg_temp.id('a0'), pg_temp.id(%L), pg_temp.position_id('SPY'), 25, %s, %s, %s)$$, account, held, sold, kept), refused_by)
+  from (values ('b1', '4', '1', '0', 'caller_trims_quantity_needs_sale'),
+               ('b1', '4', 'null', 'null', 'caller_trims_quantity_needs_sale'),
+               ('b1', '4', '0', 'null', 'caller_trims_worked_out_together'),
+               ('b5', '4', '0', '0', 'caller_trims_position_account_fkey')) trims (account, held, sold, kept, refused_by);
+select pg_temp.assert_refused(
+  'update public.caller_trims set held_before = quantity - 1 where quantity > 0', 'caller_trims_within_held');
 select pg_temp.assert_refused(
   format('update public.caller_trims set %I = %s where quantity > 0', col, bad), 'caller_trims_' || col || '_check')
-  from (values ('share_pct', '0'), ('share_pct', '101'), ('quantity', '-1'),
+  from (values ('share_pct', '0'), ('share_pct', '101'), ('quantity', '-1'), ('held_before', '''Infinity'''),
                ('fraction_kept', '1'), ('fraction_kept', '-0.1')) bounds (col, bad);
 select pg_temp.assert_refused(
   format('update public.caller_positions set trim_fraction = %L', fraction), 'caller_positions_trim_fraction_check')
   from unnest(array['1', '-0.1', 'NaN']) fraction;
 insert into public.caller_positions (account_id, caller_id, symbol) values (pg_temp.id('b1'), pg_temp.id('c2'), 'AMD');
+
 select pg_temp.assert_refused(
   $$insert into public.caller_positions (account_id, caller_id, symbol) values (pg_temp.id('b1'), pg_temp.id('c2'), 'AMD')$$,
   'caller_positions_contract_key');
+
+-- A "Close or trim" update sells from what has filled of a buy that keeps working.
+select pg_temp.buy_call('b41', 'b41', 8, 'DIA');
+update public.trades set order_payload = order_payload || '{"filledQuantity":0,"status":"confirmed"}' where id = pg_temp.id('b41');
+select pg_temp.assert(pg_temp.trim('b42', 'DIA', 25) = 0, 'with nothing filled, nothing is trimmed');
+update public.trades set order_payload = order_payload || '{"filledQuantity":4}' where id = pg_temp.id('b41');
+select pg_temp.assert(pg_temp.trim('b43', 'DIA', 25) = 1, '25% of the 4 filled so far');
+update public.trades set order_payload = order_payload || '{"filledQuantity":8,"status":"filled"}' where id = pg_temp.id('b41');
+select pg_temp.check_now();
+select pg_temp.assert(pg_temp.open_quantity('b41') = 7, 'the rest of the buy can still fill after the trim');
+select pg_temp.assert(
+  (select array_agg(held_before order by ingest_event_id) = array[0, 4]::numeric[]
+     from public.caller_trims where position_id = pg_temp.position_id('DIA')),
+  'a trim keeps what had filled by then');
+select pg_temp.assert_refused(
+  'update public.caller_trims set held_before = null', ''); -- not null has no constraint name
 
 -- One waiting sale from copied trims per position; a newer trim replaces it.
 select pg_temp.buy_call('bb', 'b0', 10, 'IWM');
 insert into public.caller_positions (account_id, caller_id, symbol, option)
 select account_id, caller_id, 'IWM', order_payload -> 'option' from public.trades where id = pg_temp.id('bb');
-create function pg_temp.wait(sale text, asked numeric) returns void
+create function pg_temp.wait(sale text, asked numeric, held numeric) returns void
   language sql as $$
   select pg_temp.add_event(sale, 'c2');
   select pg_temp.add_sale(sale, sale, 'c2', 'pending_approval', jsonb_build_object('quantity', asked));
   select pg_temp.link(sale, 'bb', asked);
-  insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, sale_id)
-  values (pg_temp.id(sale), pg_temp.id('b1'), pg_temp.position_id('IWM'), 25, pg_temp.id(sale));
+  insert into public.caller_trims (ingest_event_id, account_id, position_id, share_pct, held_before, sale_id)
+  values (pg_temp.id(sale), pg_temp.id('b1'), pg_temp.position_id('IWM'), 25, held, pg_temp.id(sale));
 $$;
-select pg_temp.wait('b1', 2);
+select pg_temp.wait('b1', 2, 10);
 select pg_temp.assert_refused(
-  $$select pg_temp.wait('b2', 4); select pg_temp.check_now()$$, 'caller_trims_one_waiting_sale');
-select pg_temp.wait('b2', 4);
+  $$select pg_temp.wait('b2', 4, 8); select pg_temp.check_now()$$, 'caller_trims_one_waiting_sale');
+select pg_temp.wait('b2', 4, 8);
 update public.caller_trims set sale_id = pg_temp.id('b2') where sale_id = pg_temp.id('b1');
 update public.trades set kind = 'rejected', code = 'replaced' where id = pg_temp.id('b1');
 select pg_temp.check_now();
@@ -1395,6 +1479,20 @@ select pg_temp.assert_refused(
   $$delete from public.callers where id = pg_temp.id('c1')$$, 'caller_signals_caller_id_fkey');
 update public.ingest_events set raw = null where external_id = 'evt-1';
 
+-- Sign-in: a new password ends the sessions the old one started.
+insert into public.user_passwords (id, user_id, password_hash) values (pg_temp.id('f01'), pg_temp.id('a1'), 'salt.hash');
+insert into public.sessions (token_hash, user_id, password_id, expires_at) values
+  ('hash-1', pg_temp.id('a1'), pg_temp.id('f01'), now() + interval '30 days');
+select pg_temp.assert_refused(
+  $$insert into public.user_passwords (user_id, password_hash) values (pg_temp.id('a1'), 'other')$$, 'user_passwords_user_id_key');
+select pg_temp.assert_refused(
+  $$insert into public.allowed_emails (email) values ('New@example.test')$$, 'allowed_emails_email_check');
+delete from public.user_passwords where user_id = pg_temp.id('a1');
+select pg_temp.assert(not exists (select from public.sessions), 'replacing a password signs the user out everywhere');
+insert into public.user_passwords (id, user_id, password_hash) values (pg_temp.id('f02'), pg_temp.id('a1'), 'salt.hash');
+insert into public.sessions (token_hash, user_id, password_id, expires_at) values
+  ('hash-2', pg_temp.id('a1'), pg_temp.id('f02'), now() + interval '30 days');
+
 update public.users set selected_account_id = '00000000-0000-0000-0000-0000000000b1'
  where id = '00000000-0000-0000-0000-0000000000a1';
 delete from public.users where id = '00000000-0000-0000-0000-0000000000a1';
@@ -1402,7 +1500,8 @@ select pg_temp.assert(
   (select count(*) = 1 from public.accounts) and (select count(*) = 1 from public.trades)
   and not exists (select from public.exit_lots) and not exists (select from public.account_work)
   and not exists (select from public.caller_trims) and not exists (select from public.caller_positions)
-  and not exists (select from public.broker_connect_attempts),
+  and not exists (select from public.broker_connect_attempts)
+  and not exists (select from public.user_passwords) and not exists (select from public.sessions),
   'deleting a user removes their accounts, trades and exit lots, and no one else''s');
 set constraints all immediate;
 set constraints all deferred;
@@ -1427,7 +1526,9 @@ select pg_temp.assert(
   and not exists (select from public.ingest_gaps) and not exists (select from public.caller_settings)
   and not exists (select from public.settings_copies) and not exists (select from public.caller_signals)
   and not exists (select from public.caller_positions)
-  and not exists (select from public.caller_trims) and not exists (select from public.broker_connect_attempts),
+  and not exists (select from public.caller_trims) and not exists (select from public.broker_connect_attempts)
+  and not exists (select from public.allowed_emails) and not exists (select from public.user_passwords)
+  and not exists (select from public.sessions),
   'a role that is not the owner reads no rows');
 reset role;
 

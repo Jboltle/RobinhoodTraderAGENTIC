@@ -13,6 +13,7 @@ The starting schema for RelayDesk ingest, for an empty database. Nothing in this
 | `20261229200400_account_work.sql` | `account_work`, `missed_exit_notices` |
 | `20261229200500_settings.sql` | `caller_settings`, `settings_copies` |
 | `20261229200600_broker_connect.sql` | `broker_connect_attempts` |
+| `20261229200700_sign_in.sql` | `allowed_emails`, `user_passwords`, `sessions` |
 | `20261229200900_access.sql` | none; takes table rights from Supabase's API roles. Keep it last |
 
 Requires PostgreSQL 15 or later and no extensions. It works on plain Postgres and on Supabase.
@@ -142,7 +143,7 @@ returning 1;
 - **`sending`:** the order may exist. Look it up at the broker by `client_order_id`, and never send it again by itself. Only Max Loss may, or [the user](#a-sale-that-seems-never-to-have-arrived), with the same order id and never for more than the first attempt. If the broker cannot settle it, set `needs_review_at` and tell the user. It keeps counting as a working order.
 - **Anything else:** finished.
 
-To retry, clear the claim and set `next_attempt_at`. An exit sets the row of a buy it overtook to `cancelled`. Never retry a sale by changing `execution_failed` back to `sending`: its contracts may be sold by now, and the database does not check that change.
+To retry, clear the claim and set `next_attempt_at`. The Caller's own Trim or Sell sets the row of a buy it overtook to `cancelled`. A "Close or trim" update does not. Never retry a sale by changing `execution_failed` back to `sending`: its contracts may be sold by now, and the database does not check that change.
 
 A broker order belongs to one row. If saving an answer fails on `trades_account_broker_order_uidx`, another row has that order: leave this one `sending`, and set `needs_review_at`.
 
@@ -244,7 +245,16 @@ Following decides who **buys**. Who **sells** depends on who holds something bou
 
 "Nothing" means no `trades` row. An average is never copied. Own exits and Max Loss keep running after an unfollow, and with trading off.
 
-A Caller's sell also cancels a buy of theirs that is waiting or not filled, whatever the exit choice. So does an unfollow, and turning trading off. A waiting buy ended that way becomes `rejected`, with `unfollowed`, `caller_exited` or `trading_off` as its `code`; `rejected` without one means the user declined it.
+The Caller's own Trim or Sell also cancels a buy of theirs that is waiting or not filled, whatever the exit choice. **An automatic "Close or trim" update cancels no buy:** it trims only what has filled, and the rest of the buy keeps working. If it says "fully out", it is a Sell. A buy is also cancelled by an unfollow and by turning trading off. A waiting buy ended that way becomes `rejected`, with `unfollowed`, `caller_exited` or `trading_off` as its `code`; `rejected` without one means the user declined it.
+
+**Before a cancel of a buy is sent, save why** as `cancelledFor` in the buy's `order_payload`:
+
+| Field | What it is |
+| --- | --- |
+| `reason` | An `exit_reason`, such as `max_loss` or `manual`, or `caller_exited`, `unfollowed`, `trading_off` or `found_late` |
+| `purchaseId` | The purchase that is being closed. Empty if there is none |
+
+Keep the first reason, also when the cancel is tried again for another one, and keep it when later broker answers are saved, like [`foundLateAt`](#a-buy-that-seems-never-to-have-arrived). **Max Loss never waits to save it.** If the buy's row is locked or the database doesn't answer, it sends the cancel and saves the reason afterwards.
 
 For a buy, plan work for the accounts that follow the Caller. For a trim or sell, also for the accounts that hold or may hold something from them:
 
@@ -356,9 +366,9 @@ A copied exit, an own exit, an approved sale, a button and Max Loss can all want
 
 A buy follows steps 5 to 7 as well, and first locks its `accounts` row with `for share`, so that a settings copy at the same moment either sees the buy or finishes first. Max Loss never takes that lock. An approval saves by changing `pending_approval` to `sending`, and only the request that made that change sends the order.
 
-**Approving a Sell, `exit-rest` included, first cancels the purchases' own limit sales** that have not filled, and waits up to 10 seconds for them to end, like a Sell that is not late. Save their answers, then follow the steps above, so that the size is worked out after that. Otherwise those contracts count as taken, and the approval sells nothing. Approving a trim cancels nothing.
+**Approving a Sell, `exit-rest` included, first cancels what could block it:** the purchases' own limit sales that have not filled, and every working buy of ours in that contract, whichever Caller it copies. It waits up to 10 seconds for them to end, like a Sell that is not late. Save their answers, then follow the steps above, so that the size is worked out after that. Otherwise the contracts in those limit sales count as taken, and the approval sells nothing. Approving a trim cancels nothing.
 
-At commit the database refuses a sale whose quantity differs from its links (a `manual:` sale may be larger), or that takes more than a purchase has left. If the fill is unknown it compares with the quantity ordered. Nothing has been sent at that point. It judges new sales only: what the broker did afterwards can always be saved. A cancelled or refused sale counts only what it filled. A sale waiting for approval reserves nothing, and may have no order at all.
+At commit the database refuses a sale whose quantity differs from its links (a `manual:` sale may be larger), or that takes more than a purchase has left. **An unknown fill counts as nothing filled**, never as the quantity ordered. So read a working buy's fill from the broker first and save it in `filledQuantity`, also when it is 0. A Close button leaves out the link to a purchase whose fill the broker can't say; it is [linked once the fill is saved](#linking-sales-to-a-buy). Max Loss is not checked. Nothing has been sent at that point. It judges new sales only: what the broker did afterwards can always be saved. A cancelled or refused sale counts only what it filled. A sale waiting for approval reserves nothing, and may have no order at all.
 
 These rules need the default `read committed` isolation.
 
@@ -375,14 +385,22 @@ on conflict (account_id, caller_id, symbol, option) do update set trim_fraction 
 returning id, trim_fraction;
 ```
 
-2. Leave out purchases that were [not called before the trim](#selling). Take the percentage from the newest of the others that is still open, by its own rules. The share is that percentage of what is open in all of them, plus `trim_fraction`.
+2. Leave out purchases that were [not called before the trim](#selling). Take the percentage from the newest of the others that is still open or may still fill, by its own rules. The share is that percentage of what is open in all of them, plus `trim_fraction`. Only what has filled is open, and a null `open_quantity` counts as 0 here. Contracts that fill later count for the next trim.
 3. Sell the whole contracts in it, but never the last one. Take them from the oldest purchase first, with a link to each.
-4. Save what is left of the share as `trim_fraction`, or 0 when only one contract is left. A new position in the same contract starts at 0 by trigger.
-5. Save one `caller_trims` row, also when nothing was sold. Its key refuses a second trim by the same message.
+4. Save what is left of the share as `trim_fraction`, or 0 when only one contract is left. With nothing open, leave it as it is. A new position in the same contract starts at 0 by trigger.
+5. Save one `caller_trims` row, also when nothing was sold. Its key refuses a second trim by the same message. `held_before` is what was open in step 2, such as 4 for "25% of the 4 filled so far". It also tells why a trim sold nothing: 0 means nothing was held, 1 that only the last contract was left, and more that the share was below one contract.
 
 10 contracts at 25% sell 2, 2, 2, 1, 0, 1 and 1.
 
-**When the sale has to wait for approval**, the `caller_trims` row has no numbers yet and `trim_fraction` stays as it is. A position has at most one such sale. A newer trim that can sell at once leaves it alone. One that also has to wait replaces it, in one transaction: the old row becomes `rejected` with code `replaced`, and its `caller_trims` rows get the new `sale_id`. Approving works every one of them out again, in order, and never sells more than the user saw. Rejecting changes no number.
+**When the sale has to wait for approval**, the `caller_trims` row has `held_before`, but no `quantity` or `fraction_kept` yet, and `trim_fraction` stays as it is. A position has at most one such sale. A newer trim that can sell at once leaves it alone. One that also has to wait replaces it, in one transaction: the old row becomes `rejected` with code `replaced`, and its `caller_trims` rows get the new `sale_id`. Approving works every one of them out again, in order, and never sells more than the user saw. Each takes its share from its `held_before` or from what is left by then, whichever is lower, and saves that number. So `held_before` never goes up, and contracts that filled after a trim are not sold for it. Rejecting changes no number.
+
+## Signing in
+
+The tables and names are the ones the trader has now, so its startup step for passwords finds `user_passwords` and changes nothing. Signing in, and setting the password of a user who exists, work on them unchanged. Creating a user and every signed-in route also need the trader to use this schema's `accounts` columns.
+
+- **Store hashes only:** scrypt for a password, SHA-256 for a session token. Never log either value or its hash.
+- **A new password is a new `user_passwords` row**, with the old one deleted in the same transaction. That signs the user out everywhere.
+- **Nothing a request sends creates a user.** An operator adds the email to `allowed_emails`, and setting the first password makes the user.
 
 ## Connecting a broker
 
@@ -452,7 +470,7 @@ delete from ingest_events e
 
 An event with a `sold_count` stays while the Caller's trade is open, and is deleted once that has closed. `raw` is always set on insert, and can be cleared after 90 days on every event that stays: what is still needed has its own column.
 
-Not included: sign-in (`sessions`, `allowed_emails`), recaps and the tracked-callout book.
+Not included: recaps and the tracked-callout book.
 
 ## Test
 

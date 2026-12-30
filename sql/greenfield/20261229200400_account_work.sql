@@ -9,7 +9,8 @@ create table public.account_work (
   ingest_event_id uuid not null references public.ingest_events (id) on delete cascade,
   account_id uuid not null references public.accounts (id) on delete cascade,
   -- 'waiting' covers claimed and retrying work. The other three are final:
-  -- 'cancelled' is a buy its Caller's exit overtook before it was sent, and
+  -- 'cancelled' is a buy that its Caller's own Trim or Sell overtook before it
+  -- was sent (a "Close or trim" update does not cancel one), and
   -- 'needs_review' could not be settled and the user must check.
   state text not null default 'waiting'
     check (state in ('waiting', 'done', 'cancelled', 'needs_review')),

@@ -25,6 +25,8 @@ create table public.trades (
   --   <exit>:<purchase id>:<trading day>:<number>, for each own exit. A
   --     target is named by its gain, target-50, so that each has its own key
   --   manual:<request id>, for a Close or Trim button
+  -- A further try of an exit-rest or manual sale, once the one before it has
+  -- ended, is a new row with the same key and ':2' at the end, then ':3'.
   -- 'max-loss' is read by sale_is_checked and its purchase id by
   -- max_loss_purchase, so that format must not change, and a key must never
   -- start with text that came from the browser.
@@ -49,6 +51,10 @@ create table public.trades (
   -- 'risky_blocked', 'risky_over_limit' and 'max_loss_required'. A waiting buy
   -- ended for the user says why: 'unfollowed', 'caller_exited' or 'trading_off'.
   -- 'replaced' is a waiting trim whose shares moved to a newer sale.
+  -- 'blocked_by_user_buy' is the latest try of a closing sale, Max Loss included,
+  -- that is blocked by a buy the user placed at the broker themselves. Once that
+  -- is over it becomes 'was_blocked_by_user_buy'. The sale can have been refused
+  -- or still be working, so neither says anything about what was sold.
   code text,
   reason text not null,
   ticker text,
@@ -57,7 +63,8 @@ create table public.trades (
   -- monitor. budgetUsd in it caps what an approval may spend. createdAt is when
   -- the broker created the order and firstFilledAt when it first filled, both
   -- only ever the broker's times. filledAt is when it last filled, also when it
-  -- filled only in part (README, "The times of an order").
+  -- filled only in part (README, "The times of an order"). cancelledFor, on a
+  -- buy, is why we cancelled it (README, "Who trades").
   order_payload jsonb,
   -- OUR id for the order, given to the broker when sending. Known before the
   -- order exists, so a send with no answer can be looked up. Max Loss supplies
@@ -206,6 +213,9 @@ create index trades_missed_sell_idx
 -- Approvals waiting, for Needs attention.
 create index trades_waiting_approval_idx
   on public.trades (account_id, "timestamp" desc) where kind = 'pending_approval';
+-- Closing sales that the user's own buy blocks, for Needs attention.
+create index trades_blocked_by_user_buy_idx
+  on public.trades (account_id, "timestamp" desc) where code = 'blocked_by_user_buy';
 -- Orders to look up at the broker after a crash or a timeout.
 create index trades_sending_idx
   on public.trades (account_id) where kind = 'sending';
@@ -254,7 +264,14 @@ create table public.caller_trims (
   position_id uuid not null,
   -- close_or_trim_pct as it was then, a percentage of what was left.
   share_pct numeric not null check (share_pct > 0 and share_pct <= 100),
-  -- Its part of the sale; 0 when it was too small or only one contract was left.
+  -- What the position held when this trim was worked out: open in all purchases
+  -- it reaches, less what the trims before it take. An unfilled rest does not
+  -- count, so 0 means nothing was held and 1 that only the last contract was
+  -- left. A waiting trim has it too, and it may only go down: worked out again,
+  -- the trim must not count contracts that filled after it.
+  held_before numeric not null check (held_before >= 0 and held_before < 'Infinity'),
+  -- Its part of the sale; 0 when it was too small, or when at most one contract
+  -- was held.
   -- Null while the sale waits for approval, which works it out again, and after
   -- the user rejected it.
   quantity numeric check (quantity >= 0 and quantity < 'Infinity'),
@@ -269,6 +286,7 @@ create table public.caller_trims (
   constraint caller_trims_position_account_fkey
     foreign key (position_id, account_id) references public.caller_positions (id, account_id) on delete cascade,
   constraint caller_trims_worked_out_together check ((quantity is null) = (fraction_kept is null)),
+  constraint caller_trims_within_held check (quantity <= held_before),
   constraint caller_trims_quantity_needs_sale
     check (sale_id is not null or coalesce(quantity = 0, false))
 );
@@ -684,8 +702,9 @@ create trigger exit_lots_check_link
 --   Covered: a sell is sized from its linked purchases, never the position. A
 --     Close or Trim button may sell more than that: contracts whose purchase we
 --     do not know. They are linked later, if that purchase is found.
---   Not oversold: live sells never take more from a purchase than it filled, or
---   than it ordered while the fill is unknown.
+--   Not oversold: live sells never take more from a purchase than it filled. An
+--   unknown fill counts as nothing filled, never as the quantity ordered: a
+--   buy can keep working while its first contracts are sold.
 -- They judge a sale when it is inserted, waits for approval or is approved.
 -- Later updates carry what the broker did, and refusing those would lose the
 -- record of a real sale.
@@ -747,7 +766,7 @@ begin
     -- The total must be read by a SECOND statement: one that locks and adds up
     -- together misses a sale that committed while it waited for the lock.
     perform 1 from public.trades where id = purchase_id for no key update;
-    select coalesce(public.purchase_filled(purchase), public.order_number(purchase.order_payload, 'quantity'), 0),
+    select coalesce(public.purchase_filled(purchase), 0),
            public.sold_from_purchase(purchase_id)
       into available, sold
       from public.trades purchase where purchase.id = purchase_id;
