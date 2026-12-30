@@ -37,6 +37,17 @@ describe('createAlpacaAdapter', () => {
     await expect(broker.getAccount()).rejects.toThrow(/no usable Alpaca keys/);
   });
 
+  it('refuses a paper account when the deployment keys are live, even for the same Alpaca id', async () => {
+    const shared = deploymentClient(false);
+    const adapter = createAlpacaAdapter({ deploymentClient: shared, credentialsFor: async () => null });
+    const { broker } = adapter.open({
+      ...fakeAlpacaPaperAccount('alpaca-owned', 'user-1'),
+      externalAccountId: deploymentAccountId,
+    });
+    await expect(broker.getAccount()).rejects.toThrow(/no usable Alpaca keys/);
+    expect(shared.getAccount).not.toHaveBeenCalled();
+  });
+
   it('uses deployment keys only when they match this account', async () => {
     const shared = deploymentClient(true);
     const adapter = createAlpacaAdapter({
