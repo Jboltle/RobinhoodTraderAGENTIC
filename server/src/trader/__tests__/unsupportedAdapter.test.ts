@@ -24,7 +24,9 @@ import { BTO_QQQ_PUT, envelopeFromFixture } from '../pipeline/__tests__/fixtures
 import { createMessageProcessor } from '../pipeline/index.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import type { AccountsResponse } from '../server.js';
-import { createFakeDb, fakeAccount, fakeAlpacaPaperAccount, fakeTokens, type FakeDb } from './fakeDb.js';
+import { BUYING,
+  callerIdOf,
+  createFakeDb, fakeAccount, fakeAlpacaPaperAccount, fakeTokens, type FakeDb } from './fakeDb.js';
 import {
   makeFakeBroker,
   makeFakeRegistry,
@@ -43,10 +45,11 @@ const UNSUPPORTED = fakeAlpacaPaperAccount('account-paper', OWNER);
 /** Tuesday 2026-09-08 10:30 ET: inside regular US hours, when Max Loss sweeps. */
 const REGULAR_HOURS = new Date('2026-09-08T14:30:00.000Z');
 
-/** Auto-executing and following everyone, with the calendar guards relaxed. */
+/** Auto-executing and following the entry's Caller, with the calendar guards relaxed. */
 const TRADING: TradeSettings = {
+  ...BUYING,
   executionMode: 'immediate',
-  followedCallerIds: null,
+  followedCallerIds: [callerIdOf('test-author')],
   regularHoursOnly: false,
   cooldownSeconds: 0,
 };

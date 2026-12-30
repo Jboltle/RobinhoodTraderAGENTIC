@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { ViewedAccountContext } from '../lib/accounts'
+import { setAccessTokenSource } from '../lib/api'
 import type {
   AccountSummary,
   AccountsResponse,
@@ -16,8 +17,6 @@ import type {
 import { Route } from './settings'
 
 const api = vi.hoisted(() => ({
-  TRADER_URL: '',
-  authHeadersFor: (accountId: string) => ({ 'x-viewed-account': accountId }),
   fetchAccounts: vi.fn<() => Promise<AccountsResponse>>(),
   fetchBrokerStatus: vi.fn<() => Promise<BrokerStatus>>(),
   fetchSettings: vi.fn<() => Promise<TradeSettings>>(),
@@ -27,7 +26,10 @@ const api = vi.hoisted(() => ({
   submitBrokerRedirect: vi.fn(),
   disconnectBroker: vi.fn(),
 }))
-vi.mock('../lib/api', () => api)
+vi.mock('../lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/api')>()),
+  ...api,
+}))
 // Reached through AccountMenu (the page borrows its AccountBadge); it reads
 // the stored session as it loads.
 vi.mock('../lib/auth', () => ({
@@ -37,13 +39,8 @@ vi.mock('../lib/auth', () => ({
 
 const SETTINGS: TradeSettings = {
   executionMode: 'approval',
-  equitySmallPct: 1,
-  equityMediumPct: 2,
-  equityFullPct: 3,
-  optionsSmallPct: 1,
-  optionsMediumPct: 2,
-  optionsFullPct: 3,
-  optionsLottoPct: 1,
+  tradingEnabled: false,
+  entryPct: 2,
   maxSingleContractPct: 5,
   maxTradesPerDay: 5,
   cooldownSeconds: 0,
@@ -51,15 +48,18 @@ const SETTINGS: TradeSettings = {
   blockedTickers: [],
   minConfidence: 0.5,
   regularHoursOnly: true,
-  allowLottoTrades: false,
+  allowRiskyTrades: false,
+  riskyMaxPct: null,
+  riskyMaxUsd: null,
   buyUnpricedCallouts: false,
   slippagePct: 5,
-  followedCallerIds: null,
+  followedCallerIds: [],
   maxLossPct: null,
   maxLossUsd: null,
   maxDailyLossPct: null,
   maxDailyLossUsd: null,
   exitMode: 'caller',
+  closeOrTrimPct: 50,
   trimLevels: [],
 }
 
@@ -141,6 +141,7 @@ async function renderSettings(viewing: Viewing, status: BrokerStatus = noCredent
 beforeEach(() => {
   vi.clearAllMocks()
   api.fetchSettings.mockResolvedValue(SETTINGS)
+  setAccessTokenSource(() => 'a-session')
   api.connectBroker.mockResolvedValue({ connected: false, authUrl: null })
   const proto = HTMLDialogElement.prototype
   proto.showModal = function showModal() {
@@ -196,7 +197,7 @@ test('a disconnected Alpaca account offers the choice', async () => {
 
 test('the default trim targets can be saved, and so can any whole percentage', async () => {
   const trimLevels = [25, 50, 75, 100].map((gainPct) => ({ gainPct, portionPct: 25 }))
-  api.fetchSettings.mockResolvedValue({ ...SETTINGS, trimLevels })
+  api.fetchSettings.mockResolvedValue({ ...SETTINGS, exitMode: 'ladder', trimLevels })
   const utils = await renderSettings({ canConnectAlpacaPaper: false })
   const form = utils.getByRole('button', { name: 'Save settings' }).closest('form')!
   const gain = utils.getByLabelText('Target 1 gain (%)') as HTMLInputElement
@@ -221,8 +222,9 @@ test('a connected Alpaca account reads Connected and can disconnect', async () =
   expect(utils.controls()).toEqual(['Disconnect'])
 })
 
-const caller = (authorId: string, displayName: string): Caller => ({
-  authorId,
+const caller = (id: string, displayName: string): Caller => ({
+  id,
+  authorId: `author-of-${id}`,
   displayName,
   avatarUrl: null,
   lastSeenAt: '2026-12-29T15:00:00.000Z',
@@ -275,4 +277,96 @@ test('callouts with no stated price are skipped until turned on, and slippage sa
 
   await utils.findByText('Saved.')
   expect(sentBody()).toMatchObject({ buyUnpricedCallouts: true, slippagePct: 2.5 })
+})
+
+test('without an entry amount the page says nothing is bought; with one, what it comes to', async () => {
+  const sentBody = stubSave()
+  api.fetchSettings.mockResolvedValue({ ...SETTINGS, entryPct: null })
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  const amount = utils.getByLabelText('Use this much of your buying power per trade (%)') as HTMLInputElement
+  expect(amount).toMatchObject({ value: '', placeholder: 'not set yet' })
+  expect(utils.getByText('Buys nothing until you set an entry amount.')).toBeTruthy()
+  expect(utils.getByText('Next: set an entry amount.')).toBeTruthy()
+
+  fireEvent.change(amount, { target: { value: '2' } })
+  expect(
+    await utils.findByText('2% of $500 is $10 per trade. If one contract costs more than that, 1 is bought, up to $25.'),
+  ).toBeTruthy()
+  fireEvent.click(utils.getByRole('button', { name: 'Save settings' }))
+  await utils.findByText('Saved.')
+  expect(sentBody()).toMatchObject({ entryPct: 2 })
+})
+
+test('an amount that is emptied is saved as not set, and the trading switch is never part of a save', async () => {
+  const sentBody = stubSave()
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  fireEvent.change(utils.getByLabelText('Use this much of your buying power per trade (%)'), { target: { value: '' } })
+  fireEvent.change(utils.getByLabelText("Each trim sells this much of what's left (%)"), { target: { value: '' } })
+  fireEvent.click(utils.getByRole('button', { name: 'Save settings' }))
+  await utils.findByText('Saved.')
+  expect(sentBody()).toMatchObject({ entryPct: null, closeOrTrimPct: null })
+  expect(sentBody()).not.toHaveProperty('tradingEnabled')
+})
+
+test('the trading switch works at once and leaves what was typed in the form', async () => {
+  const save = vi.fn(async (_url: string, _init: RequestInit) =>
+    Response.json({ settings: { ...SETTINGS, tradingEnabled: true } }),
+  )
+  vi.stubGlobal('fetch', save)
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  fireEvent.change(utils.getByLabelText('Max trades per day'), { target: { value: '3' } })
+  const tradingSwitch = utils.getByRole('switch', { name: 'Trading' })
+  expect(tradingSwitch.getAttribute('aria-checked')).toBe('false')
+
+  fireEvent.click(tradingSwitch)
+  await waitFor(() => expect(tradingSwitch.getAttribute('aria-checked')).toBe('true'))
+  const [url, init] = save.mock.calls[0]!
+  expect(url).toMatch(/\/api\/settings\/trading$/)
+  expect(JSON.parse(init.body as string)).toEqual({ enabled: true })
+  expect((utils.getByLabelText('Max trades per day') as HTMLInputElement).value).toBe('3')
+})
+
+test('a refused switch stays off and says why in plain words', async () => {
+  const refusal = 'Set an entry amount before you turn trading on.'
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: refusal }, { status: 409 })))
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  const tradingSwitch = utils.getByRole('switch', { name: 'Trading' })
+  fireEvent.click(tradingSwitch)
+  expect((await utils.findByRole('alert')).textContent).toBe(refusal)
+  expect(tradingSwitch.getAttribute('aria-checked')).toBe('false')
+})
+
+test('a save the trader could not make says so and keeps what was typed', async () => {
+  const outage = 'The database did not answer. Try again in a moment.'
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: outage }, { status: 503 })))
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  const cap = utils.getByLabelText('Max trades per day') as HTMLInputElement
+  fireEvent.change(cap, { target: { value: '3' } })
+  fireEvent.click(utils.getByRole('button', { name: 'Save settings' }))
+  expect(await utils.findByText(new RegExp(outage))).toBeTruthy()
+  expect(utils.queryByText('Saved.')).toBeNull()
+  expect(cap.value).toBe('3')
+})
+
+test('risky limits show once risky callouts are allowed, and are saved', async () => {
+  const sentBody = stubSave()
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  const limitLabel = 'Most one risky trade may cost ($)'
+  expect(utils.queryByLabelText(limitLabel)).toBeNull()
+  fireEvent.change(utils.getByLabelText('When a callout is risky'), { target: { value: 'true' } })
+  fireEvent.change(utils.getByLabelText(limitLabel), { target: { value: '50' } })
+  fireEvent.click(utils.getByRole('button', { name: 'Save settings' }))
+  await utils.findByText('Saved.')
+  expect(sentBody()).toMatchObject({ allowRiskyTrades: true, riskyMaxPct: null, riskyMaxUsd: 50 })
+})
+
+test.each([
+  ['caller', { trim: true, targets: false }],
+  ['ladder', { trim: false, targets: true }],
+  ['both', { trim: true, targets: true }],
+] as const)('exits set to %s ask only for what they use', async (exitMode, shown) => {
+  api.fetchSettings.mockResolvedValue({ ...SETTINGS, exitMode, trimLevels: [{ gainPct: 25, portionPct: 25 }] })
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  expect(utils.queryByLabelText("Each trim sells this much of what's left (%)") !== null).toBe(shown.trim)
+  expect(utils.queryByLabelText('Target 1 gain (%)') !== null).toBe(shown.targets)
 })

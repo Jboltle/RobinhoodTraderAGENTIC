@@ -1,6 +1,7 @@
 /**
- * Drizzle table definitions mirroring supabase/migrations/, which owns the
- * schema — drizzle-kit never generates migrations here (`drizzle-kit pull`
+ * Drizzle table definitions mirroring sql/greenfield/, which owns the schema,
+ * except for the Discord tables (messages, recaps, tracked_callouts,
+ * recap_insights), which only supabase/migrations/ has — drizzle-kit never generates migrations here (`drizzle-kit pull`
  * exists only to verify this file against a live database).
  *
  * camelCase properties map to the snake_case columns, so query results are
@@ -19,6 +20,7 @@ import {
   jsonb,
   numeric,
   pgTable,
+  primaryKey,
   smallint,
   text,
   timestamp,
@@ -79,13 +81,10 @@ export const accounts = pgTable('accounts', {
   /** Shape depends on `adapter`; validated on read (toAccount in db.ts). */
   adapterData: jsonb('adapter_data').$type<Record<string, unknown>>().notNull().default({}),
   executionMode: text('execution_mode').$type<ExecutionMode>().notNull().default('approval'),
-  equitySmallPct: numericAsNumber('equity_small_pct').notNull().default(1.25),
-  equityMediumPct: numericAsNumber('equity_medium_pct').notNull().default(2.5),
-  equityFullPct: numericAsNumber('equity_full_pct').notNull().default(5),
-  optionsSmallPct: numericAsNumber('options_small_pct').notNull().default(0.5),
-  optionsMediumPct: numericAsNumber('options_medium_pct').notNull().default(1),
-  optionsFullPct: numericAsNumber('options_full_pct').notNull().default(2),
-  optionsLottoPct: numericAsNumber('options_lotto_pct').notNull().default(0.25),
+  /** Whether this account may buy. */
+  tradingEnabled: boolean('trading_enabled').notNull().default(false),
+  /** Null = not chosen yet: nothing is bought until it is. */
+  entryPct: numericAsNumber('entry_pct'),
   maxSingleContractPct: numericAsNumber('max_single_contract_pct').notNull().default(5),
   maxTradesPerDay: integer('max_trades_per_day').notNull().default(10),
   cooldownSeconds: numericAsNumber('cooldown_seconds').notNull().default(300),
@@ -93,16 +92,20 @@ export const accounts = pgTable('accounts', {
   blockedTickers: text('blocked_tickers').array().notNull().default([]),
   minConfidence: numericAsNumber('min_confidence').notNull().default(0.7),
   regularHoursOnly: boolean('regular_hours_only').notNull().default(true),
-  allowLottoTrades: boolean('allow_lotto_trades').notNull().default(false),
+  allowRiskyTrades: boolean('allow_risky_trades').notNull().default(false),
+  riskyMaxPct: numericAsNumber('risky_max_pct'),
+  riskyMaxUsd: numericAsNumber('risky_max_usd'),
   buyUnpricedCallouts: boolean('buy_unpriced_callouts').notNull().default(false),
   slippagePct: numericAsNumber('slippage_pct').notNull().default(5),
-  /** Null = legacy "follow everyone"; [] = follow no one (the default). */
-  followedCallerIds: text('followed_caller_ids').array().default([]),
+  /** `callers.id` values; [] = nobody. */
+  followedCallerIds: uuid('followed_caller_ids').array().notNull().default([]),
   maxLossPct: numericAsNumber('max_loss_pct'),
   maxLossUsd: numericAsNumber('max_loss_usd'),
   maxDailyLossPct: numericAsNumber('max_daily_loss_pct'),
   maxDailyLossUsd: numericAsNumber('max_daily_loss_usd'),
   exitMode: text('exit_mode').$type<ResolvedTradeSettings['exitMode']>().notNull().default('caller'),
+  /** Null = not chosen yet, like entryPct. */
+  closeOrTrimPct: numericAsNumber('close_or_trim_pct'),
   trimLevels: jsonb('trim_levels').$type<ResolvedTradeSettings['trimLevels']>().notNull().default([
     { gainPct: 25, portionPct: 25 },
     { gainPct: 50, portionPct: 25 },
@@ -122,7 +125,12 @@ export const trades = pgTable('trades', {
   accountId: uuid('account_id')
     .notNull()
     .references(() => accounts.id),
-  messageId: text('message_id').notNull(),
+  /**
+   * What the row is about: the Discord message id, or a Max Loss or own-target
+   * key. The column is empty only on a trade that came from an ingest event,
+   * and nothing in the trader writes those yet.
+   */
+  messageId: text('system_key').notNull(),
   kind: text('kind').$type<Decision['kind']>().notNull(),
   code: text('code').$type<Decision['code']>(),
   reason: text('reason').notNull(),
@@ -132,6 +140,22 @@ export const trades = pgTable('trades', {
   approvedAt: isoTimestamp('approved_at'),
   timestamp: isoTimestamp('timestamp').notNull().defaultNow(),
 });
+
+/** The purchases a sale takes its contracts from. */
+export const exitLots = pgTable(
+  'exit_lots',
+  {
+    exitTradeId: uuid('exit_trade_id')
+      .notNull()
+      .references(() => trades.id, { onDelete: 'cascade' }),
+    entryTradeId: uuid('entry_trade_id')
+      .notNull()
+      .references(() => trades.id, { onDelete: 'cascade' }),
+    quantity: numericAsNumber('quantity').notNull(),
+    gainPcts: numeric('gain_pcts').array(),
+  },
+  (table) => [primaryKey({ columns: [table.exitTradeId, table.entryTradeId] })]
+);
 
 /** A user's password hash. Replacing it writes a new id, which ends the old one's sessions. */
 export const userPasswords = pgTable('user_passwords', {
@@ -192,13 +216,25 @@ export const messages = pgTable('messages', {
   claimedBy: text('claimed_by'),
 });
 
-/** The Caller roster: one row per Discord author, upserted on ingest. */
-export const callers = pgTable('callers', {
-  authorId: text('author_id').primaryKey(),
-  displayName: text('display_name').notNull(),
-  avatarUrl: text('avatar_url'),
-  lastSeenAt: isoTimestamp('last_seen_at').notNull(),
-});
+const callerTable = (name: string) =>
+  pgTable(name, {
+    /** What accounts store in followed_caller_ids. */
+    id: uuid('id').primaryKey().defaultRandom(),
+    /** Null for a Caller known only from RelayDesk. */
+    discordAuthorId: text('discord_author_id'),
+    displayName: text('display_name').notNull(),
+    avatarUrl: text('avatar_url'),
+    lastSeenAt: isoTimestamp('last_seen_at').notNull(),
+  });
+
+/** The Caller roster: one row per person whose callouts can be followed. */
+export const callers = callerTable('callers');
+
+/**
+ * The same roster where it was renamed by hand, with a Discord-shaped `callers`
+ * put in its place. Read when it exists (callerRoster in db.ts).
+ */
+export const renamedCallers = callerTable('relaydesk_callers');
 
 /** Raw daily-recap posts + cached parse (raw-first: content re-parses freely). */
 export const recaps = pgTable('recaps', {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { BrokerAuthRefusedError, BrokerUnavailableError } from '../../broker/errors.js';
+import { BrokerAuthRefusedError, BrokerBusyError, BrokerUnavailableError } from '../../broker/errors.js';
 import { AlpacaBroker } from '../broker.js';
 import { AlpacaHttpError, type AlpacaAccount, type AlpacaHttpClient } from '../client.js';
 
@@ -57,6 +57,13 @@ describe('AlpacaBroker login failures', () => {
 
   it('reads a 401 as the key being refused', async () => {
     await expect(failingWith(401).getAccount()).rejects.toBeInstanceOf(BrokerAuthRefusedError);
+  });
+
+  it('reads a 429 as the broker being busy, not as a refused login', async () => {
+    const err = await failingWith(429).getAccount().catch((error: unknown) => error);
+    expect(err).toBeInstanceOf(BrokerBusyError);
+    expect(err).not.toBeInstanceOf(BrokerUnavailableError);
+    expect((err as Error).message).toBe('the broker is busy');
   });
 
   it('does not read a 403 as a refused login: Alpaca also answers it for buying power', async () => {

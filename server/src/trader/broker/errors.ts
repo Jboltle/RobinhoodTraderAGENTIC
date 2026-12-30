@@ -8,6 +8,19 @@ export class BrokerUnavailableError extends Error {
 }
 
 /**
+ * The broker asked for a pause (HTTP 429). The read is tried again.
+ * Distinct from a refused login: the account stays connected, and the
+ * message must not name a different broker.
+ */
+export class BrokerBusyError extends Error {
+  override readonly name = 'BrokerBusyError';
+
+  constructor() {
+    super('the broker is busy');
+  }
+}
+
+/**
  * The broker refused the account's login: only the user reconnecting fixes
  * it, so the registry marks the account needing reconnect and it stops
  * trading. Any adapter raises it for a definite refusal, never for a timeout
@@ -15,6 +28,20 @@ export class BrokerUnavailableError extends Error {
  */
 export class BrokerAuthRefusedError extends BrokerUnavailableError {
   override readonly name = 'BrokerAuthRefusedError';
+}
+
+/** The broker did not answer a call in time. It may still act on it. */
+export class BrokerTimeoutError extends BrokerUnavailableError {
+  override readonly name = 'BrokerTimeoutError';
+}
+
+/**
+ * An order was sent and nothing says whether the broker took it: the answer
+ * was lost, late or unreadable. Never read this as "no order": sending it
+ * again under another id could buy or sell twice.
+ */
+export class OrderUnconfirmedError extends Error {
+  override readonly name = 'OrderUnconfirmedError';
 }
 
 /**

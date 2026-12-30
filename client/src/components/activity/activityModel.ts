@@ -47,7 +47,10 @@ export const REASON_LABELS: Record<RejectionCode, string> = {
   parse_inconsistent: 'Unclear callout',
   ticker_blocked: 'Ticker blocked',
   ticker_not_allowed: 'Ticker not allowed',
-  lotto_blocked: 'Lottos off',
+  entry_size_required: 'No entry amount',
+  trading_off: 'Trading off',
+  risky_blocked: 'Risky',
+  risky_over_limit: 'Over your risky limit',
   no_stated_price: 'No price stated',
   ticker_invalid: 'Unknown ticker',
   no_quote: 'No quote',
@@ -135,11 +138,11 @@ export function buildActivity(
 export function isInScope(
   { callout, decision }: ActivityItem,
   scope: CallerSelection,
-  followedCallerIds: readonly string[] | null,
+  followedAuthors: readonly string[] | null,
 ): boolean {
   if (scope === 'all' || needsUser(decision)) return true
   const authorId = callout?.authorId ?? null
-  if (scope === 'following') return isShownToFollower(authorId, followedCallerIds)
+  if (scope === 'following') return isShownToFollower(authorId, followedAuthors)
   return authorId === scope.authorId
 }
 

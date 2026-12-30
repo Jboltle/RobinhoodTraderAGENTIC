@@ -41,6 +41,7 @@ vi.mock('../../shared/config.js', async (importOriginal) => {
 });
 
 const MIGRATION = '20261229220000_password_sign_in';
+const HOUR_MS = 60 * 60 * 1000;
 const PASSWORD = 'correct horse battery';
 const REGULAR_HOURS = new Date('2026-09-08T14:30:00.000Z');
 
@@ -66,11 +67,17 @@ describe('a database that is not answering when the trader boots', () => {
     await expect(booted).resolves.toBeUndefined();
   });
 
-  it('stops the boot in the end, so a deploy that cannot apply the change never goes live', async () => {
+  it('is waited for as long as it takes, since every exit costs one of the restarts the platform allows', async () => {
     const unsafe = vi.fn().mockRejectedValue(new Error('no permission'));
-    const booted = expect(applyStartupSchema({ unsafe } as unknown as postgres.Sql)).rejects.toThrow('no permission');
-    await vi.runAllTimersAsync();
-    await booted;
+    const settled = vi.fn();
+    void applyStartupSchema({ unsafe } as unknown as postgres.Sql).then(settled, settled);
+
+    await vi.advanceTimersByTimeAsync(HOUR_MS);
+    expect(settled).not.toHaveBeenCalled();
+
+    unsafe.mockResolvedValue([]);
+    await vi.advanceTimersByTimeAsync(HOUR_MS);
+    expect(settled).toHaveBeenCalledWith(undefined);
   });
 });
 

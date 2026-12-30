@@ -5,6 +5,7 @@ import {
   authHeaders,
   disconnectBroker,
   fetchAccounts,
+  fetchPortfolio,
   fetchSettings,
   rejectTrade,
   selectAccount,
@@ -104,7 +105,7 @@ test('saving settings on an ended session signs this browser out, like any other
   setUnauthorizedHandler(onUnauthorized)
 
   answers.push(Response.json({ error: 'invalid or expired token' }, { status: 401 }))
-  await expect(saveSettings({}, 'account-robinhood')).rejects.toThrow('401')
+  await expect(saveSettings({}, 'account-robinhood')).rejects.toThrow('invalid or expired token')
   expect(onUnauthorized).toHaveBeenCalledTimes(1)
   setUnauthorizedHandler(() => {})
 })
@@ -121,6 +122,49 @@ test('a refusal for naming no account is handled like one for a stale account', 
   )
   await expect(approveTrade('callout-1', 'account-robinhood')).rejects.toThrow('Reload it')
   expect(onAccountChanged).toHaveBeenCalledTimes(1)
+})
+
+test('a busy portfolio read is tried again, and the later success is the one kept', async () => {
+  vi.useFakeTimers()
+  try {
+    answers.push(
+      Response.json({ error: 'the broker is busy' }, { status: 429 }),
+      Response.json({ portfolioValueUsd: 20, buyingPowerUsd: 5, openPositions: 0 }),
+    )
+    const pending = fetchPortfolio()
+    const succeeded = expect(pending).resolves.toEqual({
+      portfolioValueUsd: 20,
+      buyingPowerUsd: 5,
+      openPositions: 0,
+    })
+    await vi.advanceTimersByTimeAsync(1_000)
+    await succeeded
+    expect(vi.mocked(fetch).mock.calls).toHaveLength(2)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('a broker that stays busy is reported after a few tries', async () => {
+  vi.useFakeTimers()
+  try {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      answers.push(Response.json({ error: 'the broker is busy' }, { status: 429 }))
+    }
+    const pending = fetchPortfolio()
+    const failed = expect(pending).rejects.toThrow('the broker is busy')
+    await vi.advanceTimersByTimeAsync(7_000)
+    await failed
+    expect(vi.mocked(fetch).mock.calls).toHaveLength(4)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('a Robinhood outage is not retried as a busy broker', async () => {
+  answers.push(Response.json({ error: 'robinhood unavailable' }, { status: 503 }))
+  await expect(fetchPortfolio()).rejects.toThrow('robinhood unavailable')
+  expect(vi.mocked(fetch).mock.calls).toHaveLength(1)
 })
 
 test('only a refusal for a stale account reports that the account changed', async () => {

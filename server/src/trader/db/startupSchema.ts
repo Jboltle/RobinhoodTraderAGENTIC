@@ -16,34 +16,22 @@ import { createLogger } from '../../shared/logger.js';
 
 const log = createLogger('trader:schema');
 
-/** Inside the minute the supervisor (src/index.ts) gives the trader to answer /health. */
-const RETRY_FOR_MS = 45_000;
 const RETRY_DELAY_MS = 3_000;
 
-/** supabase/migrations/20261203191500_trading_expansion.sql, 20261204190000_daily_loss_limit.sql, 20261229210000_unpriced_callouts.sql */
-const STATEMENTS: readonly { readonly name: string; readonly sql: string }[] = [
-  {
-    name: '20261203191500_trading_expansion',
-    sql: `do $expand$
+/** Fails on a database without the RelayDesk tables, before anything is changed in it. */
+const REQUIRE_RELAYDESK_ACCOUNTS = `do $check$
 begin
-  set local lock_timeout = '5s';
-  lock table public.accounts in access exclusive mode;
-
-  alter table public.accounts
-    add column if not exists expansion text not null default 'options';
-
-  alter table public.accounts drop constraint if exists accounts_expansion_check;
-  alter table public.accounts
-    add constraint accounts_expansion_check
-    check (expansion in ('options', 'futures'));
-
-  alter table public.accounts drop constraint if exists accounts_adapter_check;
-  alter table public.accounts
-    add constraint accounts_adapter_check
-    check (adapter in ('robinhood', 'snaptrade', 'alpaca'));
+  if not exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'accounts' and column_name = 'entry_pct'
+  ) then
+    raise exception 'this database does not have the RelayDesk tables (accounts.entry_pct is missing): set it up from sql/greenfield';
+  end if;
 end
-$expand$`,
-  },
+$check$`;
+
+/** supabase/migrations/20261204190000_daily_loss_limit.sql, 20261229210000_unpriced_callouts.sql */
+const STATEMENTS: readonly { readonly name: string; readonly sql: string }[] = [
   {
     name: '20261204190000_daily_loss_limit',
     sql: `alter table public.accounts
@@ -61,7 +49,7 @@ $expand$`,
   },
   {
     name: '20260924120000_message_claims',
-    sql: `alter table public.messages
+    sql: `alter table if exists public.messages
   add column if not exists claimed_at timestamptz,
   add column if not exists claimed_by text`,
   },
@@ -70,6 +58,36 @@ $expand$`,
     sql: `alter table public.accounts
   add column if not exists credentials_key_version smallint
     check (credentials_key_version > 0)`,
+  },
+  {
+    name: '20261230021500_trades_account_message',
+    sql: `do $trades_message$
+begin
+  if to_regclass('public.trades') is null then
+    return;
+  end if;
+
+  alter table public.trades add column if not exists message_id text;
+
+  if to_regclass('public.trades_account_message_uidx') is not null then
+    return;
+  end if;
+
+  if not exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'trades' and column_name = 'account_id'
+  ) then
+    return;
+  end if;
+
+  begin
+    create unique index trades_account_message_uidx on public.trades (account_id, message_id);
+  exception
+    when others then
+      null;
+  end;
+end
+$trades_message$`,
   },
   {
     name: '20261229220000_password_sign_in',
@@ -100,18 +118,16 @@ $password$`,
 ];
 
 /**
- * Applies every statement, trying again for a while when one fails: a database
+ * Applies every statement, trying again until they all went through: a database
  * that is restarting or a lock held for a moment would otherwise end the
  * process, and enough quick exits in a row make the platform give up on it,
- * leaving Max Loss off. Throws once the time is up: boot must stop.
+ * leaving Max Loss off. Nothing is served or traded until it resolves.
  */
 export async function applyStartupSchema(client: postgres.Sql): Promise<void> {
-  const deadline = Date.now() + RETRY_FOR_MS;
   for (;;) {
     try {
       return await applyStatements(client);
     } catch (err) {
-      if (Date.now() >= deadline) throw err;
       log.warn('schema change failed, trying again', { error: (err as Error).message });
       await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
     }
@@ -119,6 +135,7 @@ export async function applyStartupSchema(client: postgres.Sql): Promise<void> {
 }
 
 async function applyStatements(client: postgres.Sql): Promise<void> {
+  await client.unsafe(REQUIRE_RELAYDESK_ACCOUNTS);
   for (const statement of STATEMENTS) {
     await client.unsafe(statement.sql);
     log.info('schema change applied', { name: statement.name });

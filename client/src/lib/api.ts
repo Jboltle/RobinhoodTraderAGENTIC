@@ -44,7 +44,7 @@ export function setUnauthorizedHandler(handler: () => void): void {
   onUnauthorized = handler
 }
 
-/** For the requests that do not go through `request` below: the stream and a settings save. */
+/** For the stream, which does not go through `request` below. */
 export function reportUnauthorized(): void {
   onUnauthorized()
 }
@@ -151,7 +151,10 @@ export type RejectionCode =
   | 'parse_inconsistent'
   | 'ticker_blocked'
   | 'ticker_not_allowed'
-  | 'lotto_blocked'
+  | 'entry_size_required'
+  | 'trading_off'
+  | 'risky_blocked'
+  | 'risky_over_limit'
   | 'no_stated_price'
   | 'ticker_invalid'
   | 'no_quote'
@@ -243,23 +246,20 @@ export interface PortfolioSummary {
 }
 
 /**
- * Settings saved via PUT /api/settings. Mirrors TradeSettingsSchema's input:
- * every field optional, and an absent field takes the schema default.
+ * Settings saved via PUT /api/settings. Mirrors SettingsSaveSchema: an absent
+ * field takes the schema default, except whom the account follows and the two
+ * amounts without a default, which stay as saved. The trading switch is not
+ * part of a save (setTradingEnabled).
  */
-export type TradeSettingsInput = Partial<TradeSettings>
+export type TradeSettingsInput = Partial<Omit<TradeSettings, 'tradingEnabled'>>
 
 /** Resolved settings from GET /api/settings: every field populated. */
 export interface TradeSettings {
   executionMode: 'immediate' | 'approval'
-  /** Each sizing value is a plain % of buying power; `full` is also the ceiling. */
-  equitySmallPct: number
-  equityMediumPct: number
-  equityFullPct: number
-  optionsSmallPct: number
-  optionsMediumPct: number
-  optionsFullPct: number
-  /** What a lotto entry deploys; outranks the message's size word, clamped to optionsFullPct. */
-  optionsLottoPct: number
+  /** Whether this account may buy. Off never stops a sale. */
+  tradingEnabled: boolean
+  /** What one trade may use, in % of buying power. null = not set yet: nothing is bought. */
+  entryPct: number | null
   maxSingleContractPct: number
   maxTradesPerDay: number
   cooldownSeconds: number
@@ -267,14 +267,17 @@ export interface TradeSettings {
   blockedTickers: string[]
   minConfidence: number
   regularHoursOnly: boolean
-  /** Take entries the Caller labels a lotto. Off = skipped as lotto_blocked. */
-  allowLottoTrades: boolean
+  /** Take risky callouts, up to the lower of the two limits below. Off = skipped as risky_blocked. */
+  allowRiskyTrades: boolean
+  /** In % of the account's total value. */
+  riskyMaxPct: number | null
+  riskyMaxUsd: number | null
   /** Buy callouts that state no price, at the live price. Off = skipped as no_stated_price. */
   buyUnpricedCallouts: boolean
   /** How far above the live price a buy with no stated price may go, in % (0-10). */
   slippagePct: number
-  /** null = follow every Caller including future ones; [] = follow no one. */
-  followedCallerIds: string[] | null
+  /** The `id` of every Caller this account copies; [] = no one. */
+  followedCallerIds: string[]
   /** Flatten that position at this % drop from entry. null = off. */
   maxLossPct: number | null
   /** Flatten that position at this dollar loss (options × 100). null = off. */
@@ -283,15 +286,20 @@ export interface TradeSettings {
   maxDailyLossPct: number | null
   /** Stop new entries once today's realized loss reaches this many dollars. null = off. */
   maxDailyLossUsd: number | null
-  /** caller copies the caller's trims; ladder sells trimLevels and ignores those trims. */
-  exitMode: 'caller' | 'ladder'
+  /** caller copies the Caller's trims; ladder sells trimLevels and ignores those trims; both does whichever comes first. */
+  exitMode: 'caller' | 'ladder' | 'both'
+  /** How much of what is left each copied trim sells, in %. null = not set yet. */
+  closeOrTrimPct: number | null
   /** Own-target rungs. Portion is a percent of the original lot. */
   trimLevels: { gainPct: number; portionPct: number }[]
 }
 
 /** One row from GET /api/callers: a Caller known to the roster. */
 export interface Caller {
-  authorId: string
+  /** What followedCallerIds holds. */
+  id: string
+  /** The Discord id their messages carry; null for a Caller known only from RelayDesk. */
+  authorId: string | null
   displayName: string
   avatarUrl: string | null
   lastSeenAt: string
@@ -477,7 +485,6 @@ export interface AccountSummary {
   connected: boolean
   needsReconnect: boolean
   executionMode: TradeSettings['executionMode']
-  /** An account that follows every Caller counts the whole roster. */
   followedCallerCount: number
 }
 
@@ -556,8 +563,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 /** `accountId`: the account the request acts on, when it acts on one (authHeadersFor). */
 const postJson = <T>(path: string, body: unknown, accountId?: string): Promise<T> =>
+  sendJson('POST', path, body, accountId)
+
+const sendJson = <T>(method: 'POST' | 'PUT', path: string, body: unknown, accountId?: string): Promise<T> =>
   request<T>(path, {
-    method: 'POST',
+    method,
     headers: {
       'content-type': 'application/json',
       ...(accountId !== undefined && authHeadersFor(accountId)),
@@ -576,14 +586,49 @@ export const fetchPerformance = (): Promise<PerformanceRow[]> =>
 export const fetchSettings = (): Promise<TradeSettings> =>
   request<{ settings: TradeSettings }>('/api/settings').then((r) => r.settings)
 
+/** Save every rule on the form. `accountId`: the account the form was loaded for. */
+export const putSettings = (settings: TradeSettingsInput, accountId: string): Promise<TradeSettings> =>
+  sendJson<{ settings: TradeSettings }>('PUT', '/api/settings', settings, accountId).then((r) => r.settings)
+
+/** Save only whom the account follows; the server leaves every other setting alone. */
+export const putFollowing = (followedCallerIds: string[], accountId: string): Promise<TradeSettings> =>
+  sendJson<{ settings: TradeSettings }>('PUT', '/api/settings/following', { followedCallerIds }, accountId).then(
+    (r) => r.settings,
+  )
+
+/** Turn buying on or off for one account, at once. Sales never depend on it. */
+export const setTradingEnabled = (enabled: boolean, accountId: string): Promise<TradeSettings> =>
+  postJson<{ settings: TradeSettings }>('/api/settings/trading', { enabled }, accountId).then((r) => r.settings)
+
 export const fetchCallouts = (): Promise<CalloutItem[]> =>
   request<{ callouts: CalloutItem[] }>('/api/callouts').then((r) => r.callouts)
 
 export const fetchCallers = (): Promise<Caller[]> =>
   request<{ callers: Caller[] }>('/api/callers').then((r) => r.callers)
 
-export const fetchPortfolio = (): Promise<PortfolioSummary> =>
-  request<PortfolioSummary>('/api/portfolio')
+/** Matches BrokerBusyError. A pause, retried below; any other failure is not. */
+const BROKER_BUSY_ERROR = 'the broker is busy'
+const BROKER_BUSY_ATTEMPTS = 4
+const BROKER_BUSY_WAIT_MS = 1_000
+
+const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * A 429 is retried here, with a short backoff, so the My trades notice does
+ * not stay up after the broker accepts the next read. The regular poll still
+ * runs if every attempt is busy.
+ */
+export const fetchPortfolio = async (): Promise<PortfolioSummary> => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await request<PortfolioSummary>('/api/portfolio')
+    } catch (err) {
+      const busy = err instanceof ApiError && err.message === BROKER_BUSY_ERROR
+      if (!busy || attempt >= BROKER_BUSY_ATTEMPTS) throw err
+      await wait(BROKER_BUSY_WAIT_MS * 2 ** (attempt - 1))
+    }
+  }
+}
 
 export const fetchBrokerStatus = (): Promise<BrokerStatus> =>
   request<BrokerStatus>('/api/broker/status')
@@ -640,7 +685,7 @@ export const disconnectBroker = (accountId: string): Promise<void> =>
 export const submitBrokerRedirect = (redirectUrl: string): Promise<void> =>
   postJson<{ ok: true }>('/api/broker/callback', { redirectUrl }).then(() => undefined)
 
-/** Attach this user's Alpaca paper account row (copies settings from the viewed account). */
+/** Attach this user's Alpaca paper account row. It starts from the defaults: no setting is copied. */
 export const fetchAlpacaPaper = (accountId: string): Promise<AlpacaAccountSummary> =>
   postJson<{ account: AlpacaAccountSummary }>('/api/alpaca/paper', {}, accountId).then((r) => r.account)
 

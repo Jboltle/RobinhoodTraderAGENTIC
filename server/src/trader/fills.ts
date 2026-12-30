@@ -111,14 +111,16 @@ export async function sweepFills(deps: FillMonitorDeps, since?: Date): Promise<S
     byAccount.set(row.accountId, list);
   }
 
-  let updated = 0;
-  for (const [accountId, accountRows] of byAccount) {
-    try {
-      updated += await syncAccount(connected.get(accountId)!, accountRows, deps, now);
-    } catch (err: unknown) {
-      log.warn('fill sync failed for account', { accountId, error: err instanceof Error ? err.message : String(err) });
-    }
-  }
+  // At the same time: one broker that does not answer must not make the others wait.
+  const synced = await Promise.all(
+    [...byAccount].map(([accountId, accountRows]) =>
+      syncAccount(connected.get(accountId)!, accountRows, deps, now).catch((err: unknown) => {
+        log.warn('fill sync failed for account', { accountId, error: err instanceof Error ? err.message : String(err) });
+        return 0;
+      })
+    )
+  );
+  const updated = synced.reduce((sum, count) => sum + count, 0);
   if (brokerStops.enabled && deps.executionMode !== undefined) {
     for (const account of await unheldAccounts(deps.db, deps.brokers, deps.executionMode)) {
       try {

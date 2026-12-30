@@ -5,6 +5,8 @@
  * Entry-time risk is unchanged. This loop is independent of the dashboard —
  * SSE performance polling only runs while a client is connected.
  */
+import { randomUUID } from 'node:crypto';
+
 import { createLogger, errorFields } from '../shared/logger.js';
 import {
   optionLabel,
@@ -19,7 +21,7 @@ import type { TraderEvents } from './events.js';
 import { allocateFifo, liveLots, sameOption, type OpenOptionLot } from './lots.js';
 import { submitOrder } from './pipeline/execute.js';
 import { isRegularUsTradingHours } from './pipeline/riskFilter.js';
-import { BrokerUnavailableError, BrokerWritesDisabledError } from './broker/errors.js';
+import { BrokerUnavailableError, BrokerWritesDisabledError, OrderUnconfirmedError } from './broker/errors.js';
 import { instrumentKey, instrumentOf } from './broker/instrument.js';
 import { markFor, type QuoteSource } from './broker/quotes.js';
 import { supportedAccounts, type McpRegistry } from './broker/registry.js';
@@ -29,7 +31,9 @@ import type {
   BrokerOrder,
   BrokerPosition,
   OptionInstrument,
+  PlacedOrder,
 } from './broker/types.js';
+import { saveSentOrder } from './sentOrders.js';
 
 const log = createLogger('trader:max-loss');
 
@@ -128,8 +132,9 @@ export interface MaxLossDeps {
 export function startMaxLossMonitor(deps: MaxLossDeps): () => void {
   const flattening = new Map<string, number>();
   const entries = new Map<string, EntryHistory>();
+  const memory = emptyMemory();
   const tick = (): void => {
-    void sweepMaxLoss(deps, flattening, entries).catch((err: unknown) =>
+    void sweepMaxLoss(deps, flattening, entries, memory).catch((err: unknown) =>
       log.error('max-loss sweep failed', errorFields(err))
     );
   };
@@ -140,26 +145,46 @@ export function startMaxLossMonitor(deps: MaxLossDeps): () => void {
   return () => clearInterval(timer);
 }
 
+/** A close the broker never confirmed, under the id it was sent with. */
+interface UnconfirmedClose {
+  readonly clientOrderId: string;
+  readonly sentAtMs: number;
+}
+
+/** What the sweeps of one monitor remember besides the in-flight closes. */
+interface SweepMemory {
+  readonly unconfirmed: Map<string, UnconfirmedClose>;
+  /** Accounts whose last scan is still running or queued. */
+  readonly scanning: Set<string>;
+}
+
+const emptyMemory = (): SweepMemory => ({ unconfirmed: new Map(), scanning: new Set() });
+
 export async function sweepMaxLoss(
   deps: MaxLossDeps,
   flattening: Map<string, number>,
-  entries: Map<string, EntryHistory> = new Map()
+  entries: Map<string, EntryHistory> = new Map(),
+  memory: SweepMemory = emptyMemory()
 ): Promise<void> {
   const now = deps.now?.() ?? new Date();
   if (!isRegularUsTradingHours(now)) return;
 
   const accounts = await supportedAccounts(deps.db, deps.brokers);
   await Promise.all(
-    accounts.map((account) =>
-      deps
-        .enqueue(account.id, () => scanAccount(account, deps, flattening, now, entries))
+    accounts.map((account) => {
+      // A broker that does not answer would otherwise pile up a scan per sweep.
+      if (memory.scanning.has(account.id)) return null;
+      memory.scanning.add(account.id);
+      return deps
+        .enqueue(account.id, () => scanAccount(account, deps, flattening, now, entries, memory.unconfirmed))
         .catch((err: unknown) =>
           log.warn('max-loss account scan failed', {
             accountId: account.id,
             error: err instanceof Error ? err.message : String(err),
           })
         )
-    )
+        .finally(() => memory.scanning.delete(account.id));
+    })
   );
 }
 
@@ -168,7 +193,8 @@ async function scanAccount(
   deps: MaxLossDeps,
   flattening: Map<string, number>,
   now: Date,
-  entries: Map<string, EntryHistory>
+  entries: Map<string, EntryHistory>,
+  unconfirmed: Map<string, UnconfirmedClose>
 ): Promise<null> {
   const accountId = account.id;
   const settings = await deps.db.getSettings(accountId);
@@ -229,6 +255,7 @@ async function scanAccount(
       ownerUserId: account.userId,
       deps,
       flattening,
+      unconfirmed,
       now,
       broker,
       settings,
@@ -257,9 +284,9 @@ async function scanAccount(
   // the same contract re-entered later is protected again. Without this the
   // in-flight guard silently disables Max Loss for every re-entry until the
   // process restarts.
-  for (const inflight of flattening.keys()) {
-    if (inflight.startsWith(`${accountId}:`) && !openKeys.has(inflight)) {
-      flattening.delete(inflight);
+  for (const closes of [flattening, unconfirmed]) {
+    for (const inflight of closes.keys()) {
+      if (inflight.startsWith(`${accountId}:`) && !openKeys.has(inflight)) closes.delete(inflight);
     }
   }
 
@@ -315,6 +342,7 @@ interface ConsiderArgs {
   readonly ownerUserId: string;
   readonly deps: MaxLossDeps;
   readonly flattening: Map<string, number>;
+  readonly unconfirmed: Map<string, UnconfirmedClose>;
   readonly now: Date;
   readonly broker: Broker;
   readonly settings: { maxLossPct: number | null; maxLossUsd: number | null };
@@ -336,7 +364,7 @@ interface ConsiderArgs {
 }
 
 async function considerPosition(args: ConsiderArgs): Promise<void> {
-  const { accountId, flattening, key, quantity } = args;
+  const { accountId, flattening, unconfirmed, key, quantity } = args;
   const inflight = `${accountId}:${key}`;
 
   if (quantity <= 0) return;
@@ -391,7 +419,7 @@ async function considerPosition(args: ConsiderArgs): Promise<void> {
       status: null,
       ...(args.lots ? { lots: allocateFifo(args.lots, contracts) } : {}),
     };
-    const placed = await submitOrder(sized, args.broker);
+    const placed = await closeOnce(sized, args.broker, unconfirmed, inflight, args.now.getTime());
     // A dead submit-time status means nothing will fill: surface it as a
     // failure (no max_loss_exit row) so the next sweep retries the close.
     if (placed.status !== null && DEAD_ORDER_STATUSES.has(placed.status.toLowerCase())) {
@@ -412,7 +440,13 @@ async function considerPosition(args: ConsiderArgs): Promise<void> {
       action: 'sell',
       order,
     };
-    await args.deps.db.recordDecision(accountId, decision);
+    // From here on the close is with the broker. A failed save must not reach
+    // the catch below, which would free the position to be sold again.
+    await saveSentOrder(() => args.deps.db.recordDecision(accountId, decision), {
+      accountId,
+      messageId: decision.messageId,
+      orderId: placed.orderId,
+    });
     args.deps.events.emitDecision(accountId, decision);
     log.info('max-loss flattened', { accountId, key, orderId: placed.orderId });
   } catch (err) {
@@ -445,6 +479,34 @@ async function considerPosition(args: ConsiderArgs): Promise<void> {
         error: reportErr instanceof Error ? reportErr.message : String(reportErr),
       })
     );
+  }
+}
+
+/**
+ * Sells the position under an id of ours. A close whose answer was lost keeps
+ * its id: the next sweep first asks the broker for that order, and sends again
+ * only under the same id, which the broker takes once. So the position is
+ * neither sold twice nor left unprotected.
+ */
+async function closeOnce(
+  order: SubmittedOrder,
+  broker: Broker,
+  unconfirmed: Map<string, UnconfirmedClose>,
+  inflight: string,
+  nowMs: number
+): Promise<PlacedOrder> {
+  const earlier = unconfirmed.get(inflight);
+  // Past the retry window the earlier close is dead, and so may its id be.
+  const pending = earlier && nowMs - earlier.sentAtMs < FLATTEN_RETRY_MS ? earlier : null;
+  const close = pending ?? { clientOrderId: randomUUID(), sentAtMs: nowMs };
+  const arrived = pending ? await broker.findOrder(pending.clientOrderId) : null;
+  try {
+    const placed = arrived ?? (await submitOrder(order, broker, close.clientOrderId));
+    unconfirmed.delete(inflight);
+    return placed;
+  } catch (err) {
+    if (err instanceof OrderUnconfirmedError) unconfirmed.set(inflight, close);
+    throw err;
   }
 }
 

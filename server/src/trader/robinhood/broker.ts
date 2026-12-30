@@ -79,6 +79,13 @@ export class RobinhoodBroker implements Broker {
     return history === null ? null : history.orders.map(optionOrder);
   }
 
+  /** ponytail: option orders only, and only where Robinhood's rows carry our id; the MCP lists no stock orders. */
+  async findOrder(clientOrderId: string): Promise<PlacedOrder | null> {
+    const history = await this.tools.getOptionOrders();
+    const order = history?.orders.find((candidate) => candidate.clientOrderId === clientOrderId);
+    return order ? { orderId: order.orderId, status: order.state } : null;
+  }
+
   async placeOrder(order: OrderRequest): Promise<PlacedOrder> {
     const { instrument } = order;
     if (instrument.kind === 'equity') {
@@ -92,6 +99,7 @@ export class RobinhoodBroker implements Broker {
         quantity: order.quantity,
         ...(order.limitPrice !== undefined ? { limitPrice: order.limitPrice } : {}),
         ...(order.timeInForce !== undefined ? { timeInForce: order.timeInForce } : {}),
+        ...(order.clientOrderId !== undefined ? { clientOrderId: order.clientOrderId } : {}),
       });
       return { orderId: placed.orderId, status: placed.status };
     }
@@ -107,6 +115,7 @@ export class RobinhoodBroker implements Broker {
       ...(order.limitPrice !== undefined ? { limitPremium: order.limitPrice } : {}),
       ...(order.stopPrice !== undefined ? { stopPrice: order.stopPrice } : {}),
       ...(order.timeInForce !== undefined ? { timeInForce: order.timeInForce } : {}),
+      ...(order.clientOrderId !== undefined ? { clientOrderId: order.clientOrderId } : {}),
     });
     return { orderId: placed.orderId, status: placed.status };
   }

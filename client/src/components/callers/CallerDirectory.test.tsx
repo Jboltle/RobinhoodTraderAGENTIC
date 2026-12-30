@@ -10,6 +10,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { ViewedAccountContext } from '../../lib/accounts'
+import { setAccessTokenSource } from '../../lib/api'
 import type { Caller, TradeSettings } from '../../lib/api'
 import { CallerDirectory } from './CallerDirectory'
 
@@ -19,16 +20,18 @@ const ACCOUNT_ID = 'account-1'
 type SavedSettings = Pick<TradeSettings, 'followedCallerIds' | 'maxTradesPerDay'>
 
 const api = vi.hoisted(() => ({
-  TRADER_URL: '',
-  authHeadersFor: vi.fn((accountId: string) => ({ 'x-viewed-account': accountId })),
   fetchCallers: vi.fn<() => Promise<Caller[]>>(),
   fetchCallouts: vi.fn(async () => []),
   fetchSettings: vi.fn<() => Promise<SavedSettings>>(),
 }))
-vi.mock('../../lib/api', () => api)
+vi.mock('../../lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/api')>()),
+  ...api,
+}))
 
-const caller = (authorId: string, displayName: string): Caller => ({
-  authorId,
+const caller = (id: string, displayName: string): Caller => ({
+  id,
+  authorId: `author-of-${id}`,
   displayName,
   avatarUrl: null,
   lastSeenAt: '2026-12-29T15:00:00.000Z',
@@ -65,6 +68,7 @@ const isFollowed = (name: string) => followButton(name).getAttribute('aria-press
 beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal('fetch', put)
+  setAccessTokenSource(() => 'a-session')
   stored = { followedCallerIds: ['demon'], maxTradesPerDay: 5 }
   api.fetchSettings.mockImplementation(async () => stored)
   api.fetchCallers.mockResolvedValue([caller('demon', 'Demon'), caller('bishop', 'Bishop')])
@@ -117,20 +121,21 @@ test('unfollowing warns that exits stop being copied; following does not', async
   expect(screen.getByText(/no longer be copied/)).toBeTruthy()
 })
 
-test('unfollowing one Caller from "everyone" follows the rest by name', async () => {
-  stored = { ...stored, followedCallerIds: null }
+test('a Caller without a Discord id can be followed, and has no activity to link to', async () => {
+  api.fetchCallers.mockResolvedValue([caller('demon', 'Demon'), { ...caller('relay', 'Relay'), authorId: null }])
   await renderDirectory()
-  fireEvent.click(followButton('Demon'))
-  fireEvent.click(screen.getByRole('button', { name: 'Save following' }))
-  await waitFor(() => expect(stored.followedCallerIds).toEqual(['bishop']))
+  expect(screen.getAllByRole('link', { name: 'Recent activity' })).toHaveLength(1)
+  fireEvent.click(followButton('Relay'))
+  save()
+  await waitFor(() => expect(stored.followedCallerIds).toEqual(['demon', 'relay']))
 })
 
 test('a refused save says why and keeps the edit', async () => {
-  put.mockResolvedValueOnce(new Response('account changed', { status: 409 }))
+  put.mockResolvedValueOnce(Response.json({ error: 'You are viewing another account now.', code: 'account_changed' }, { status: 409 }))
   await renderDirectory()
   fireEvent.click(followButton('Bishop'))
   fireEvent.click(screen.getByRole('button', { name: 'Save following' }))
-  expect((await screen.findByRole('alert')).textContent).toContain('409 account changed')
+  expect((await screen.findByRole('alert')).textContent).toBe('You are viewing another account now.')
   expect(isFollowed('Bishop')).toBe(true)
   expect(stored.followedCallerIds).toEqual(['demon'])
 })

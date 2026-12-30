@@ -31,6 +31,7 @@ import {
   type TradeSettings,
 } from '../../shared/types.js';
 import { unknownOrder } from '../db.js';
+import { SETTINGS_RULES, SettingsRuleError } from '../settingsRules.js';
 import type {
   ApprovalOutcome,
   AuthUser,
@@ -95,6 +96,15 @@ export interface ScopedCall {
 
 /** The id addUser gives a user's first account when the test names none. */
 export const firstAccountId = (userId: string): string => `account-of-${userId}`;
+
+/** The id the roster gives a Discord author, always the same one, for followedCallerIds. */
+export const callerIdOf = (authorId: string): string => {
+  const hex = createHash('md5').update(authorId).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+};
+
+/** What an account needs before it may buy: trading on and an entry amount, here 0.5% of buying power. */
+export const BUYING = { tradingEnabled: true, entryPct: 0.5 } as const satisfies TradeSettings;
 
 /** A direct Robinhood account row; its owner is a user of another id unless told otherwise. */
 export const fakeAccount = (id: string, userId: string = `owner-of-${id}`): AccountRow => ({
@@ -175,6 +185,16 @@ export function createFakeDb(): FakeDb {
   /** Accounts whose row cannot be read (corruptAccount). */
   const unreadable = new Set<string>();
   const settings = new Map<string, ResolvedTradeSettings>();
+  const settingsOf = (accountId: string): ResolvedTradeSettings =>
+    settings.get(accountId) ?? TradeSettingsSchema.parse({});
+  /** Refuses what the constraints on `accounts` refuse, with the same message. */
+  const store = (accountId: string, value: ResolvedTradeSettings): ResolvedTradeSettings => {
+    const isPaper = accounts.get(accountId)?.isPaper ?? false;
+    const broken = SETTINGS_RULES.find((rule) => rule.isBroken(value, isPaper));
+    if (broken) throw new SettingsRuleError(broken.message);
+    settings.set(accountId, value);
+    return value;
+  };
   const trades: Array<{ accountId: string; decision: Decision; approvedAt?: string }> = [];
   const brokerTokens = new Map<string, PersistedState>();
   const alpacaCredentials = new Map<string, import('../alpaca/credentials.js').AlpacaStoredCredentials>();
@@ -348,17 +368,21 @@ export function createFakeDb(): FakeDb {
     // ---- Per-account ---------------------------------------------------------
 
     async getSettings(accountId) {
-      return record('getSettings', accountId, settings.get(accountId) ?? TradeSettingsSchema.parse({}));
+      return record('getSettings', accountId, settingsOf(accountId));
     },
     async saveSettings(accountId, value) {
-      const saved = settings.get(accountId) ?? TradeSettingsSchema.parse({});
-      const parsed = TradeSettingsSchema.parse({ followedCallerIds: saved.followedCallerIds, ...value });
-      settings.set(accountId, parsed);
-      return record('saveSettings', accountId, parsed);
+      // Mirrors saveSettings in db.ts: what the page left out keeps its saved value.
+      const { followedCallerIds, entryPct, closeOrTrimPct, tradingEnabled } = settingsOf(accountId);
+      const kept = { followedCallerIds, entryPct, closeOrTrimPct };
+      const parsed = TradeSettingsSchema.parse({ ...kept, ...value, tradingEnabled });
+      return record('saveSettings', accountId, store(accountId, parsed));
+    },
+    async setTradingEnabled(accountId, tradingEnabled) {
+      const saved = store(accountId, { ...settingsOf(accountId), tradingEnabled });
+      return record('setTradingEnabled', accountId, saved);
     },
     async saveFollowing(accountId, followedCallerIds) {
-      const saved = settings.get(accountId) ?? TradeSettingsSchema.parse({});
-      const updated = { ...saved, followedCallerIds };
+      const updated = { ...settingsOf(accountId), followedCallerIds: [...followedCallerIds] };
       settings.set(accountId, updated);
       return record('saveFollowing', accountId, updated);
     },
@@ -377,8 +401,8 @@ export function createFakeDb(): FakeDb {
       const shown = [...waiting, ...latest].map((r) => r.decision);
       return record('listDecisionsToShow', accountId, shown.sort((a, b) => b.at.localeCompare(a.at)));
     },
-    async listOpenOptionLots(accountId) {
-      return record('listOpenOptionLots', accountId, openOptionLots(lotRows(accountId)));
+    async listOpenOptionLots(accountId, options) {
+      return record('listOpenOptionLots', accountId, openOptionLots(lotRows(accountId), options));
     },
     async realizedOptionPnlSince(accountId, since) {
       return record('realizedOptionPnlSince', accountId, realizedOptionPnl(lotRows(accountId), since));
@@ -456,11 +480,6 @@ export function createFakeDb(): FakeDb {
     },
     async getAlpacaCredentials(accountId) {
       return record('getAlpacaCredentials', accountId, alpacaCredentials.get(accountId) ?? null);
-    },
-    async saveAlpacaCredentials(accountId, creds) {
-      alpacaCredentials.set(accountId, creds);
-      disconnected.delete(accountId);
-      record('saveAlpacaCredentials', accountId, undefined);
     },
 
     // ---- Shared --------------------------------------------------------------
@@ -606,7 +625,9 @@ export function createFakeDb(): FakeDb {
     async upsertCaller(caller) {
       // Mirrors the real upsert: a null avatar never overwrites a stored one.
       const avatarUrl = caller.avatarUrl ?? callers.get(caller.authorId)?.avatarUrl ?? null;
-      callers.set(caller.authorId, { ...caller, avatarUrl });
+      const id = callerIdOf(caller.authorId);
+      callers.set(caller.authorId, { ...caller, id, avatarUrl });
+      return id;
     },
     async listCallers() {
       return [...callers.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
@@ -699,7 +720,7 @@ export function createFakeDb(): FakeDb {
         accounts: owned
           .filter((account) => !unreadable.has(account.id))
           .map((account) => {
-            const resolved = settings.get(account.id) ?? TradeSettingsSchema.parse({});
+            const resolved = settingsOf(account.id);
             return {
               account,
               connected: isConnected(account),
@@ -712,11 +733,7 @@ export function createFakeDb(): FakeDb {
           .map(({ id, label, institution, isPaper }) => ({ id, label, institution, isPaper })),
       };
     },
-    async ensureAlpacaPaperAccount(userId, settingsFromAccountId, ids) {
-      if (accounts.get(settingsFromAccountId)?.userId !== userId) {
-        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
-      }
-      const template = settings.get(settingsFromAccountId) ?? TradeSettingsSchema.parse({});
+    async ensureAlpacaPaperAccount(userId, ids, keys) {
       const existing = [...accounts.values()].find(
         (account) =>
           account.userId === userId &&
@@ -737,15 +754,11 @@ export function createFakeDb(): FakeDb {
         expansion: 'options',
       };
       accounts.set(id, row);
-      if (!settings.has(id)) settings.set(id, template);
+      if (keys) alpacaCredentials.set(id, keys);
       disconnected.delete(id);
       return row;
     },
-    async ensureFuturesTradingAccount(userId, settingsFromAccountId, ids) {
-      if (accounts.get(settingsFromAccountId)?.userId !== userId) {
-        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
-      }
-      const template = settings.get(settingsFromAccountId) ?? TradeSettingsSchema.parse({});
+    async ensureFuturesTradingAccount(userId, ids) {
       const externalAccountId = `${ids.externalAccountId}:futures`;
       const existing = [...accounts.values()].find(
         (account) =>
@@ -766,7 +779,6 @@ export function createFakeDb(): FakeDb {
         expansion: 'futures',
       };
       accounts.set(id, row);
-      if (!settings.has(id)) settings.set(id, template);
       disconnected.delete(id);
       return row;
     },

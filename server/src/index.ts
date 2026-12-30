@@ -29,7 +29,6 @@ import { createLogger } from './shared/logger.js';
 
 const log = createLogger('stack');
 
-const HEALTH_TIMEOUT_MS = 60_000;
 const HEALTH_POLL_MS = 750;
 /** Render's free tier sleeps a service after 15 idle minutes; 10 keeps margin. */
 const KEEP_ALIVE_INTERVAL_MS = 10 * 60 * 1000;
@@ -159,11 +158,11 @@ function start(
 
 async function waitForTraderHealth(trader: ChildProcess): Promise<void> {
   const url = `http://127.0.0.1:${config.traderPort}/health`;
-  const deadline = Date.now() + HEALTH_TIMEOUT_MS;
+  log.info('waiting for trader health', { url });
 
-  log.info('waiting for trader health', { url, timeoutMs: HEALTH_TIMEOUT_MS });
-
-  while (Date.now() < deadline) {
+  // No deadline: a trader whose database is away answers 503 until it is back,
+  // and restarting it would not bring the database back any sooner.
+  for (;;) {
     if (trader.exitCode !== null || trader.signalCode !== null) {
       throw new Error('trader exited before becoming healthy');
     }
@@ -177,8 +176,6 @@ async function waitForTraderHealth(trader: ChildProcess): Promise<void> {
 
     await sleep(HEALTH_POLL_MS);
   }
-
-  throw new Error(`trader did not become healthy within ${HEALTH_TIMEOUT_MS}ms`);
 }
 
 /**

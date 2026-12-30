@@ -3,7 +3,13 @@
  */
 import { createLogger } from '../../shared/logger.js';
 import type { OrderSide } from '../../shared/types.js';
-import { BrokerAuthRefusedError, BrokerUnavailableError, SymbolNotFoundError } from '../broker/errors.js';
+import {
+  BrokerAuthRefusedError,
+  BrokerBusyError,
+  BrokerUnavailableError,
+  OrderUnconfirmedError,
+  SymbolNotFoundError,
+} from '../broker/errors.js';
 import {
   STOCK_MIN_TICKS,
   occSymbolForOrder,
@@ -40,6 +46,13 @@ const TIME_IN_FORCE = { day: 'day', gtc: 'gtc' } as const;
 const UNAVAILABLE_HTTP = new Set([401, 403]);
 /** Bad or revoked key. A 403 is not: Alpaca also answers it for buying power. */
 const AUTH_REFUSED_HTTP = 401;
+/** Alpaca asked us to wait. A pause, not a refused login and not an empty account. */
+const BUSY_HTTP = 429;
+const NOT_FOUND_HTTP = 404;
+const REQUEST_TIMEOUT_HTTP = 408;
+const SERVER_ERROR_HTTP = 500;
+/** How Alpaca refuses a client_order_id it already has: the first send arrived. */
+const DUPLICATE_ORDER_ID = /client_order_id must be unique/i;
 
 const ORDER_STATUS: Readonly<Record<string, string>> = {
   filled: FILLED_STATUS,
@@ -227,6 +240,17 @@ export class AlpacaBroker implements Broker {
     }
   }
 
+  async findOrder(clientOrderId: string): Promise<PlacedOrder | null> {
+    const params = new URLSearchParams({ client_order_id: clientOrderId });
+    try {
+      const row = await (await this.client()).tradingGet<AlpacaOrder>('/v2/orders:by_client_order_id', params);
+      return row.id ? { orderId: row.id, status: portStatus(row.status) } : null;
+    } catch (err) {
+      if (err instanceof AlpacaHttpError && err.status === NOT_FOUND_HTTP) return null;
+      throw brokerFailure('the order lookup', err);
+    }
+  }
+
   async placeOrder(order: OrderRequest): Promise<PlacedOrder> {
     assertPlaceable(order);
     return order.instrument.kind === 'option'
@@ -249,15 +273,11 @@ export class AlpacaBroker implements Broker {
       side: order.side,
       type: order.type,
       time_in_force: TIME_IN_FORCE[order.timeInForce ?? DEFAULT_TIME_IN_FORCE],
+      ...(order.clientOrderId === undefined ? {} : { client_order_id: order.clientOrderId }),
     };
     if (order.type === 'limit') body.limit_price = String(order.limitPrice);
     if (order.type === 'stop') body.stop_price = String(order.stopPrice);
-    try {
-      const placed = await (await this.client()).tradingPost<AlpacaOrder>('/v2/orders', body);
-      return placedOrder('equity order', placed.id, placed.status);
-    } catch (err) {
-      throw brokerFailure('the equity order', err);
-    }
+    return this.send('equity order', body);
   }
 
   private async placeOptionOrder(order: OrderRequest, contract: OptionInstrument): Promise<PlacedOrder> {
@@ -268,16 +288,24 @@ export class AlpacaBroker implements Broker {
       side: order.side,
       type: order.type,
       time_in_force: TIME_IN_FORCE[order.timeInForce ?? DEFAULT_TIME_IN_FORCE],
+      ...(order.clientOrderId === undefined ? {} : { client_order_id: order.clientOrderId }),
     };
     if (order.type === 'limit') {
       body.limit_price = String(roundPremiumToTick(order.limitPrice ?? 0, order.side, null));
     }
+    return this.send('option order', body);
+  }
+
+  private async send(what: string, body: Record<string, unknown>): Promise<PlacedOrder> {
+    const client = await this.client();
+    let placed: AlpacaOrder;
     try {
-      const placed = await (await this.client()).tradingPost<AlpacaOrder>('/v2/orders', body);
-      return placedOrder('option order', placed.id, placed.status);
+      placed = await client.tradingPost<AlpacaOrder>('/v2/orders', body);
     } catch (err) {
-      throw brokerFailure('the option order', err);
+      const failure = brokerFailure(`the ${what}`, err);
+      throw mayHaveArrived(err) ? new OrderUnconfirmedError(failure.message, { cause: err }) : failure;
     }
+    return placedOrder(what, placed.id, placed.status);
   }
 }
 
@@ -361,13 +389,19 @@ function portStatus(status: string | undefined): string {
   return ORDER_STATUS[status] ?? `${UNKNOWN_STATUS}:${status.toLowerCase()}`;
 }
 
+/** Whether a failed send can still have placed the order: only a refusal in Alpaca's own words rules it out. */
+function mayHaveArrived(err: unknown): boolean {
+  if (!(err instanceof AlpacaHttpError)) return true;
+  return err.status >= SERVER_ERROR_HTTP || err.status === REQUEST_TIMEOUT_HTTP || DUPLICATE_ORDER_ID.test(err.detail);
+}
+
 function placedOrder(what: string, orderId: string | undefined, status: string | undefined): PlacedOrder {
   const state = portStatus(status);
   if (REFUSED_STATUSES.has(state)) {
     throw new Error(`Alpaca ${what} ${orderId ?? '(no id)'} was ${state} by the broker`);
   }
   if (!orderId) {
-    throw new Error(`Alpaca answered the ${what} without an order id; check the account before sending it again`);
+    throw new OrderUnconfirmedError(`Alpaca answered the ${what} without an order id`);
   }
   return { orderId, status: state === FILLED_STATUS ? ACCEPTED_STATUS : state };
 }
@@ -411,7 +445,9 @@ function positiveNumber(value: string | number | null | undefined): number | nul
 }
 
 function brokerFailure(what: string, err: unknown): Error {
+  if (err instanceof BrokerBusyError) return err;
   if (err instanceof AlpacaHttpError) {
+    if (err.status === BUSY_HTTP) return new BrokerBusyError();
     const message = `Alpaca failed ${what} (HTTP ${err.status}): ${err.detail}`;
     if (err.status === AUTH_REFUSED_HTTP) return new BrokerAuthRefusedError(message);
     return UNAVAILABLE_HTTP.has(err.status) ? new BrokerUnavailableError(message) : new Error(message);

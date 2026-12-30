@@ -12,7 +12,7 @@ import type {
   DiscordEnvelope,
   TradeSettings,
 } from '../../../shared/types.js';
-import { createFakeDb, fakeTokens, type FakeDb } from '../../__tests__/fakeDb.js';
+import { BUYING, callerIdOf, createFakeDb, fakeTokens, type FakeDb } from '../../__tests__/fakeDb.js';
 import {
   makeFakeBroker,
   equityPosition,
@@ -24,6 +24,7 @@ import {
   type FakeBrokerOptions,
 } from '../../__tests__/harness.js';
 import { brokerStops } from '../../brokerStops.js';
+import { DatabaseError } from '../../db/errors.js';
 import { TraderEvents } from '../../events.js';
 import type { McpRegistry } from '../../broker/registry.js';
 import type { Broker, BrokerOrder } from '../../broker/types.js';
@@ -59,18 +60,18 @@ const USER = 'user-1';
 const OTHER_USER = 'user-2';
 
 /**
- * A user set up to actually trade: auto-executing, following everyone, and
+ * A user set up to actually trade: auto-executing, following the callers here, and
  * with the hours/cooldown/options guards relaxed so tests exercise the path
  * under test rather than the calendar.
  */
 const TRADING_SETTINGS = {
+  ...BUYING,
   executionMode: 'immediate',
-  followedCallerIds: null,
+  followedCallerIds: ['test-author', 'caller-a'].map(callerIdOf),
   regularHoursOnly: false,
   cooldownSeconds: 0,
-  optionsFullPct: 10,
   maxSingleContractPct: 10,
-} as const satisfies TradeSettings;
+} satisfies TradeSettings;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -159,9 +160,11 @@ function setup(
 async function runWith(
   envelope: DiscordEnvelope,
   callout: Callout | Error,
-  brokerOptions: FakeBrokerOptions = {}
+  brokerOptions: FakeBrokerOptions = {},
+  settings: TradeSettings = {}
 ): Promise<{ decision: Decision; broker: FakeBroker; db: FakeDb }> {
   const { db, deps, broker } = setup(callout, brokerOptions);
+  db.seedSettings(USER, { ...TRADING_SETTINGS, ...settings });
   await createMessageProcessor(deps).process(envelope);
   const decisions = await db.listDecisions(USER, 10);
   return { decision: decisions[0]!, broker, db };
@@ -651,7 +654,8 @@ describe('fan-out — parse consistency guardrails', () => {
     const { decision, broker } = await runWith(
       envelope,
       { ...BAD_EQUITY_PARSE, limitPrice: 145, isAddition: true },
-      { positions: [equityPosition('AAPL', 10)] }
+      { positions: [equityPosition('AAPL', 10)] },
+      { entryPct: 2.5 }
     );
 
     expect(decision.kind).toBe('submitted');
@@ -664,7 +668,7 @@ describe('fan-out — parse consistency guardrails', () => {
       messageId: 'plausible-equity-buy',
       content: 'grabbing some AAPL here, 145 limit',
     };
-    const { decision, broker } = await runWith(envelope, { ...BAD_EQUITY_PARSE, limitPrice: 145 });
+    const { decision, broker } = await runWith(envelope, { ...BAD_EQUITY_PARSE, limitPrice: 145 }, {}, { entryPct: 2.5 });
 
     expect(decision.kind).toBe('submitted');
     expect(decision.order).toMatchObject({ symbol: 'AAPL', assetType: 'equity', limitPrice: 145 });
@@ -720,6 +724,72 @@ describe('fan-out — approval mode', () => {
     });
     expect(decision!.order!.quantity).toBeGreaterThan(0);
     expect(decision!.reason).toContain(`${decision!.order!.quantity}x QQQ`);
+  });
+
+  describe('an exit', () => {
+    const envelope = envelopeFromFixture(TRIM_QQQ_FIRST);
+    /** The broker holds 5; a purchase without an `authorId` has no Caller on record. */
+    async function exitOver(purchases: readonly { lotId: string; bought: number; authorId?: string }[], failure?: unknown) {
+      const { db, deps, broker, events } = setup({ ...TRIM_QQQ_FIRST.expectedCallout, exitPortion: { kind: 'all' } });
+      db.seedSettings(USER, { ...TRADING_SETTINGS, executionMode: 'approval' });
+      for (const { lotId, bought, authorId } of purchases) {
+        const at = '2026-06-11T13:00:00.000Z';
+        if (authorId) db.seedMessage({ messageId: lotId, sentAt: at, authorId });
+        db.seedDecision(USER, {
+          at, messageId: lotId, kind: 'submitted', code: null, reason: 'filled', ticker: 'QQQ', action: 'buy',
+          order: {
+            symbol: 'QQQ', side: 'buy', assetType: 'option', quantity: bought, orderType: 'limit', limitPrice: 1,
+            option: { optionType: 'call', strike: 707, expiration: '2026-06-11' },
+            orderId: lotId, status: 'filled', filledQuantity: bought, averageFillPrice: 1,
+          },
+        });
+      }
+      if (failure !== undefined) vi.spyOn(db, 'recordDecision').mockRejectedValueOnce(failure);
+      const shown = vi.spyOn(events, 'emitDecision');
+      await createMessageProcessor(deps).process(envelope);
+      expect(placedOrders(broker, 'option')).toHaveLength(0);
+      const saved = (await db.listDecisions(USER, 10)).find(({ messageId }) => messageId === envelope.messageId);
+      return { saved, shown: shown.mock.calls.map(([, decision]) => decision) };
+    }
+
+    it('sells from a purchase whose Caller is not on record, and no more than was bought there', async () => {
+      const { saved } = await exitOver([{ lotId: 'buy-unknown', bought: 3 }]);
+      expect(saved).toMatchObject({
+        kind: 'pending_approval',
+        order: { quantity: 3, lots: [{ lotId: 'buy-unknown', quantity: 3 }] },
+      });
+    });
+
+    it('leaves such a purchase alone while its own Caller has one', async () => {
+      const { saved } = await exitOver([
+        { lotId: 'buy-unknown', bought: 3 },
+        { lotId: 'buy-caller', bought: 2, authorId: 'test-author' },
+      ]);
+      expect(saved?.order).toMatchObject({ quantity: 2, lots: [{ lotId: 'buy-caller', quantity: 2 }] });
+    });
+
+    it('sells nothing while the only known Caller of the contract is another', async () => {
+      const { saved } = await exitOver([
+        { lotId: 'buy-unknown', bought: 3 },
+        { lotId: 'buy-other', bought: 2, authorId: 'other-caller' },
+      ]);
+      expect(saved).toMatchObject({ kind: 'risk_rejected', reason: expect.stringMatching(/this caller/) });
+    });
+
+    it('that cannot be saved is shown as failed, with the reason, and never as waiting', async () => {
+      const { saved, shown } = await exitOver([], new Error('refused'));
+      expect(saved).toMatchObject({
+        kind: 'execution_failed',
+        code: 'execution_error',
+        reason: 'This trade could not be saved. No order was sent.',
+      });
+      expect(shown).toEqual([saved]);
+    });
+
+    it('says the database did not answer when that is why', async () => {
+      const { saved } = await exitOver([], new DatabaseError('The database did not answer. Try again in a moment.', true, null));
+      expect(saved?.reason).toBe('The database did not answer. Try again in a moment. No order was sent.');
+    });
   });
 });
 
@@ -979,7 +1049,7 @@ describe('fan-out — error paths', () => {
 
     expect(decision.kind).toBe('risk_rejected');
     expect(decision.code).toBe('insufficient_capital');
-    expect(decision.reason).toMatch(/MAX_SINGLE_CONTRACT_PCT/);
+    expect(decision.reason).toMatch(/more than your 10% limit for a single contract/);
   });
 });
 
@@ -1354,14 +1424,6 @@ describe('fan-out — several users', () => {
 describe('fan-out — Following', () => {
   // envelopeFromFixture always posts as authorId 'test-author'.
 
-  it('legacy null Following trades on every Caller', async () => {
-    const { decision } = await runWith(
-      envelopeFromFixture(BTO_QQQ_PUT),
-      BTO_QQQ_PUT.expectedCallout
-    );
-    expect(decision.kind).toBe('submitted');
-  });
-
   // The reason a fresh account cannot copy nineteen strangers on day one.
   it('the default follows no one, so a brand-new account trades nothing', async () => {
     const { db, deps, broker } = setup(BTO_QQQ_PUT.expectedCallout);
@@ -1375,7 +1437,7 @@ describe('fan-out — Following', () => {
 
   it('an explicit list including the author trades normally', async () => {
     const { db, deps } = setup(BTO_QQQ_PUT.expectedCallout);
-    db.seedSettings(USER, { ...TRADING_SETTINGS, followedCallerIds: ['test-author'] });
+    db.seedSettings(USER, { ...TRADING_SETTINGS, followedCallerIds: [callerIdOf('test-author')] });
 
     await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
 
@@ -1384,7 +1446,7 @@ describe('fan-out — Following', () => {
 
   it('an explicit list excluding the author skips silently — no trade, no record', async () => {
     const { db, deps, broker } = setup(BTO_QQQ_PUT.expectedCallout);
-    db.seedSettings(USER, { ...TRADING_SETTINGS, followedCallerIds: ['someone-else'] });
+    db.seedSettings(USER, { ...TRADING_SETTINGS, followedCallerIds: [callerIdOf('someone-else')] });
 
     await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
 
@@ -1423,6 +1485,7 @@ describe('fan-out — Following', () => {
     await processor.process(envelope);
     expect(await db.listCallers()).toEqual([
       {
+        id: callerIdOf('test-author'),
         authorId: 'test-author',
         displayName: 'Demon Alerts',
         avatarUrl: 'https://cdn.discordapp.com/avatars/test-author/a1.png',
@@ -1439,6 +1502,7 @@ describe('fan-out — Following', () => {
     });
     expect(await db.listCallers()).toEqual([
       {
+        id: callerIdOf('test-author'),
         authorId: 'test-author',
         displayName: 'Demon Renamed',
         avatarUrl: 'https://cdn.discordapp.com/avatars/test-author/a2.png',
@@ -1609,19 +1673,26 @@ describe('Jev engine — decider through the fan-out, with a mocked Jev', () => 
     expect(placedOrders(broker, 'option')).toHaveLength(0);
   });
 
-  it('skips a lotto entry as lotto_blocked until the user turns lotto trades on', async () => {
+  it('skips a lotto entry as risky_blocked until the user turns risky trades on', async () => {
     const LOTTO_ENTRY = `**LOTTO** ${ENTRY}`;
 
     const off = setupJev(verdict('BUY', 0.9));
     await createMessageProcessor(off.deps).process(message(LOTTO_ENTRY));
-    expect((await off.db.listDecisions(USER, 10))[0]).toMatchObject({ kind: 'risk_rejected', code: 'lotto_blocked' });
+    expect((await off.db.listDecisions(USER, 10))[0]).toMatchObject({ kind: 'risk_rejected', code: 'risky_blocked' });
     expect(placedOrders(off.broker, 'option')).toHaveLength(0);
 
-    // $10,000 buying power at 2% is $200 — two $97 contracts, where Small
-    // (0.5%, $50) would have fallen back to one.
-    const on = setupJev(verdict('BUY', 0.9), {}, { allowLottoTrades: true, optionsLottoPct: 2 });
+    // 4% of $10,000 buys four $97 contracts; the risky limit leaves two.
+    const on = setupJev(verdict('BUY', 0.9), {}, { entryPct: 4, allowRiskyTrades: true, riskyMaxUsd: 200 });
     await createMessageProcessor(on.deps).process(message(LOTTO_ENTRY));
-    expect((await on.db.listDecisions(USER, 10))[0]).toMatchObject({ kind: 'submitted', order: { quantity: 2 } });
+    expect((await on.db.listDecisions(USER, 10))[0]).toMatchObject({
+      kind: 'submitted',
+      order: { quantity: 2, isRisky: true },
+    });
+
+    const small = setupJev(verdict('BUY', 0.9), {}, { allowRiskyTrades: true, riskyMaxUsd: 96 });
+    await createMessageProcessor(small.deps).process(message(LOTTO_ENTRY));
+    expect((await small.db.listDecisions(USER, 10))[0]).toMatchObject({ kind: 'risk_rejected', code: 'risky_over_limit' });
+    expect(placedOrders(small.broker, 'option')).toHaveLength(0);
   });
 
   it("respects the user's minConfidence on the Jev path", async () => {

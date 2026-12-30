@@ -62,14 +62,10 @@ export function callerSelectionFromKey(key: string): CallerSelection {
 export function filterByCaller<T extends { authorId: string }>(
   positions: readonly T[],
   selection: CallerSelection,
-  followedCallerIds: readonly string[] | null,
+  followedAuthors: readonly string[],
 ): T[] {
   if (selection === 'all') return [...positions]
-  if (selection === 'following') {
-    // null = the legacy "follow everyone".
-    if (followedCallerIds === null) return [...positions]
-    return positions.filter((p) => followedCallerIds.includes(p.authorId))
-  }
+  if (selection === 'following') return positions.filter((p) => followedAuthors.includes(p.authorId))
   return positions.filter((p) => p.authorId === selection.authorId)
 }
 

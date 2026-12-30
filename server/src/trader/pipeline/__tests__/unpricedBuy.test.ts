@@ -9,7 +9,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { Callout, CalloutParser, Decision, DiscordEnvelope, SubmittedOrder, TradeSettings } from '../../../shared/types.js';
-import { createFakeDb, fakeTokens } from '../../__tests__/fakeDb.js';
+import { BUYING, callerIdOf, createFakeDb, fakeTokens } from '../../__tests__/fakeDb.js';
 import {
   makeFakeBroker,
   makeFakeRegistry,
@@ -42,12 +42,13 @@ const UNPRICED_ENTRY = "I'm Entering\n**Option:** XYZ 100 C 3/15/2030";
 const PRICED_ENTRY = `${UNPRICED_ENTRY}\n**Entry:** 1.00`;
 
 const SETTINGS = {
+  ...BUYING,
   executionMode: 'immediate',
-  followedCallerIds: null,
+  followedCallerIds: [callerIdOf(CALLER)],
   regularHoursOnly: false,
   cooldownSeconds: 0,
   buyUnpricedCallouts: true,
-} as const satisfies TradeSettings;
+} satisfies TradeSettings;
 
 const jevSays = (choice: Action): CalloutParser => {
   const verdict: JevVerdict = {
@@ -128,6 +129,8 @@ async function runOn(
     brokers,
     quotes: createQuoteSource({ db, brokers }),
     executionMode: 'immediate',
+    // Longer than any broker read here, so the account's decision is there once this returns.
+    accountsWaitMs: 2 * BROKER_READ_TIMEOUT_MS,
   }).process(envelope);
   const [decision] = await db.listDecisions(ACCOUNT, 10);
   return decision!;
@@ -307,19 +310,18 @@ describe('an unpriced option buy', () => {
   });
 
   it.each([
-    { name: 'Small', callout: {}, budgetUsd: 50 },
-    { name: 'a lotto', callout: { isLotto: true }, budgetUsd: 25 },
+    { name: 'an option', callout: {}, budgetUsd: 50 },
     {
-      name: 'Medium, whatever dollar amount the Caller states',
+      name: 'stock, whatever dollar amount the Caller states',
       callout: { assetType: 'equity', option: null, sizeHint: { kind: 'usd', value: 300 } },
-      budgetUsd: 250,
+      budgetUsd: 50,
     },
   ] as const)('is held with its own dollar budget: $name', async ({ callout, budgetUsd }) => {
     const { decision } = await run(
       parsesTo({ ...UNPRICED_OPTION, ...callout }),
       'grabbing some XYZ here',
       { equityMark: 20, optionMark: 0.2 },
-      { executionMode: 'approval', allowLottoTrades: true }
+      { executionMode: 'approval' }
     );
 
     expect(decision).toMatchObject({ kind: 'pending_approval', order: { budgetUsd } });
@@ -345,8 +347,8 @@ describe('an unpriced stock buy', () => {
   });
 
   it('is sized at the limit price', async () => {
-    // Medium is 2.5% of $10,000: 12 shares at the $20 quote, 11 at the $21 limit.
-    const { broker } = await runStock({ equityMark: 20 });
+    // 2.5% of $10,000: 12 shares at the $20 quote, 11 at the $21 limit.
+    const { broker } = await runStock({ equityMark: 20 }, {}, { entryPct: 2.5 });
 
     expect(placedOrders(broker, 'equity')).toMatchObject([{ quantity: 11 }]);
   });
@@ -451,14 +453,14 @@ function alpaca({ snapshot, stockQuote }: { snapshot?: unknown; stockQuote?: unk
   return { broker: new AlpacaBroker(async () => client), sent };
 }
 
-const buyOption = ({ broker }: AdapterUnderTest) => runOn(broker, parsesTo(FULL_SIZE_ENTRY), 'full size XYZ 100c');
+const buyOption = ({ broker }: AdapterUnderTest) => runOn(broker, parsesTo(FULL_SIZE_ENTRY), 'full size XYZ 100c', { entryPct: 2 });
 const buyStock = ({ broker }: AdapterUnderTest) => runOn(broker, parsesTo(UNPRICED_STOCK), 'grabbing some XYZ here');
 
 describe('a Robinhood contract with its own price steps', () => {
   it.each([
-    // Full is $200: ten contracts at the $0.20 step below $0.21.
+    // 2% is $200: ten contracts at the $0.20 step below $0.21.
     { bid: '0.1900', ask: '0.2100', price: 0.2, contracts: 10 },
-    // Full buys none at $310, and one contract is inside the single-contract cap.
+    // 2% buys none at $310, and one contract is inside the single-contract cap.
     { bid: '2.9500', ask: '3.0500', price: 3.1, contracts: 1 },
   ])('is sized, recorded and sent at $price on a $bid/$ask market', async ({ bid, ask, price, contracts }) => {
     const adapter = robinhood({ quote: () => ({ bid_price: bid, ask_price: ask }), minTicks: FIVE_CENT_STEPS });

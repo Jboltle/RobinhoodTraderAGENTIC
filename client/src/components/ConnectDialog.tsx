@@ -407,7 +407,7 @@ export function ConnectDialog({
 }
 
 const NEW_ACCOUNT_NOTE =
-  'A new account starts in approval mode, with the settings of the account you are viewing.'
+  'A new account copies nothing from your other accounts. It asks before each trade and buys nothing until you set an entry amount, turn trading on and follow someone.'
 
 const choiceClass =
   'flex flex-col gap-1 rounded-lg border border-ink-600 bg-ink-900 px-4 py-3 text-left transition-colors hover:border-brand focus-visible:border-brand focus-visible:outline-none'

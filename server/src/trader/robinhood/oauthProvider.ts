@@ -61,7 +61,7 @@ export class SupabaseOAuthProvider implements OAuthClientProvider {
   async saveClientInformation(info: OAuthClientInformationMixed): Promise<void> {
     const state = await this.load();
     state.client = info as OAuthClientInformationFull;
-    await this.persist();
+    await this.persistConnected(state);
   }
 
   async tokens(): Promise<OAuthTokens | undefined> {
@@ -82,7 +82,7 @@ export class SupabaseOAuthProvider implements OAuthClientProvider {
   async saveCodeVerifier(verifier: string): Promise<void> {
     const state = await this.load();
     state.codeVerifier = verifier;
-    await this.persist();
+    await this.persistConnected(state);
   }
 
   async codeVerifier(): Promise<string> {
@@ -109,15 +109,23 @@ export class SupabaseOAuthProvider implements OAuthClientProvider {
     this.loadPromise ??= this.opts.db
       .getBrokerTokens(this.opts.accountId)
       .then((state) => state ?? {})
+      // Passed on, and read again next time. Taking a failed read for "no
+      // login" would start a new one and save it over the login that is there.
       .catch((err: unknown) => {
-        log.warn('could not read broker connection, starting fresh', {
-          accountId: this.opts.accountId,
-          error: (err as Error).message,
-        });
-        return {} as PersistedState;
+        this.loadPromise = undefined;
+        throw err;
       });
     this.cachedState = await this.loadPromise;
     return this.cachedState;
+  }
+
+  /**
+   * A login in progress stays in memory until its tokens arrive: saved
+   * without them it would count as a connected account, and only this process
+   * can finish it anyway.
+   */
+  private async persistConnected(state: PersistedState): Promise<void> {
+    if (state.tokens) await this.persist();
   }
 
   private async persist(): Promise<void> {

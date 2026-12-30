@@ -17,6 +17,7 @@ vi.mock('./api', () => ({
 interface OpenedStream {
   signal: AbortSignal
   push(frame: string): void
+  fail(error: Error): void
 }
 
 let opened: OpenedStream[]
@@ -36,6 +37,7 @@ beforeEach(() => {
       opened.push({
         signal: init.signal!,
         push: (frame) => controller.enqueue(encoder.encode(frame)),
+        fail: (error) => controller.error(error),
       })
       return new Response(body, { status: 200 })
     }),
@@ -135,12 +137,8 @@ test('a failed positions read keeps the last positions and says why; the next go
     `event: performance\ndata: ${JSON.stringify(event)}\n\n`
 
   opened[0].push(performanceFrame({ positions: [{ symbol: 'AAPL' }], error: null }))
-  opened[0].push(performanceFrame({ positions: null, error: 'Alpaca failed the positions read (HTTP 429)' }))
-  await waitFor(() =>
-    expect(queryClient.getQueryData(['performance-error'])).toBe(
-      'Alpaca failed the positions read (HTTP 429)',
-    ),
-  )
+  opened[0].push(performanceFrame({ positions: [], error: 'the broker is busy' }))
+  await waitFor(() => expect(queryClient.getQueryData(['performance-error'])).toBe('the broker is busy'))
   expect(queryClient.getQueryData(['performance'])).toEqual([{ symbol: 'AAPL' }])
 
   opened[0].push(performanceFrame({ positions: [], error: null }))
@@ -185,6 +183,22 @@ describe('an outage', () => {
     opened.at(-1)!.push(decisionsFrame([]))
     await vi.advanceTimersByTimeAsync(0)
     expect(isDown(queryClient)).toBe(false)
+    await vi.advanceTimersByTimeAsync(PAST_NOTICE_MS)
+    expect(isDown(queryClient)).toBe(false)
+  })
+
+  test('a dropped stream is not left down once the next connection sends decisions', async () => {
+    const { queryClient } = renderStream({ enabled: true, viewedAccountId: 'a' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(opened).toHaveLength(1)
+
+    opened[0]!.fail(new Error('write failed'))
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(opened).toHaveLength(2)
+    opened[1]!.push(decisionsFrame([]))
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(isDown(queryClient)).not.toBe(true)
     await vi.advanceTimersByTimeAsync(PAST_NOTICE_MS)
     expect(isDown(queryClient)).toBe(false)
   })

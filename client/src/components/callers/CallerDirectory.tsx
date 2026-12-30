@@ -11,8 +11,8 @@ import { ACCOUNTS_QUERY_KEY, useViewedAccountId } from '../../lib/accounts'
 import type { Caller } from '../../lib/api'
 import { callerSelectionKey } from '../../lib/book'
 import { useFollowingQueries } from '../../lib/calloutFeed'
-import { isFollowed } from '../../lib/following'
-import { cacheSavedSettings, saveFollowing, type FollowingChange } from '../../lib/settingsSync'
+import type { FollowingEdit } from '../../lib/following'
+import { cacheSavedSettings, saveFollowing } from '../../lib/settingsSync'
 import { useFollowingDraft } from '../../lib/useFollowingDraft'
 import { Notice } from '../Notice'
 import { SHORT_TIME } from '../TradesTable'
@@ -21,16 +21,19 @@ import { FollowingSummary } from './FollowingSummary'
 
 const LEAVE_WARNING = 'Your changes to whom you follow are not saved. Leave without saving?'
 
+/** One array for every render while the settings load, so nothing derived from it changes. */
+const NOBODY: readonly string[] = []
+
 export function CallerDirectory() {
   const { callers, settings } = useFollowingQueries()
   const queryClient = useQueryClient()
   const accountId = useViewedAccountId()
-  const saved = settings.data?.followedCallerIds ?? null
+  const saved = settings.data?.followedCallerIds ?? NOBODY
   const draft = useFollowingDraft(saved, callers.data)
   const [search, setSearch] = useState('')
 
   const save = useMutation({
-    mutationFn: (change: FollowingChange) => saveFollowing(change, accountId),
+    mutationFn: (change: FollowingEdit) => saveFollowing(change, accountId),
     onSuccess: async (settingsNow) => {
       await cacheSavedSettings(queryClient, settingsNow, accountId)
       draft.discard()
@@ -50,17 +53,17 @@ export function CallerDirectory() {
   const followedFirst = useMemo(() => {
     const roster = callers.data ?? []
     return [
-      ...roster.filter((caller) => isFollowed(saved, caller.authorId)),
-      ...roster.filter((caller) => !isFollowed(saved, caller.authorId)),
+      ...roster.filter((caller) => saved.includes(caller.id)),
+      ...roster.filter((caller) => !saved.includes(caller.id)),
     ]
   }, [callers.data, saved])
 
   const { toggle } = draft
   const { reset } = save
   const toggleCaller = useCallback(
-    (authorId: string) => {
+    (callerId: string) => {
       reset()
-      toggle(authorId)
+      toggle(callerId)
     },
     [reset, toggle],
   )
@@ -76,9 +79,7 @@ export function CallerDirectory() {
 
   const roster = callers.data
   const { followed } = draft
-  const isUnfollowing =
-    followed !== null &&
-    (saved ?? roster.map((caller) => caller.authorId)).some((id) => !followed.includes(id))
+  const isUnfollowing = saved.some((id) => !followed.includes(id))
   const needle = search.trim().toLowerCase()
   const shown = followedFirst.filter((caller) => caller.displayName.toLowerCase().includes(needle))
 
@@ -104,9 +105,9 @@ export function CallerDirectory() {
         <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {shown.map((caller) => (
             <CallerCard
-              key={caller.authorId}
+              key={caller.id}
               caller={caller}
-              followed={isFollowed(followed, caller.authorId)}
+              followed={followed.includes(caller.id)}
               disabled={save.isPending}
               onToggle={toggleCaller}
             />
@@ -167,7 +168,7 @@ interface CallerCardProps {
   caller: Caller
   followed: boolean
   disabled: boolean
-  onToggle: (authorId: string) => void
+  onToggle: (callerId: string) => void
 }
 
 /** Memoized: a roster of hundreds must not re-render whole for one click. */
@@ -182,20 +183,22 @@ const CallerCard = memo(function CallerCard({ caller, followed, disabled, onTogg
         <p className="mt-0.5 text-xs text-ink-400">
           Last seen {new Date(caller.lastSeenAt).toLocaleString(undefined, SHORT_TIME)}
         </p>
-        <Link
-          to="/activity"
-          search={{ scope: callerSelectionKey({ authorId: caller.authorId }) }}
-          className="mt-0.5 inline-block text-xs text-brand hover:underline"
-        >
-          Recent activity
-        </Link>
+        {caller.authorId !== null && (
+          <Link
+            to="/activity"
+            search={{ scope: callerSelectionKey({ authorId: caller.authorId }) }}
+            className="mt-0.5 inline-block text-xs text-brand hover:underline"
+          >
+            Recent activity
+          </Link>
+        )}
       </div>
       <button
         type="button"
         aria-pressed={followed}
         aria-label={`Follow ${caller.displayName}`}
         disabled={disabled}
-        onClick={() => onToggle(caller.authorId)}
+        onClick={() => onToggle(caller.id)}
         className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
           followed
             ? 'bg-brand/15 text-brand hover:bg-brand/25'

@@ -6,7 +6,7 @@
  * reaches for the wrong account's Robinhood session gets that account's
  * numbers and the test notices.
  */
-import { vi, type Mock } from 'vitest';
+import { expect, vi, type Mock } from 'vitest';
 import type { FastifyInstance, InjectOptions, LightMyRequestResponse } from 'fastify';
 
 import type { OptionType, TradeExecutionMode } from '../../shared/types.js';
@@ -90,6 +90,7 @@ export function makeFakeBroker(options: FakeBrokerOptions = {}): FakeBroker {
       orderId: order.instrument.kind === 'equity' ? 'eq-001' : 'opt-001',
       status: 'queued',
     })),
+    findOrder: vi.fn<Broker['findOrder']>(async () => null),
     cancelOrder: vi.fn<Broker['cancelOrder']>(async () => undefined),
   };
   return { ...fake, ...(options.overrides as Partial<FakeBroker>) };
@@ -113,9 +114,18 @@ export const optionPosition = (
   averageEntryPrice: null,
 });
 
-/** The orders placed for stock or for contracts, in order. */
+/** The orders placed for stock or for contracts, in order, without the id each one gets for itself. */
 export const placedOrders = (broker: FakeBroker, kind: Instrument['kind']): OrderRequest[] =>
-  broker.placeOrder.mock.calls.map(([order]) => order).filter((order) => order.instrument.kind === kind);
+  broker.placeOrder.mock.calls
+    .map(([{ clientOrderId: _, ...order }]) => order)
+    .filter((order) => order.instrument.kind === kind);
+
+/** The registry wraps every broker, so which fake it reaches shows only in who gets asked. */
+export async function expectReaches(broker: Broker | null, behind: FakeBroker): Promise<void> {
+  const before = behind.getAccount.mock.calls.length;
+  await broker!.getAccount();
+  expect(behind.getAccount.mock.calls.length).toBe(before + 1);
+}
 
 /** The instruments priced, for stock or for contracts, in order. */
 export const markReads = (broker: FakeBroker, kind: Instrument['kind']): Instrument[] =>
@@ -133,7 +143,9 @@ export const makeFakeRegistry = (
 ): McpRegistry =>
   createMcpRegistry(
     adapterIds.map((id) => ({ id, quotesOptions: id === 'robinhood', open: (account) => open(account.id) })),
-    executionMode
+    executionMode,
+    undefined,
+    { lookupDelaysMs: [0] }
   );
 
 // =============================================================================

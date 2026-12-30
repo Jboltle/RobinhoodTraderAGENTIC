@@ -38,6 +38,7 @@ import { config } from '../shared/config.js';
 import { createLogger, errorFields } from '../shared/logger.js';
 import type { DiscordEnvelope } from '../shared/types.js';
 import type { PendingMessage, TraderDb } from './db.js';
+import { DatabaseError } from './db/errors.js';
 import type { MessageProcessor } from './pipeline/index.js';
 import { refreshRecapInsights } from './recaps/insights.js';
 import { ingestRecapEnvelope } from './recaps/sweep.js';
@@ -91,20 +92,45 @@ export function buildEnvelope(row: PendingMessage): DiscordEnvelope {
   };
 }
 
+/** Tries one message gets before it is set aside, so it cannot hold up the ones after it. */
+export const MAX_TRIES_PER_MESSAGE = 3;
+
 /**
  * One sweep: fetch and handle up to POLL_BATCH_SIZE rows. Returns how many
  * were handled. A row failure aborts the rest of the tick — the row stays
  * unprocessed and the next tick retries, which is the right behavior for
- * transient DB trouble and cannot loop hot (one attempt per interval).
+ * transient DB trouble and cannot loop hot (one attempt per interval). Only a
+ * row that fails by itself uses up its tries (`failedTries`, by message id):
+ * while the database is away nothing is wrong with the row.
  */
-export async function drainOnce(deps: PollerDeps): Promise<number> {
+export async function drainOnce(deps: PollerDeps, failedTries: Map<string, number> = new Map()): Promise<number> {
   const rows = await deps.db.listUnprocessedMessages(POLL_BATCH_SIZE);
   let handled = 0;
   for (const row of rows) {
-    await handleRow(deps, row);
+    try {
+      await handleRow(deps, row);
+      failedTries.delete(row.messageId);
+    } catch (err) {
+      if (err instanceof DatabaseError && err.isPassing) throw err;
+      const tries = (failedTries.get(row.messageId) ?? 0) + 1;
+      failedTries.set(row.messageId, tries);
+      if (tries < MAX_TRIES_PER_MESSAGE) throw err;
+      await setAside(deps, row, err);
+    }
     handled += 1;
   }
   return handled;
+}
+
+/** Records the message as failed, untraded, and lets the next one through even if that cannot be saved. */
+async function setAside(deps: PollerDeps, row: PendingMessage, reason: unknown): Promise<void> {
+  log.error('message set aside: it keeps failing', { messageId: row.messageId, ...errorFields(reason) });
+  try {
+    await deps.db.setMessageDisposition(row.messageId, 'failed', null);
+    await deps.db.markMessageProcessed(row.messageId);
+  } catch (err) {
+    log.error('could not record a message as failed', { messageId: row.messageId, ...errorFields(err) });
+  }
 }
 
 async function handleRow(deps: PollerDeps, row: PendingMessage): Promise<void> {
@@ -179,6 +205,7 @@ async function warnRivalInstance(deps: PollerDeps, messageId: string, now: Date)
  * NOTIFIED_POLL_INTERVAL_MS.
  */
 export function startPoller(deps: PollerDeps): () => void {
+  const failedTries = new Map<string, number>();
   let draining = false;
   let drainAgain = false;
   let stopped = false;
@@ -204,7 +231,7 @@ export function startPoller(deps: PollerDeps): () => void {
     drainAgain = false;
     // A failed or full batch comes back on the fast cadence.
     let retrySoon = true;
-    void drainOnce(deps)
+    void drainOnce(deps, failedTries)
       .then((handled) => {
         if (handled > 0) log.info('drained messages', { handled });
         retrySoon = handled === POLL_BATCH_SIZE;

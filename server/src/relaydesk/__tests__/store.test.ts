@@ -96,6 +96,21 @@ describe('PostgresIngestStore', () => {
     expect(onFeedChanges).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ kind: 'renamed', newName: CALLER_NAME })]);
   });
 
+  it('writes a new Caller on the renamed roster, not the Discord callers table', async () => {
+    const event = eventFrom('a');
+    const entry = { ...event, raw: { ...event.raw, eventType: 'entry' } };
+    const answer: Answer = async ({ text }) => {
+      if (text.includes('callers_has_name_key')) {
+        return [{ callers_has_name_key: false, renamed_roster_exists: true }];
+      }
+      return [];
+    };
+    await new PostgresIngestStore(() => fakeClient(statements, answer)).insertNew([entry]);
+
+    expect(statements.some(({ text }) => text.includes('insert into "relaydesk_callers"'))).toBe(true);
+    expect(statements.some(({ text }) => text.includes('insert into "callers"'))).toBe(false);
+  });
+
   it('reports a message from an unknown signal once, and an entry not at all', async () => {
     const onFeedChanges = vi.fn();
     const store = new PostgresIngestStore(() => fakeClient(statements), onFeedChanges);

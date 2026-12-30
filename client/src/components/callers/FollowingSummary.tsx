@@ -32,9 +32,8 @@ export function FollowingSummary({ draft, roster, disabled }: FollowingSummaryPr
   )
 }
 
-function describeFollowing(followed: string[] | null, roster: readonly Caller[]): string {
-  if (followed === null) return 'Following everyone — including Callers added later'
-  const listed = roster.filter((caller) => followed.includes(caller.authorId)).length
+function describeFollowing(followed: readonly string[], roster: readonly Caller[]): string {
+  const listed = roster.filter((caller) => followed.includes(caller.id)).length
   const unlisted = followed.length - listed
   const summary = `Following ${listed} of ${roster.length} Callers`
   return unlisted === 0 ? summary : `${summary}, and ${unlisted} not listed here`

@@ -33,8 +33,11 @@ import { submitOrder } from '../pipeline/execute.js';
 import { createMessageProcessor } from '../pipeline/index.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import { cancelStops, restMissingStops } from '../stops.js';
-import { createFakeDb, fakeAccount, fakeAlpacaPaperAccount, fakeTokens, type FakeDb } from './fakeDb.js';
-import { makeFakeBroker, makeHarness, optionPosition, placedOrders, type FakeBroker, type Harness } from './harness.js';
+import { BUYING,
+  callerIdOf,
+  createFakeDb, fakeAccount, fakeAlpacaPaperAccount, fakeTokens, type FakeDb } from './fakeDb.js';
+import { expectReaches,
+  makeFakeBroker, makeHarness, optionPosition, placedOrders, type FakeBroker, type Harness } from './harness.js';
 
 const PAPER_ONLY: TradeExecutionMode = 'paper_only';
 const OWNER = 'user-owner';
@@ -57,10 +60,11 @@ afterEach(() => {
   brokerStops.enabled = false;
 });
 
-/** Auto-executing and following everyone, with the calendar guards relaxed. */
+/** Auto-executing and following the entry's Caller, with the calendar guards relaxed. */
 const IMMEDIATE: TradeSettings = {
+  ...BUYING,
   executionMode: 'immediate',
-  followedCallerIds: null,
+  followedCallerIds: [callerIdOf('test-author')],
   regularHoursOnly: false,
   cooldownSeconds: 0,
 };
@@ -286,6 +290,7 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
         });
       }
       harness.db.seedSettings(other.id, otherSettings);
+      harness.db.seedSettings(PAPER.id, APPROVAL);
     }
 
     it("the paper account's approval places the order, with no credentials stored for it", async () => {
@@ -387,7 +392,8 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
       );
       expect(writes(behind(other))).toBe(0);
 
-      expect(brokers.for(PAPER).broker).toBe(behind(PAPER));
+      await brokers.for(PAPER).broker.cancelOrder(RESTING_STOP_ID);
+      expect(writes(behind(PAPER))).toBe(1);
     });
 
     it('submitOrder: refused for the other account, placed for the paper one', async () => {
@@ -463,7 +469,7 @@ describe('paper_only: the registry follows the account row', () => {
 
   it('a session opened for a paper account refuses writes once its row no longer reads as paper', async () => {
     const { brokers, behind } = makeWorld(fakeAccount(OTHER_ID, OWNER));
-    expect(brokers.for(PAPER).broker).toBe(behind(PAPER));
+    await expectReaches(brokers.for(PAPER).broker, behind(PAPER));
 
     const relabelled = brokers.for({ ...PAPER, isPaper: false }).broker;
 

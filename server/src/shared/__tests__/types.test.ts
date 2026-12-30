@@ -1,6 +1,6 @@
 /**
  * TradeSettingsSchema parse shapes for Following
- * (docs/specs/0001-caller-following.md): the three semantics the spec pins.
+ * (docs/specs/0001-caller-following.md) and for a new account.
  */
 import { describe, expect, it } from 'vitest';
 
@@ -21,24 +21,24 @@ describe('TradeSettingsSchema — followedCallerIds', () => {
     expect(TradeSettingsSchema.parse({ followedCallerIds: [] }).followedCallerIds).toEqual([]);
   });
 
-  it('keeps an explicit null: legacy rows still follow every Caller', () => {
-    expect(TradeSettingsSchema.parse({ followedCallerIds: null }).followedCallerIds).toBeNull();
-  });
-
-  it('keeps an explicit list: follow exactly those author ids', () => {
-    expect(
-      TradeSettingsSchema.parse({ followedCallerIds: ['author-1', 'author-2'] }).followedCallerIds
-    ).toEqual(['author-1', 'author-2']);
+  it('takes Caller ids, and neither "everyone" nor a Discord author id', () => {
+    const followedCallerIds = ['0b6f1c52-7d0e-4c7b-9a55-3f0c1f9f2b11'];
+    expect(TradeSettingsSchema.parse({ followedCallerIds }).followedCallerIds).toEqual(followedCallerIds);
+    expect(TradeSettingsSchema.safeParse({ followedCallerIds: null }).success).toBe(false);
+    expect(TradeSettingsSchema.safeParse({ followedCallerIds: ['author-1'] }).success).toBe(false);
   });
 });
 
-describe('TradeSettingsSchema — allowLottoTrades', () => {
-  it('defaults to off: a lotto is skipped until the user opts in', () => {
-    expect(TradeSettingsSchema.parse({}).allowLottoTrades).toBe(false);
-  });
-
-  it('keeps an explicit opt-in', () => {
-    expect(TradeSettingsSchema.parse({ allowLottoTrades: true }).allowLottoTrades).toBe(true);
+describe('TradeSettingsSchema — what a new account may buy', () => {
+  it('buys nothing: trading off, no amounts, no risky trades', () => {
+    expect(TradeSettingsSchema.parse({})).toMatchObject({
+      tradingEnabled: false,
+      entryPct: null,
+      closeOrTrimPct: null,
+      allowRiskyTrades: false,
+      riskyMaxPct: null,
+      riskyMaxUsd: null,
+    });
   });
 
   it('skips callouts with no stated price by default, with 5% slippage for when they are on', () => {
@@ -52,12 +52,6 @@ describe('TradeSettingsSchema — allowLottoTrades', () => {
     { slippagePct: 10.01, valid: false },
   ])('slippage of $slippagePct% is valid: $valid', ({ slippagePct, valid }) => {
     expect(TradeSettingsSchema.safeParse({ slippagePct }).success).toBe(valid);
-  });
-
-  it('sizes a lotto at a quarter percent by default, under Small', () => {
-    const settings = TradeSettingsSchema.parse({});
-    expect(settings.optionsLottoPct).toBe(0.25);
-    expect(settings.optionsLottoPct).toBeLessThan(settings.optionsSmallPct);
   });
 });
 

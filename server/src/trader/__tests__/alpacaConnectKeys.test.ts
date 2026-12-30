@@ -34,6 +34,26 @@ describe('POST /api/alpaca/connect', () => {
     vi.unstubAllGlobals();
   });
 
+  it('does not echo credential text when saving keys fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json(ALPACA_ACCOUNT, { status: 200 }))
+    );
+    const harness = makeHarness({ executionMode: 'approval' });
+    harness.db.addUser(USER, TOKEN, ROBINHOOD.id);
+    const leak = 'alpaca-secret-must-not-appear-in-response';
+    vi.spyOn(harness.db, 'ensureAlpacaPaperAccount').mockRejectedValueOnce(new Error(`simulated save failed: ${leak}`));
+    const response = await harness.as(TOKEN, {
+      method: 'POST',
+      url: '/api/alpaca/connect',
+      headers: { 'content-type': 'application/json', [VIEWED_ACCOUNT_HEADER]: ROBINHOOD.id },
+      payload: JSON.stringify({ apiKey: 'PKTEST', apiSecret: 'secret' }),
+    });
+    expect(response.statusCode).toBe(500);
+    expect(response.body).not.toContain(leak);
+    expect(response.json()).toEqual({ error: 'That did not work. Reload the page to see what was saved, then try again.' });
+  });
+
   it('stores paper keys and adds a connected Alpaca account without deployment keys', async () => {
     vi.stubGlobal(
       'fetch',

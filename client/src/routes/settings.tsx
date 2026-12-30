@@ -9,6 +9,7 @@ import {
   fetchCallers,
   fetchPortfolio,
   fetchSettings,
+  setTradingEnabled,
   type BrokerStatus,
   type Caller,
   type LadderLevel,
@@ -31,7 +32,6 @@ import {
   viewedAccountConnected,
   type ListedAccount,
 } from '../lib/accounts'
-import { isFollowed } from '../lib/following'
 import { cacheSavedSettings, saveSettings } from '../lib/settingsSync'
 import { useFollowingDraft, type FollowingDraft } from '../lib/useFollowingDraft'
 
@@ -68,6 +68,7 @@ function SettingsPage() {
   return (
     <div className="flex max-w-2xl flex-col gap-6">
       <BrokerSection account={account} />
+      <TradingSection settings={settings.data} />
       {/* Keyed by account: the form keeps what was typed in local state, and
           one account's values must never be left on screen to be saved onto
           another. */}
@@ -192,8 +193,58 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
   )
 }
 
+/**
+ * The switch for buying. It works at once and apart from the form, so turning
+ * it off never waits for, or saves, half-edited settings.
+ */
+function TradingSection({ settings }: { settings: TradeSettings }) {
+  const queryClient = useQueryClient()
+  const accountId = useViewedAccountId()
+  const { tradingEnabled } = settings
+  const change = useMutation({
+    mutationFn: (enabled: boolean) => setTradingEnabled(enabled, accountId),
+    onSuccess: (saved) => cacheSavedSettings(queryClient, saved, accountId),
+    onError: () => void queryClient.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEY }),
+  })
+
+  return (
+    <FormSection title="Trading">
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={tradingEnabled}
+          aria-label="Trading"
+          disabled={change.isPending}
+          onClick={() => change.mutate(!tradingEnabled)}
+          className={`relative h-6 w-11 shrink-0 rounded-full transition-colors disabled:opacity-50 ${tradingEnabled ? 'bg-brand' : 'bg-ink-600'}`}
+        >
+          <span
+            className={`absolute top-0.5 left-0.5 size-5 rounded-full bg-white transition-transform ${tradingEnabled ? 'translate-x-5' : ''}`}
+          />
+        </button>
+        <span className="text-sm font-medium text-white">{tradingEnabled ? 'On' : 'Off'}</span>
+      </div>
+      <p className="-mt-1 text-xs leading-relaxed text-ink-400">
+        {tradingEnabled
+          ? 'This account buys callouts from the Callers you follow.'
+          : 'This account buys nothing new. Exits and Max Loss keep running.'}
+      </p>
+      {settings.entryPct === null && <p className="text-xs text-warn">Next: set an entry amount.</p>}
+      {change.isError && (
+        <p role="alert" className="text-xs text-loss">
+          {change.error.message}
+        </p>
+      )}
+    </FormSection>
+  )
+}
+
 /** Mirrors MAX_SLIPPAGE_PCT in server/src/shared/types.ts, which enforces it. */
 const MAX_SLIPPAGE_PCT = 10
+/** Mirror the defaults of TradeSettingsSchema there: what a field left blank is saved as. */
+const DEFAULT_MAX_SINGLE_CONTRACT_PCT = 5
+const DEFAULT_EXIT_MODE: TradeSettings['exitMode'] = 'caller'
 
 function SettingsForm({
   account,
@@ -201,14 +252,14 @@ function SettingsForm({
   defaults,
 }: {
   account: ListedAccount | undefined
-  initial: TradeSettingsInput
-  defaults: TradeSettings | undefined
+  initial: TradeSettings
+  defaults: TradeSettings
 }) {
   // Following is edited apart from the rest: the Callers page saves it too, so
   // the copy this form opened with must never be written back.
-  const [form, setForm] = useState<SettingsFormValues>(() => withoutFollowing(initial))
+  const [form, setForm] = useState<SettingsFormValues>(() => formValues(initial))
   const callers = useQuery({ queryKey: ['callers'], queryFn: fetchCallers })
-  const following = useFollowingDraft(defaults?.followedCallerIds ?? null, callers.data)
+  const following = useFollowingDraft(defaults.followedCallerIds, callers.data)
   const queryClient = useQueryClient()
   const accountId = useViewedAccountId()
 
@@ -233,9 +284,9 @@ function SettingsForm({
 
   // Placeholder showing the value currently in effect for this account.
   const ph = (key: keyof TradeSettings): string =>
-    defaults === undefined
-      ? 'default (trader offline)'
-      : `current: ${Array.isArray(defaults[key]) ? (defaults[key] as string[]).join(',') : String(defaults[key])}`
+    `current: ${Array.isArray(defaults[key]) ? (defaults[key] as string[]).join(',') : String(defaults[key])}`
+
+  const exitMode = form.exitMode ?? DEFAULT_EXIT_MODE
 
   return (
     <form
@@ -303,40 +354,48 @@ function SettingsForm({
         />
       </FormSection>
 
-      <FormSection title="Position sizing">
-        <p className="-mt-2 text-xs leading-relaxed text-ink-400">
-          Each number below is a slice of your buying power. A stock callout
-          that says <em>medium size</em> deploys{' '}
-          {Math.min(form.equityMediumPct ?? 0, form.equityFullPct ?? 0)}% of it.
-          A callout with no size word uses Medium for stock and Small for
-          options; one the Caller labels a lotto uses Lotto. A share count,
-          contract count or dollar amount the Caller states on a buy is
-          ignored. Full is the ceiling: a Small, Medium or Lotto you set above
-          it is trimmed to it.
+      <FormSection title="Entry amount">
+        <NumberField
+          label="Use this much of your buying power per trade (%)"
+          value={form.entryPct ?? undefined}
+          onChange={(v) => set('entryPct', v ?? null)}
+          placeholder="not set yet"
+          min={0}
+          max={100}
+          step={0.25}
+        />
+        <EntryAmountHint
+          entryPct={form.entryPct ?? null}
+          maxSingleContractPct={form.maxSingleContractPct ?? DEFAULT_MAX_SINGLE_CONTRACT_PCT}
+          accountLabel={account?.label ?? UNNAMED_ACCOUNT}
+        />
+        <p className="text-xs leading-relaxed text-ink-400">
+          The same for stocks and options. A size, a share or contract count or a
+          dollar amount the Caller states is ignored.
         </p>
-
-        <SizingPreview form={form} accountLabel={account?.label ?? UNNAMED_ACCOUNT} />
-
-        <SizingRow
-          asset="Stock"
-          small={form.equitySmallPct}
-          medium={form.equityMediumPct}
-          full={form.equityFullPct}
-          onSmall={(v) => set('equitySmallPct', v)}
-          onMedium={(v) => set('equityMediumPct', v)}
-          onFull={(v) => set('equityFullPct', v)}
-        />
-        <SizingRow
-          asset="Options"
-          small={form.optionsSmallPct}
-          medium={form.optionsMediumPct}
-          full={form.optionsFullPct}
-          onSmall={(v) => set('optionsSmallPct', v)}
-          onMedium={(v) => set('optionsMediumPct', v)}
-          onFull={(v) => set('optionsFullPct', v)}
-        />
-        <NumberField label="Options · Lotto (%) — only used when lotto callouts are on, under Filters" value={form.optionsLottoPct} onChange={(v) => set('optionsLottoPct', v)} placeholder={ph('optionsLottoPct')} min={0} max={100} step={0.25} />
         <NumberField label="Skip an options trade if one contract alone costs more than (% of buying power)" value={form.maxSingleContractPct} onChange={(v) => set('maxSingleContractPct', v)} placeholder={ph('maxSingleContractPct')} min={0} max={100} step={0.5} />
+      </FormSection>
+
+      <FormSection title="Risky callouts">
+        <p className="-mt-2 text-xs leading-relaxed text-ink-400">
+          Callouts a Caller marks as risky, such as lottos, are skipped unless you
+          allow them. An allowed one still uses your entry amount, but never costs
+          more than the limit you set here. With both limits set, the lower counts.
+        </p>
+        <SelectField
+          label="When a callout is risky"
+          value={form.allowRiskyTrades === undefined ? undefined : String(form.allowRiskyTrades)}
+          options={['false', 'true']}
+          labels={{ false: 'Skip it', true: 'Buy, up to my limit' }}
+          placeholder="default: skip it"
+          onChange={(v) => set('allowRiskyTrades', v === undefined ? undefined : v === 'true')}
+        />
+        {form.allowRiskyTrades === true && (
+          <div className="grid grid-cols-2 gap-3">
+            <NumberField label="Most one risky trade may cost (% of the account)" value={form.riskyMaxPct ?? undefined} onChange={(v) => set('riskyMaxPct', v ?? null)} placeholder="not set" min={0} max={100} step={0.25} />
+            <NumberField label="Most one risky trade may cost ($)" value={form.riskyMaxUsd ?? undefined} onChange={(v) => set('riskyMaxUsd', v ?? null)} placeholder="not set" min={0} step={1} />
+          </div>
+        )}
       </FormSection>
 
       <FormSection title="Limits & cooldowns">
@@ -355,7 +414,7 @@ function SettingsForm({
           label="Daily loss limit (%)"
           value={form.maxDailyLossPct ?? undefined}
           onChange={(v) => set('maxDailyLossPct', v === 0 ? null : v ?? null)}
-          placeholder={defaults?.maxDailyLossPct == null ? 'off' : ph('maxDailyLossPct')}
+          placeholder={defaults.maxDailyLossPct == null ? 'off' : ph('maxDailyLossPct')}
           min={0}
           max={100}
           step={0.5}
@@ -364,7 +423,7 @@ function SettingsForm({
           label="Daily loss limit ($)"
           value={form.maxDailyLossUsd ?? undefined}
           onChange={(v) => set('maxDailyLossUsd', v === 0 ? null : v ?? null)}
-          placeholder={defaults?.maxDailyLossUsd == null ? 'off' : ph('maxDailyLossUsd')}
+          placeholder={defaults.maxDailyLossUsd == null ? 'off' : ph('maxDailyLossUsd')}
           min={0}
           step={50}
         />
@@ -372,21 +431,39 @@ function SettingsForm({
 
       <FormSection title="Exits">
         <p className="-mt-2 text-xs leading-relaxed text-ink-400">
-          Copy the caller&apos;s trims, or sell your own targets. A caller&apos;s full close still
-          closes whatever you have left from that caller. One mode at a time.
+          Copy each Caller&apos;s trims, sell at your own targets, or do both. A
+          Caller&apos;s full close still closes whatever you have left from that
+          Caller. Your own targets need a Max Loss.
         </p>
         <SelectField
-          label="Trim mode"
+          label="How positions are sold"
           value={form.exitMode}
-          options={['caller', 'ladder'] as const}
-          labels={{ caller: "Copy the caller's trims", ladder: 'My own targets' }}
+          options={['caller', 'ladder', 'both'] as const}
+          labels={{
+            caller: "Copy each Caller's exits",
+            ladder: 'Use my own exits',
+            both: 'Both, whichever comes first',
+          }}
           placeholder={ph('exitMode')}
           onChange={(v) => set('exitMode', v)}
         />
-        <TrimTargets
-          levels={form.trimLevels ?? defaults?.trimLevels ?? DEFAULT_TRIM_LEVELS}
-          onChange={(levels) => set('trimLevels', levels)}
-        />
+        {exitMode !== 'ladder' && (
+          <NumberField
+            label="Each trim sells this much of what's left (%)"
+            value={form.closeOrTrimPct ?? undefined}
+            onChange={(v) => set('closeOrTrimPct', v ?? null)}
+            placeholder="not set yet"
+            min={0}
+            max={100}
+            step={1}
+          />
+        )}
+        {exitMode !== 'caller' && (
+          <TrimTargets
+            levels={form.trimLevels ?? defaults.trimLevels ?? DEFAULT_TRIM_LEVELS}
+            onChange={(levels) => set('trimLevels', levels)}
+          />
+        )}
       </FormSection>
 
       <FormSection title="Max loss">
@@ -403,7 +480,7 @@ function SettingsForm({
           label="Max loss (%)"
           value={form.maxLossPct ?? undefined}
           onChange={(v) => set('maxLossPct', v === 0 ? null : v ?? null)}
-          placeholder={defaults?.maxLossPct == null ? 'off' : ph('maxLossPct')}
+          placeholder={defaults.maxLossPct == null ? 'off' : ph('maxLossPct')}
           min={0}
           max={100}
           step={1}
@@ -412,7 +489,7 @@ function SettingsForm({
           label="Max loss ($)"
           value={form.maxLossUsd ?? undefined}
           onChange={(v) => set('maxLossUsd', v === 0 ? null : v ?? null)}
-          placeholder={defaults?.maxLossUsd == null ? 'off' : ph('maxLossUsd')}
+          placeholder={defaults.maxLossUsd == null ? 'off' : ph('maxLossUsd')}
           min={0}
           step={1}
         />
@@ -431,13 +508,6 @@ function SettingsForm({
           options={['true', 'false']}
           placeholder={ph('regularHoursOnly')}
           onChange={(v) => set('regularHoursOnly', v === undefined ? undefined : v === 'true')}
-        />
-        <SelectField
-          label="Trade lotto callouts (entries the Caller labels a lotto)"
-          value={form.allowLottoTrades === undefined ? undefined : String(form.allowLottoTrades)}
-          options={['true', 'false']}
-          placeholder={ph('allowLottoTrades')}
-          onChange={(v) => set('allowLottoTrades', v === undefined ? undefined : v === 'true')}
         />
       </FormSection>
 
@@ -462,153 +532,50 @@ function SettingsForm({
   )
 }
 
-// =============================================================================
-// Position sizing
-// =============================================================================
-
 const USD = new Intl.NumberFormat(undefined, {
   style: 'currency',
   currency: 'USD',
   maximumFractionDigits: 0,
 })
 
-/** The three size keywords for one asset type, side by side. */
-function SizingRow({
-  asset,
-  small,
-  medium,
-  full,
-  onSmall,
-  onMedium,
-  onFull,
-}: {
-  asset: string
-  small: number | undefined
-  medium: number | undefined
-  full: number | undefined
-  onSmall: (value: number | undefined) => void
-  onMedium: (value: number | undefined) => void
-  onFull: (value: number | undefined) => void
-}) {
-  return (
-    <div className="grid grid-cols-3 gap-3">
-      <NumberField label={`${asset} · Small (%)`} value={small} onChange={onSmall} placeholder="" min={0} max={100} step={0.25} />
-      <NumberField label={`${asset} · Medium (%)`} value={medium} onChange={onMedium} placeholder="" min={0} max={100} step={0.25} />
-      <NumberField label={`${asset} · Full / ceiling (%)`} value={full} onChange={onFull} placeholder="" min={0} max={100} step={0.25} />
-    </div>
-  )
-}
-
-/**
- * What the numbers above actually do to the account: one bar per size, scaled
- * against the largest of them, plus the total that a full day of trading at
- * the daily cap could deploy.
- */
-function SizingPreview({
-  form,
+/** What the entry amount comes to for the account as it is now. */
+function EntryAmountHint({
+  entryPct,
+  maxSingleContractPct,
   accountLabel,
 }: {
-  form: SettingsFormValues
+  entryPct: number | null
+  maxSingleContractPct: number
   accountLabel: string
 }) {
   // Shares the dashboard's cache; `retry: false` so a disconnected broker
-  // degrades to percentages immediately instead of after three attempts.
+  // says so immediately instead of after three attempts.
   const portfolio = useQuery({
     queryKey: ['portfolio'],
     queryFn: fetchPortfolio,
     retry: false,
   })
-  const buyingPower = portfolio.data?.buyingPowerUsd ?? null
-
-  // Mirrors sizePct() in the server's riskFilter: Full is the ceiling, so a
-  // Small or Medium typed above it is clamped. Showing the clamped bar means
-  // the preview is always what the next callout actually deploys.
-  const equityFull = form.equityFullPct ?? 0
-  const optionsFull = form.optionsFullPct ?? 0
-  const sizes = [
-    { label: 'Stock · Small', pct: Math.min(form.equitySmallPct ?? 0, equityFull) },
-    { label: 'Stock · Medium', pct: Math.min(form.equityMediumPct ?? 0, equityFull) },
-    { label: 'Stock · Full', pct: equityFull },
-    { label: 'Options · Small', pct: Math.min(form.optionsSmallPct ?? 0, optionsFull) },
-    { label: 'Options · Medium', pct: Math.min(form.optionsMediumPct ?? 0, optionsFull) },
-    { label: 'Options · Full', pct: optionsFull },
-    { label: 'Options · Lotto', pct: Math.min(form.optionsLottoPct ?? 0, optionsFull) },
-  ]
-  const widest = Math.max(...sizes.map((s) => s.pct))
-  const dailyPct = (form.maxTradesPerDay ?? 0) * (form.equityFullPct ?? 0)
-
+  if (entryPct === null) {
+    return <p className="text-xs text-warn">Buys nothing until you set an entry amount.</p>
+  }
+  if (portfolio.data === undefined) {
+    return <p className="text-xs text-ink-400">Connect {accountLabel} to see this in dollars.</p>
+  }
+  const { buyingPowerUsd } = portfolio.data
+  const share = (pct: number): string => USD.format((buyingPowerUsd * pct) / 100)
   return (
-    <div className="rounded-lg border border-ink-600 bg-ink-700/40 p-4">
-      <div className="mb-3 flex items-baseline justify-between gap-3">
-        <span className="text-xs font-medium text-white">One trade costs</span>
-        <span className="text-xs text-ink-400">
-          {buyingPower === null
-            ? `connect ${accountLabel} to see dollar amounts`
-            : `of ${USD.format(buyingPower)} buying power`}
-        </span>
-      </div>
-
-      <div className="flex flex-col gap-2">
-        {sizes.map((size) => (
-          <SizingBar
-            key={size.label}
-            label={size.label}
-            pct={size.pct}
-            widthPct={widest > 0 ? (size.pct / widest) * 100 : 0}
-            buyingPower={buyingPower}
-          />
-        ))}
-      </div>
-
-      <div className="mt-3 border-t border-ink-600 pt-3">
-        <SizingBar
-          label="All day, worst case"
-          pct={dailyPct}
-          widthPct={Math.min(dailyPct, 100)}
-          buyingPower={buyingPower}
-          tone="warn"
-        />
-        <p className="mt-1.5 text-[11px] text-ink-400">
-          {form.maxTradesPerDay ?? 0} trades per day at Stock · Full.
-        </p>
-      </div>
-    </div>
-  )
-}
-
-function SizingBar({
-  label,
-  pct,
-  widthPct,
-  buyingPower,
-  tone = 'brand',
-}: {
-  label: string
-  pct: number
-  widthPct: number
-  buyingPower: number | null
-  tone?: 'brand' | 'warn'
-}) {
-  return (
-    <div className="flex items-center gap-3">
-      <span className="w-32 shrink-0 text-xs text-ink-400">{label}</span>
-      <div className="h-2 flex-1 overflow-hidden rounded-full bg-ink-700">
-        <div
-          className={`h-full rounded-full ${tone === 'warn' ? 'bg-loss/70' : 'bg-brand'}`}
-          style={{ width: `${widthPct}%` }}
-        />
-      </div>
-      <span className="w-28 shrink-0 text-right text-xs tabular-nums text-white">
-        {buyingPower !== null && `${USD.format((buyingPower * pct) / 100)} `}
-        <span className="text-ink-400">{pct}%</span>
-      </span>
-    </div>
+    <p className="text-xs text-white">
+      {entryPct}% of {USD.format(buyingPowerUsd)} is {share(entryPct)} per trade.
+      {maxSingleContractPct > entryPct &&
+        ` If one contract costs more than that, 1 is bought, up to ${share(maxSingleContractPct)}.`}
+    </p>
   )
 }
 
 type SettingsFormValues = Omit<TradeSettingsInput, 'followedCallerIds'>
 
-function withoutFollowing({ followedCallerIds: _, ...rest }: TradeSettingsInput): SettingsFormValues {
+/** What the form saves: not Following, and not the trading switch, which has its own save. */
+function formValues({ followedCallerIds: _, tradingEnabled: __, ...rest }: TradeSettings): SettingsFormValues {
   return rest
 }
 
@@ -639,11 +606,11 @@ function CallersSection({
         <div className="flex flex-wrap gap-4">
           {roster.map((caller) => (
             <CallerTile
-              key={caller.authorId}
+              key={caller.id}
               caller={caller}
-              followed={isFollowed(draft.followed, caller.authorId)}
+              followed={draft.followed.includes(caller.id)}
               disabled={disabled}
-              onToggle={() => draft.toggle(caller.authorId)}
+              onToggle={() => draft.toggle(caller.id)}
             />
           ))}
         </div>

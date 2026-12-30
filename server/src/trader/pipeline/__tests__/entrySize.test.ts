@@ -5,7 +5,7 @@ import type { Callout, SubmittedOrder } from '../../../shared/types.js';
 import { createQuoteSource } from '../../broker/quotes.js';
 import { TraderEvents } from '../../events.js';
 import type { RobinhoodMcpClient } from '../../robinhood/mcpClient.js';
-import { createFakeDb, fakeTokens } from '../../__tests__/fakeDb.js';
+import { BUYING, callerIdOf, createFakeDb, fakeTokens } from '../../__tests__/fakeDb.js';
 import {
   equityPosition,
   makeFakeBroker,
@@ -40,7 +40,7 @@ const OPTION: Callout = {
 };
 const unpriced = (callout: Callout): Callout => ({ ...callout, orderType: 'market', limitPrice: null });
 
-/** The order that goes out for this callout on an account with $10,000 and the default sizes. */
+/** The order that goes out for this callout on an account with $10,000 that enters with 2.5%. */
 async function orderFor(callout: Callout): Promise<SubmittedOrder | null> {
   const isOption = callout.assetType === 'option';
   const broker = makeFakeBroker({
@@ -55,7 +55,9 @@ async function orderFor(callout: Callout): Promise<SubmittedOrder | null> {
     executionMode: 'immediate',
     allowedTickers: [],
     regularHoursOnly: false,
-    followedCallerIds: [CALLER],
+    followedCallerIds: [callerIdOf(CALLER)],
+    ...BUYING,
+    entryPct: 2.5,
     buyUnpricedCallouts: true,
   });
   const brokers = makeFakeRegistry(() => ({
@@ -104,10 +106,9 @@ describe('an entry stating a number', () => {
     expect((await orderFor({ ...callout, sizeHint }))!.quantity).toBe(withoutNumber!.quantity);
   });
 
-  it('still takes its configured size from a size word beside the number', async () => {
-    // Options Medium is 1% of $10,000: five contracts at $0.20.
-    const order = await orderFor({ ...OPTION, positionSize: 'medium', sizeHint: { kind: 'contracts', value: 50 } });
+  it('takes no size word either', async () => {
+    const plain = await orderFor(OPTION);
 
-    expect(order!.quantity).toBe(5);
+    expect((await orderFor({ ...OPTION, positionSize: 'full' }))!.quantity).toBe(plain!.quantity);
   });
 });
