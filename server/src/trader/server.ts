@@ -52,6 +52,7 @@ import { readTokenStatus } from './robinhood/mcpClient.js';
 import { executionModeFor } from './broker/paperAccount.js';
 import type { McpRegistry } from './broker/registry.js';
 import { readEquityMarks } from './broker/equityMarks.js';
+import { BrokerBusyError } from './broker/errors.js';
 import type { AccountRow, Broker, BrokerPosition, UserBroker } from './broker/types.js';
 import type { TokenState } from './robinhood/types.js';
 import { createAlpaca, type AlpacaHttpClient } from './alpaca/client.js';
@@ -73,6 +74,8 @@ const PERFORMANCE_HISTORY_LIMIT = 500;
 // ponytail: fixed cadences; make these settings if anyone ever needs to
 // tune them.
 const SSE_PERFORMANCE_INTERVAL_MS = 10_000;
+/** One extra read after a 429, sooner than the regular tick, so the notice does not sit. */
+const BROKER_BUSY_RETRY_MS = 1_000;
 const SSE_HEARTBEAT_INTERVAL_MS = 20_000;
 /**
  * How often a cached connection (an open stream, the status/portfolio polls)
@@ -641,9 +644,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     try {
       return reply.send(await readPortfolio(broker));
     } catch (err) {
-      return reply
-        .status(503)
-        .send({ error: 'robinhood unavailable', detail: (err as Error).message });
+      const failure = brokerReadFailure(account, err);
+      return reply.status(failure.statusCode).send(failure.body);
     }
   });
 
@@ -660,9 +662,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         positions: await collectPerformance(tools, history, lots),
       });
     } catch (err) {
-      return reply
-        .status(503)
-        .send({ error: 'robinhood unavailable', detail: (err as Error).message });
+      const failure = brokerReadFailure(account, err);
+      return reply.status(failure.statusCode).send(failure.body);
     }
   });
 
@@ -734,6 +735,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return cached === null ? live?.session.isConnected() === true : live?.broker !== cached;
     };
 
+    let busyRetry: ReturnType<typeof setTimeout> | undefined;
+    let retriedBusy = false;
     const pushPerformance = async (): Promise<void> => {
       try {
         let tools = connection;
@@ -759,13 +762,25 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
           throw err;
         });
         const read = { tools, history, lots };
-        sendPerformance({
-          positions: await collectPerformance(read.tools, read.history, read.lots),
-          error: null,
-        });
+        const positions = await collectPerformance(read.tools, read.history, read.lots);
+        retriedBusy = false;
+        clearTimeout(busyRetry);
+        busyRetry = undefined;
+        sendPerformance({ positions, error: null });
       } catch (err) {
-        // Robinhood MCP down/unauthed: keep the stream alive with an error shape.
-        sendPerformance({ positions: null, error: (err as Error).message });
+        // Keep the stream alive with an error shape. A 429 names no broker
+        // and carries no positions, so the page does not zero the card or
+        // blame Robinhood. One sooner read follows; the regular tick keeps
+        // trying after that, and a good read clears the notice.
+        const message = err instanceof BrokerBusyError ? err.message : (err as Error).message;
+        sendPerformance({ positions: null, error: message });
+        if (err instanceof BrokerBusyError && !retriedBusy) {
+          retriedBusy = true;
+          busyRetry = setTimeout(() => {
+            busyRetry = undefined;
+            void pushPerformance();
+          }, BROKER_BUSY_RETRY_MS);
+        }
       }
     };
 
@@ -822,6 +837,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }, SSE_SESSION_CHECK_INTERVAL_MS);
 
     request.raw.on('close', () => {
+      clearTimeout(busyRetry);
       clearInterval(sessionTimer);
       clearInterval(performanceTimer);
       clearInterval(heartbeatTimer);
@@ -913,6 +929,23 @@ const notConnectedError = (deps: ServerDeps, account: AccountRow): string =>
   deps.brokers.supports(account)
     ? `${account.label} is not connected`
     : `${account.label} is not available on this deployment`;
+
+/** What a portfolio or positions read answers when the broker call failed. */
+function brokerReadFailure(
+  account: AccountRow,
+  err: unknown
+): { statusCode: number; body: { error: string; detail?: string } } {
+  // A 429 is a pause. Naming Robinhood here is how an Alpaca paper account
+  // was left saying Robinhood was down after the positions read had moved on.
+  if (err instanceof BrokerBusyError) return { statusCode: 429, body: { error: err.message } };
+  return {
+    statusCode: 503,
+    body: {
+      error: account.adapter === 'robinhood' ? 'robinhood unavailable' : 'broker unavailable',
+      detail: err instanceof Error ? err.message : String(err),
+    },
+  };
+}
 
 // =============================================================================
 // Approval

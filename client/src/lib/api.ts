@@ -582,8 +582,29 @@ export const fetchCallouts = (): Promise<CalloutItem[]> =>
 export const fetchCallers = (): Promise<Caller[]> =>
   request<{ callers: Caller[] }>('/api/callers').then((r) => r.callers)
 
-export const fetchPortfolio = (): Promise<PortfolioSummary> =>
-  request<PortfolioSummary>('/api/portfolio')
+/** Matches BrokerBusyError. A pause, retried below; any other failure is not. */
+const BROKER_BUSY_ERROR = 'the broker is busy'
+const BROKER_BUSY_ATTEMPTS = 4
+const BROKER_BUSY_WAIT_MS = 1_000
+
+const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * A 429 is retried here, with a short backoff, so the My trades notice does
+ * not stay up after the broker accepts the next read. The regular poll still
+ * runs if every attempt is busy.
+ */
+export const fetchPortfolio = async (): Promise<PortfolioSummary> => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await request<PortfolioSummary>('/api/portfolio')
+    } catch (err) {
+      const busy = err instanceof ApiError && err.message === BROKER_BUSY_ERROR
+      if (!busy || attempt >= BROKER_BUSY_ATTEMPTS) throw err
+      await wait(BROKER_BUSY_WAIT_MS * 2 ** (attempt - 1))
+    }
+  }
+}
 
 export const fetchBrokerStatus = (): Promise<BrokerStatus> =>
   request<BrokerStatus>('/api/broker/status')
