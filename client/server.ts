@@ -35,6 +35,9 @@ const PROXY_REQUEST_HEADERS = [
   // The account the page is showing; the trader refuses a request made for
   // one that is no longer selected (server/src/trader/auth.ts).
   'x-viewed-account',
+  // The visitor's address, set by Railway's edge; the trader limits password
+  // guesses by it.
+  'x-real-ip',
 ] as const
 
 /** gzip a response body when the browser accepts it. Egress is billed on this hop. */
