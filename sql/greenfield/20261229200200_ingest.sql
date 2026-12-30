@@ -180,7 +180,6 @@ create function public.caller_signals_move_events()
 as $$
 declare
   exits_without_caller uuid[];
-  exit_event_id uuid;
 begin
   -- Waits for events being stored or judged right now, which may have read the
   -- old Caller, and holds back new ones until this commits.
@@ -190,8 +189,7 @@ begin
       from public.ingest_events event
       join public.ingest_verdicts verdict on verdict.ingest_event_id = event.id
      where event.signal_id = new.signal_id and event.caller_id is null
-       and verdict.disposition = 'failed' and verdict.code = 'exit_unmatched'
-     order by event.listed_at, event.id);
+       and verdict.disposition = 'failed' and verdict.code = 'exit_unmatched');
   -- In id order and before the events, as sales do, so the two cannot deadlock.
   perform 1 from public.trades
     where ingest_event_id in (select id from public.ingest_events where signal_id = new.signal_id)
@@ -203,9 +201,8 @@ begin
    where ingest_event_id in (select id from public.ingest_events where signal_id = new.signal_id)
      and caller_id is distinct from new.caller_id;
   set constraints public.trades_event_caller_fkey immediate;
-  foreach exit_event_id in array exits_without_caller loop
-    perform public.open_missed_exit_notices(exit_event_id);
-  end loop;
+  -- All at once: until this commits, no new event can be stored, exits included.
+  perform public.open_missed_exit_notices(variadic exits_without_caller);
   return null;
 end;
 $$;

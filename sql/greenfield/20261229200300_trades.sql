@@ -47,7 +47,8 @@ create table public.trades (
   -- RejectionCode in server/src/shared/types.ts. No fixed list, so that a new
   -- code cannot lose a decision. With kind 'risk_rejected': 'no_stated_price'
   -- (the account skips callouts with no price), 'no_quote' (it buys them, but
-  -- no usable live price, or no price step within the slippage), 'trading_off',
+  -- no usable live price, or no price step within the slippage; without a live
+  -- price an account that asks first waits instead), 'trading_off',
   -- 'risky_blocked', 'risky_over_limit' and 'max_loss_required'. A waiting buy
   -- ended for the user says why: 'unfollowed', 'caller_exited' or 'trading_off'.
   -- 'replaced' is a waiting trim whose shares moved to a newer sale.
@@ -171,8 +172,24 @@ create table public.trades (
           and kind in ('pending_approval', 'sending', 'submitted')
       then coalesce(
         order_payload ->> 'orderType' = 'limit'
-          and jsonb_typeof(order_payload -> 'limitPrice') = 'number'
-          and order_payload -> 'limitPrice' > '0'::jsonb,
+          and ((jsonb_typeof(order_payload -> 'limitPrice') = 'number'
+                and order_payload -> 'limitPrice' > '0'::jsonb)
+            -- Neither the Caller nor the broker gave a price: it waits for a live
+            -- one, and cannot be sent without it.
+            or (kind = 'pending_approval'
+                and order_payload -> 'limitFromQuote' = 'true'::jsonb
+                and order_payload -> 'limitPrice' = 'null'::jsonb)),
+        false)
+      else true
+    end
+  ),
+  -- A buy that waits without a price has no size yet either.
+  constraint trades_copied_buy_has_size check (
+    case when ingest_event_id is not null and action is distinct from 'sell'
+          and kind in ('sending', 'submitted')
+      then coalesce(
+        jsonb_typeof(order_payload -> 'quantity') = 'number'
+          and order_payload -> 'quantity' > '0'::jsonb,
         false)
       else true
     end
@@ -613,14 +630,16 @@ create trigger trades_start_position
 
 -- Nothing is bought from a test signal, whatever its Caller and whoever follows
 -- them. Judged when a buy is saved, waits or is approved. An order that may be
--- out already can always be updated.
+-- out already can always be updated, also one recorded as failed that the broker
+-- then shows after all.
 create function public.trades_refuse_test_buy()
   returns trigger
   language plpgsql
   set search_path = ''
 as $$
 begin
-  if tg_op = 'UPDATE' and old.kind in ('sending', 'submitted') then
+  if tg_op = 'UPDATE' and (old.kind in ('sending', 'submitted')
+      or old.kind = 'execution_failed' and new.kind = 'submitted') then
     return new;
   end if;
   if exists (select from public.ingest_events event
@@ -705,7 +724,9 @@ create trigger exit_lots_check_link
 --   Not oversold: live sells never take more from a purchase than it filled. An
 --   unknown fill counts as nothing filled, never as the quantity ordered: a
 --   buy can keep working while its first contracts are sold.
--- They judge a sale when it is inserted, waits for approval or is approved.
+-- They judge a sale when it is inserted, waits for approval or is approved. A
+-- link added to a sale later is judged for its own purchase only: another
+-- purchase of that sale must not stop a buy's fill from being saved.
 -- Later updates carry what the broker did, and refusing those would lose the
 -- record of a real sale.
 create function public.trades_check_sale()
@@ -718,6 +739,7 @@ declare
   -- 0.1 + 0.2 is not 0.3.
   quantity_tolerance constant numeric := 0.000000001;
   checked_id uuid;
+  only_purchase uuid;
   takes_more boolean := true;
   sale public.trades;
   linked numeric;
@@ -733,6 +755,7 @@ begin
     takes_more := false;
   else
     checked_id := new.exit_trade_id;
+    only_purchase := new.entry_trade_id;
     takes_more := tg_op = 'INSERT'
       or new.quantity > old.quantity or new.entry_trade_id <> old.entry_trade_id;
   end if;
@@ -761,7 +784,9 @@ begin
     return null;
   end if;
   for purchase_id in
-    select entry_trade_id from public.exit_lots where exit_trade_id = checked_id order by 1
+    select entry_trade_id from public.exit_lots
+     where exit_trade_id = checked_id and (only_purchase is null or entry_trade_id = only_purchase)
+     order by 1
   loop
     -- The total must be read by a SECOND statement: one that locks and adds up
     -- together misses a sale that committed while it waited for the lock.

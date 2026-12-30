@@ -332,11 +332,15 @@ select pg_temp.assert_refused(
   format('update public.ingest_verdicts set ticker = %L', ticker), 'ingest_verdicts_ticker_check')
   from unnest(array['', ' ', 'xyz', 'XYZ ']) ticker;
 -- The query from the README, "Flow", for one Caller.
-create function pg_temp.flags_exit(named text, exit_listed_at timestamptz default 'infinity') returns boolean language sql as $$
+create function pg_temp.flags_exit(
+  named text, exit_listed_at timestamptz default 'infinity', from_caller uuid default null
+) returns boolean language sql as $$
   select exists (
     select from public.ingest_verdicts v join public.ingest_events e on e.id = v.ingest_event_id
      where v.disposition = 'failed' and v.acknowledged_at is null
-       and v.code in ('missing_caller', 'missing_contract', 'invalid_time') and (v.ticker = named or v.ticker is null)
+       and v.code in ('missing_caller', 'missing_contract', 'invalid_time', 'refused_by_database')
+       and (v.ticker = named or v.ticker is null)
+       and (from_caller is null or e.caller_id = from_caller or (e.caller_id is null and v.code = 'missing_caller'))
        and (e.listed_at <= exit_listed_at
             or v.code = 'invalid_time' or e.occurred_at is null
             or e.occurred_at > e.captured_at + interval '1 minute')) $$;
@@ -366,6 +370,20 @@ update public.ingest_verdicts set ticker = null where ingest_event_id = pg_temp.
 select pg_temp.assert(pg_temp.flags_exit('SPY'), 'without a ticker it flags them in any');
 update public.ingest_verdicts set acknowledged_at = now() where ingest_event_id = pg_temp.id('e1');
 select pg_temp.assert(not pg_temp.flags_exit('SPY'), 'until the operator acknowledges it');
+-- An event Postgres could not store, as the ingest worker saves it.
+insert into public.ingest_events (id, external_id, signal_id, raw)
+values (pg_temp.id('a24'), 'evt-a24', 'signal-c1', '{"refused_by_database":"22P05","fields":["body"]}');
+update public.ingest_verdicts
+   set disposition = 'failed', code = 'refused_by_database', reason = 'could not be stored', processed_at = now()
+ where ingest_event_id = pg_temp.id('a24');
+select pg_temp.assert(
+  pg_temp.flags_exit(ticker, exit_listed_at, pg_temp.id('c1'))
+    and not pg_temp.flags_exit(ticker, exit_listed_at, (select id from public.callers where name_key = 'examplealerts')),
+  'a refused event flags every exit of its own Caller, and no other')
+  from unnest(array['SPY', 'XYZ']) ticker, unnest(array[now() + interval '1 day', now() - interval '1 day']) exit_listed_at;
+update public.ingest_verdicts set acknowledged_at = now() where ingest_event_id = pg_temp.id('a24');
+select pg_temp.assert(not pg_temp.flags_exit('SPY'), 'a refused event flags none once acknowledged');
+delete from public.ingest_events where id = pg_temp.id('a24');
 select pg_temp.assert(
   (select caller_id is not null from public.ingest_events where id = pg_temp.id('e1')),
   'the verdict decides that an unnamed entry is not traded, not its Caller');
@@ -524,6 +542,34 @@ select pg_temp.assert_refused(
   'trades_copied_buy_has_limit');
 insert into public.trades (user_id, account_id, ingest_event_id, caller_id, kind, code, reason, action) values
   (pg_temp.id('a1'), pg_temp.id('b1'), pg_temp.id('10'), pg_temp.id('c1'), 'risk_rejected', 'no_stated_price', 'no price', 'buy');
+
+-- With no price from the Caller or the broker, a buy waits without a size or a
+-- limit. Approving sets both. It is never sent with only one of them.
+select pg_temp.add_event('19', 'c1');
+select pg_temp.add_buy('d5', '19', 'c1',
+  '{"orderType":"limit","limitPrice":null,"quantity":null,"limitFromQuote":true,"budgetUsd":250}', 'pending_approval');
+select pg_temp.assert(pg_temp.open_quantity('d5') = 0, 'a buy can wait for a live price');
+create function pg_temp.set_order(next_kind text, changes jsonb) returns void
+  language sql as $$
+  update public.trades set kind = next_kind, order_payload = order_payload || changes where id = pg_temp.id('d5');
+$$;
+select pg_temp.assert_refused(format('select pg_temp.set_order(%L, %L)', kind, changes), refused_by)
+  from unnest(array['sending', 'submitted']) kind,
+       (values ('{}', 'trades_copied_buy_has_limit'),
+               ('{"quantity":2}', 'trades_copied_buy_has_limit'),
+               ('{"limitPrice":0,"quantity":2}', 'trades_copied_buy_has_limit'),
+               ('{"limitPrice":1.5}', 'trades_copied_buy_has_size'),
+               ('{"limitPrice":1.5,"quantity":0}', 'trades_copied_buy_has_size'),
+               ('{"limitPrice":1.5,"quantity":-2}', 'trades_copied_buy_has_size'),
+               ('{"limitPrice":1.5,"quantity":"2"}', 'trades_copied_buy_has_size')) orders (changes, refused_by);
+select pg_temp.assert_refused(
+  format('select pg_temp.set_order(''pending_approval'', %L)', changes), 'trades_copied_buy_has_limit')
+  from unnest(array['{"limitFromQuote":false}', '{"orderType":"market"}', '{"limitPrice":0}']) changes;
+select pg_temp.set_order('sending', '{"limitPrice":1.5,"quantity":2}');
+select pg_temp.assert(
+  (select kind = 'sending' and open_quantity is null from public.trades where id = pg_temp.id('d5')),
+  'approving a buy at a live price gives it its size and limit');
+delete from public.trades where id = pg_temp.id('d5');
 
 -- Open quantity ---------------------------------------------------------------
 
@@ -955,6 +1001,13 @@ select pg_temp.assert_refused(
   $$insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload)
     values (pg_temp.id('e4'), pg_temp.id('a1'), pg_temp.id('b1'), 'stop:e1', 'sending', 'stop', 'sell', '{"quantity":3}');
     select pg_temp.link('e4', 'e1', 3); select pg_temp.check_now()$$, 'trades_sale_not_oversold');
+-- Another account's sale that names this purchase takes nothing from it.
+insert into public.trades (user_id, account_id, system_key, kind, reason, action, order_payload)
+select user_id, id, 'max-loss:' || pg_temp.id('e1') || ':2026-12-29:1', 'sending', 'stop', 'sell', '{"quantity":1}'
+  from public.accounts where id = pg_temp.id('b3');
+update public.trades set open_quantity = open_quantity where id = pg_temp.id('e1');
+select pg_temp.assert(pg_temp.open_quantity('e1') = 1, 'a Max Loss sale counts only in its own account');
+delete from public.trades where account_id = pg_temp.id('b3') and system_key like 'max-loss:%';
 select pg_temp.link('e3', 'e1', 2);
 select pg_temp.assert(pg_temp.open_quantity('e1') = 1, 'once linked it is not counted twice');
 update public.exit_lots set entry_trade_id = pg_temp.id('e2') where exit_trade_id = pg_temp.id('e3');
@@ -970,6 +1023,27 @@ select pg_temp.assert(pg_temp.open_quantity('e1') = 2, 'one that ended counts wh
 select pg_temp.assert(
   public.max_loss_purchase(key) is null, 'a key without a purchase id names none and raises nothing: ' || key)
   from unnest(array['max-loss:SPY 500C:2026-12-29:1', 'max-loss:', 'max-loss', 'stop:' || pg_temp.id('e1') || ':1']) key;
+
+-- A Close button sold 3 of one purchase and 2 of nobody's. Max Loss then sold the
+-- same 3, so that purchase is oversold. The fill of a later buy is saved anyway.
+select pg_temp.add_event(event, 'c2') from unnest(array['67', '68']) event;
+select pg_temp.add_buy('e5', '67', 'c2', '{"quantity":3,"status":"filled","filledQuantity":3}');
+select pg_temp.add_buy('e6', '68', 'c2', '{"quantity":2}', 'sending');
+insert into public.trades (id, user_id, account_id, system_key, kind, reason, action, order_payload) values
+  (pg_temp.id('e7'), pg_temp.id('a1'), pg_temp.id('b1'), 'manual:3', 'sending', 'sale', 'sell', '{"quantity":5}');
+select pg_temp.link('e7', 'e5', 3);
+select pg_temp.check_now();
+insert into public.trades (user_id, account_id, system_key, kind, reason, action, order_payload) values
+  (pg_temp.id('a1'), pg_temp.id('b1'), 'max-loss:' || pg_temp.id('e5') || ':2026-12-29:1', 'sending', 'stop', 'sell', '{"quantity":3}');
+update public.trades
+   set kind = 'submitted', order_payload = order_payload || '{"orderId":"e6","status":"partially_filled","filledQuantity":1}'
+ where id = pg_temp.id('e6');
+select pg_temp.assert_refused(
+  $$select pg_temp.link('e7', 'e6', 2); select pg_temp.check_now()$$, 'trades_sale_not_oversold');
+select pg_temp.link('e7', 'e6', 1);
+select pg_temp.check_now();
+select pg_temp.assert(
+  pg_temp.open_quantity('e6') = 0, 'a link is judged for its own purchase, not for the others of its sale');
 
 -- One broker order is one row in an account -------------------------------------
 
@@ -1283,9 +1357,10 @@ select pg_temp.assert(
 
 -- A signal renamed to a test name keeps its Caller and their exits. Its buys stop.
 insert into public.ingest_events (id, external_id, occurred_at, signal_id, raw)
-select pg_temp.id(event), 'evt-' || event, now(), 'signal-late', '{}' from unnest(array['a11', 'a12', 'a13']) event;
+select pg_temp.id(event), 'evt-' || event, now(), 'signal-late', '{}' from unnest(array['a11', 'a12', 'a13', 'a15']) event;
 select pg_temp.add_buy('b11', 'a11', 'c2', '{"quantity":1}', 'sending');
 select pg_temp.add_buy('b12', 'a12', 'c2', '{"quantity":1}', 'pending_approval');
+select pg_temp.add_buy('b15', 'a15', 'c2', '{"quantity":1}', 'execution_failed');
 update public.caller_signals set is_test = true where signal_id = 'signal-late';
 insert into public.ingest_events (id, external_id, occurred_at, signal_id, raw) values
   (pg_temp.id('a14'), 'evt-a14', now(), 'signal-late', '{}');
@@ -1303,6 +1378,12 @@ update public.trades
    set kind = 'submitted', order_payload = order_payload || '{"status":"filled","filledQuantity":1}'
  where id = pg_temp.id('b11');
 select pg_temp.assert(pg_temp.open_quantity('b11') = 1, 'the answer for an order sent before the rename is saved');
+select pg_temp.assert_refused(
+  $$update public.trades set kind = 'sending' where id = pg_temp.id('b15')$$, 'trades_no_buy_from_test_signal');
+update public.trades
+   set kind = 'submitted', order_payload = order_payload || '{"status":"filled","filledQuantity":1}'
+ where id = pg_temp.id('b15');
+select pg_temp.assert(pg_temp.open_quantity('b15') = 1, 'also when it was recorded as failed');
 select pg_temp.add_sale('b14', 'a14', 'c2', 'sending', '{"quantity":1}');
 select pg_temp.link('b14', 'b11', 1);
 select pg_temp.check_now();
@@ -1328,6 +1409,7 @@ update public.trades set exit_rules = pg_temp.exit_rules('{"exitMode":"ladder"}'
 select pg_temp.add_buy('b03', 'a03', 'c4', '{"quantity":1,"filledQuantity":1,"status":"filled"}', 'submitted', 'b5');
 select pg_temp.add_buy('b04', 'a04', 'c4',
   '{"quantity":1,"filledQuantity":1,"status":"filled","option":{"expiration":"2020-01-17"}}', 'submitted', 'b5');
+select pg_temp.add_buy('b06', 'a01', 'c4', '{"quantity":1,"filledQuantity":0,"status":"cancelled"}', 'submitted', 'b6');
 update public.ingest_verdicts
    set disposition = 'failed', reason = 'no Caller yet', processed_at = now(),
        code = case when ingest_event_id = pg_temp.id('a07') then 'management_message' else 'exit_unmatched' end
@@ -1360,9 +1442,29 @@ select pg_temp.assert(
     where closed_at is null and account_id = pg_temp.id('b1')),
   'an exit dated ahead does not hide a newer one');
 
+-- Those exits had a Caller, so moving the signal tells nobody again.
+update public.missed_exit_notices set closed_at = now() where closed_at is null;
+update public.caller_signals set caller_id = pg_temp.id('c2') where signal_id = 'signal-new';
+select pg_temp.assert(
+  not exists (select from public.missed_exit_notices where closed_at is null),
+  'only an exit that had no Caller opens notices when its signal gets one');
+update public.caller_signals set caller_id = pg_temp.id('c4') where signal_id = 'signal-new';
+
+-- An entry dated a little ahead, and an exit posted before that date.
+insert into public.ingest_events (id, external_id, occurred_at, captured_at, signal_id, raw) values
+  (pg_temp.id('a16'), 'evt-a16', now() + interval '40 seconds', now(), 'signal-c4', '{}'),
+  (pg_temp.id('a17'), 'evt-a17', now() + interval '20 seconds', now() + interval '20 seconds', 'signal-c4', '{}');
+select pg_temp.add_buy('b16', 'a16', 'c4', '{"quantity":1,"filledQuantity":1,"status":"filled"}', 'submitted', 'b6');
+update public.ingest_verdicts set disposition = 'failed', code = 'exit_unmatched', reason = 'unclear', processed_at = now()
+ where ingest_event_id = pg_temp.id('a17');
+select public.open_missed_exit_notices(pg_temp.id('a17'));
+select pg_temp.assert(
+  (select count(*) = 1 from public.missed_exit_notices where closed_at is null and account_id = pg_temp.id('b6')),
+  'an entry dated ahead counts from when we got it');
+
 -- An exit that names a contract tells only the holders of that ticker.
 update public.missed_exit_notices set closed_at = now() where closed_at is null;
-update public.trades set ticker = 'SPY' where id = pg_temp.id('b01');
+update public.trades set ticker = 'SPY' where id in (pg_temp.id('b01'), pg_temp.id('b16'));
 update public.ingest_verdicts set code = 'unsupported_event', exit_contract = '{"symbol":"XYZ"}' where ingest_event_id = pg_temp.id('a06');
 select public.open_missed_exit_notices(pg_temp.id('a06'));
 select pg_temp.assert(
@@ -1372,6 +1474,29 @@ select public.open_missed_exit_notices(pg_temp.id('a06'));
 select pg_temp.assert(
   (select count(*) = 1 and bool_and(account_id = pg_temp.id('b1')) from public.missed_exit_notices where closed_at is null),
   'holders of the named ticker are told, whatever the code');
+
+-- Contracts without a price. b4 has the same stock as b1, which also has an option in it.
+insert into public.missing_prices (id, account_id, symbol, option, since) values
+  (pg_temp.id('f21'), pg_temp.id('b1'), 'SPY', null, now() - interval '3 minutes'),
+  (pg_temp.id('f22'), pg_temp.id('b1'), 'SPY', '{"optionType":"call","strike":500}', now() - interval '1 minute'),
+  (pg_temp.id('f23'), pg_temp.id('b4'), 'SPY', null, now());
+select pg_temp.assert_refused(
+  format('insert into public.missing_prices (account_id, symbol, option) values (pg_temp.id(%L), %L, %L)', 'b1', 'SPY', option),
+  'missing_prices_contract_key')
+  from unnest(array[null, '{"strike":500,"optionType":"call"}']) option;
+create function pg_temp.tell(missing text) returns bigint
+  language sql as $$
+  with told as (
+    update public.missing_prices set told_at = now()
+     where id = pg_temp.id(missing) and told_at is null and since <= now() - interval '2 minutes' returning 1)
+  select count(*) from told;
+$$;
+select pg_temp.assert(pg_temp.tell('f22') = 0, 'the user is not told in the first two minutes');
+select pg_temp.assert(pg_temp.tell('f21') = 1, 'then the user is told');
+select pg_temp.assert(pg_temp.tell('f21') = 0, 'and only once');
+select pg_temp.assert_refused(
+  $$update public.missing_prices set since = now() + interval '1 minute' where id = pg_temp.id('f21')$$,
+  'missing_prices_told_after_since');
 select pg_temp.assert_refused(
   $$update public.ingest_verdicts set exit_contract = 'null' where ingest_event_id = pg_temp.id('a06')$$,
   'ingest_verdicts_exit_contract_check');
@@ -1380,6 +1505,8 @@ select pg_temp.assert_refused(
 
 create function pg_temp.version(account text) returns integer
   language sql as $$ select settings_version from public.accounts where id = pg_temp.id(account) $$;
+select pg_temp.assert_refused(
+  $$update public.accounts set execution_mode = 'auto'$$, 'accounts_execution_mode_check');
 select pg_temp.assert(pg_temp.version('b4') = 1 and pg_temp.version('b5') = 1, 'settings start at version 1');
 update public.accounts
    set entry_pct = 3, close_or_trim_pct = 25, max_loss_usd = 100
@@ -1475,8 +1602,13 @@ select pg_temp.assert_refused(
   $$delete from public.accounts where id = '00000000-0000-0000-0000-0000000000b1'$$, 'trades_account_owner_fkey');
 select pg_temp.assert_refused(
   $$delete from public.ingest_events where external_id = 'evt-1'; select pg_temp.check_now()$$, 'trades_event_caller_fkey');
+-- A Caller with nothing but a signal. With events or notices too, any of those
+-- foreign keys may be the one that refuses first.
+insert into public.callers (id, name_key, display_name) values (pg_temp.id('c9'), 'unused', 'Unused');
+insert into public.caller_signals (signal_id, signal_name, caller_id, last_seen_at) values
+  ('signal-c9', 'Unused', pg_temp.id('c9'), now());
 select pg_temp.assert_refused(
-  $$delete from public.callers where id = pg_temp.id('c1')$$, 'caller_signals_caller_id_fkey');
+  $$delete from public.callers where id = pg_temp.id('c9')$$, 'caller_signals_caller_id_fkey');
 update public.ingest_events set raw = null where external_id = 'evt-1';
 
 -- Sign-in: a new password ends the sessions the old one started.
@@ -1501,7 +1633,8 @@ select pg_temp.assert(
   and not exists (select from public.exit_lots) and not exists (select from public.account_work)
   and not exists (select from public.caller_trims) and not exists (select from public.caller_positions)
   and not exists (select from public.broker_connect_attempts)
-  and not exists (select from public.user_passwords) and not exists (select from public.sessions),
+  and not exists (select from public.user_passwords) and not exists (select from public.sessions)
+  and not exists (select from public.missing_prices),
   'deleting a user removes their accounts, trades and exit lots, and no one else''s');
 set constraints all immediate;
 set constraints all deferred;
@@ -1528,7 +1661,7 @@ select pg_temp.assert(
   and not exists (select from public.caller_positions)
   and not exists (select from public.caller_trims) and not exists (select from public.broker_connect_attempts)
   and not exists (select from public.allowed_emails) and not exists (select from public.user_passwords)
-  and not exists (select from public.sessions),
+  and not exists (select from public.sessions) and not exists (select from public.missing_prices),
   'a role that is not the owner reads no rows');
 reset role;
 

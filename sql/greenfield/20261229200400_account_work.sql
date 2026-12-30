@@ -1,6 +1,7 @@
 -- account_work: what each brokerage account still has to do about an event.
 -- missed_exit_notices: "this may have been an exit, check it". An exit we cannot
 -- match to one trade is never sold by itself and never dropped: it lands here.
+-- missing_prices: contracts Max Loss cannot judge, because no price comes in.
 
 -- One row per account in scope, saved with the verdict (README, "Flow"). Two
 -- accounts of one login are two rows. Accounts never wait for each other; one
@@ -62,12 +63,12 @@ create unique index missed_exit_notices_one_open_uidx
 create index missed_exit_notices_event_idx
   on public.missed_exit_notices (latest_event_id);
 
--- Tells every account that holds a purchase in the ticker this exit names, which
--- copies this Caller's exits and was called before it. An exit without a readable
--- ticker may mean any of them. For a possible exit we could not match, once: by
--- the trader with the verdict, or by caller_signals_move_events when the signal
--- gets its Caller after the verdict.
-create function public.open_missed_exit_notices(exit_event_id uuid)
+-- Tells every account that holds a purchase in the ticker an exit names, which
+-- copies its Caller's exits and was called before it. An exit without a readable
+-- ticker may mean any of them. For possible exits we could not match, each once:
+-- by the trader with the verdict, or by caller_signals_move_events when the
+-- signal gets its Caller after the verdicts.
+create function public.open_missed_exit_notices(variadic exit_event_ids uuid[])
   returns void
   language plpgsql
   set search_path = ''
@@ -78,25 +79,31 @@ begin
   -- the statement below reads after that, so whichever is second opens them.
   lock table public.ingest_events in row exclusive mode;
   insert into public.missed_exit_notices (account_id, caller_id, latest_event_id, message_count)
-  select distinct purchase.account_id, exit_event.caller_id, exit_event.id, 1
+  select purchase.account_id, exit_event.caller_id,
+         -- An exit dated ahead counts from when we got it, or it would hide newer ones.
+         (array_agg(exit_event.id
+            order by least(exit_event.listed_at, exit_event.captured_at) desc, exit_event.id desc))[1],
+         count(distinct exit_event.id)
     from public.ingest_events exit_event
     join public.ingest_verdicts verdict on verdict.ingest_event_id = exit_event.id
     join public.trades purchase on purchase.caller_id = exit_event.caller_id and purchase.action = 'buy'
     join public.ingest_events entry on entry.id = purchase.ingest_event_id
-   where exit_event.id = exit_event_id
+   where exit_event.id = any (exit_event_ids)
      and verdict.disposition = 'failed'
      and coalesce(upper(btrim(purchase.ticker)) = upper(btrim(verdict.exit_contract ->> 'symbol')), true)
-     and entry.listed_at < exit_event.listed_at
+     -- An entry dated ahead counts from when we got it too, or an exit posted
+     -- before that date would tell nobody.
+     and least(entry.listed_at, entry.captured_at) < exit_event.listed_at
      -- Unknown counts as held, and so does an order that may still fill.
      and (purchase.open_quantity > 0 or purchase.open_quantity is null or public.purchase_may_still_fill(purchase))
      -- Compared as text: a damaged date must not stop a signal from being saved.
      and coalesce(purchase.order_payload -> 'option' ->> 'expiration'
                     >= to_char(now() at time zone 'America/New_York', 'YYYY-MM-DD'), true)
      and public.purchase_copies_exits(purchase)
+   group by purchase.account_id, exit_event.caller_id
    order by purchase.account_id
   on conflict (account_id, caller_id) where closed_at is null do update
-    set message_count = missed_exit_notices.message_count + 1,
-        -- An exit dated ahead counts from when we got it, or it would hide newer ones.
+    set message_count = missed_exit_notices.message_count + excluded.message_count,
         latest_event_id = case
           when (select least(listed_at, captured_at) from public.ingest_events where id = missed_exit_notices.latest_event_id)
              > (select least(listed_at, captured_at) from public.ingest_events where id = excluded.latest_event_id)
@@ -106,5 +113,25 @@ begin
 end;
 $$;
 
+-- Contracts that Max Loss watches and gets no price for. By account and contract,
+-- not by purchase: it also watches contracts with no recorded purchase.
+create table public.missing_prices (
+  id uuid primary key default gen_random_uuid(),
+  account_id uuid not null references public.accounts (id) on delete cascade,
+  -- As in the purchases' order_payload. option is null for stock.
+  symbol text not null check (symbol <> ''),
+  option jsonb check (jsonb_typeof(option) = 'object'),
+  -- The first check without a price, in market hours.
+  since timestamptz not null default now(),
+  -- When the user was told: after 2 minutes. Needs attention lists these.
+  told_at timestamptz,
+  constraint missing_prices_told_after_since check (told_at >= since),
+  constraint missing_prices_contract_key unique nulls not distinct (account_id, symbol, option)
+);
+
+create index missing_prices_told_idx
+  on public.missing_prices (account_id) where told_at is not null;
+
+alter table public.missing_prices enable row level security;
 alter table public.account_work enable row level security;
 alter table public.missed_exit_notices enable row level security;
