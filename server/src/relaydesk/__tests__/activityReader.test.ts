@@ -468,6 +468,18 @@ describe('an event that breaks a database rule', () => {
     expect(store.catchUpFrom).toBeNull();
   });
 
+  it('is reported in the end on a very first run too', async () => {
+    store.events.clear();
+    feed = [activityItem('good', 1), activityItem('bad', 2)];
+    await expect(reader.fetchNew(signal)).rejects.toThrow('broken rule');
+    for (let pass = 0; pass < 2 * FILL_PAGE_LIMIT && store.catchUpFrom; pass += 1) {
+      await fillAll();
+      vi.advanceTimersByTime(REFUSED_RETRY_MS);
+    }
+    expect(store.catchUpFrom).toBeNull();
+    expect(gaps).toMatchObject([{ reason: 'limit_reached' }]);
+  });
+
   it('does not send a missed period back to its start at each fetch', async () => {
     const missed = Array.from({ length: 5 * PAGE_SIZE }, (_, index) => activityItem(`missed-${index}`, 10 + index));
     const top = Array.from({ length: PAGE_SIZE }, (_, index) => activityItem(`top-${index}`, 1));

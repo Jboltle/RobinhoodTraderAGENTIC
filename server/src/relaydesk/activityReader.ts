@@ -419,9 +419,9 @@ export class ActivityReader {
     // A refused event can be anywhere in the period.
     const to = hasRefused || !reached ? new Date() : reached;
     if (to <= from) return null;
-    // On a first run RelayDesk's history may simply be shorter than the window.
-    const hadStoredBefore = await this.deps.store.hasEventAtOrBefore(from);
-    return hadStoredBefore ? { from, to, reason } : null;
+    // On a first run RelayDesk's history may simply be shorter than the window. A refused event is surely missing.
+    const isMissing = hasRefused || (await this.deps.store.hasEventAtOrBefore(from));
+    return isMissing ? { from, to, reason } : null;
   }
 
   private logStored({ externalId, occurredAt, signalId, callerLabel, raw }: IngestEvent): void {
