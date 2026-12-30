@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { callerFromProfile, profileListSql, profileSource } from '../callerRoster.js';
+import {
+  callerFromProfile,
+  profileListSql,
+  profileSource,
+  relaydeskTradingCallersSql,
+} from '../callerRoster.js';
 
 describe('profileSource', () => {
   it('reads the greenfield callers table when that table has name_key', () => {
@@ -21,6 +26,12 @@ describe('profileListSql', () => {
   it('reads relaydesk_callers without Discord-only columns', () => {
     expect(profileListSql('relaydesk_callers')).toContain('relaydesk_callers');
     expect(profileListSql('relaydesk_callers')).not.toContain('discord_author_id');
+  });
+
+  it('omits lone signal-only rows from the Callers page', () => {
+    expect(relaydeskTradingCallersSql()).toContain('caller_signals');
+    expect(relaydeskTradingCallersSql()).toContain('followed_caller_ids');
+    expect(relaydeskTradingCallersSql()).toMatch(/signal_name[\s\S]*display_name/);
   });
 });
 
