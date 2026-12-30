@@ -32,7 +32,7 @@ Callouts will now arrive from RelayDesk as structured alerts, so the feed no lon
 - **Exits**: the user copies a Caller's exits, uses their own trim targets and close settings, or runs both, and whichever comes first sells. Exits we can't match to one trade wait under **Exits to check**.
 - **Entry amount**: one per broker, with no starting value. A broker buys nothing until the user sets it.
 - **Risky callouts** are skipped, unless the user allows them and sets the most one may cost.
-- **Dashboard** keeps the user's own positions and trades, and shows their own [profit and loss](#profit-and-loss) per broker. Today's simulated results of callouts go, and so do Recaps and Performance. New [Caller results](#caller-results), with the P&L from callouts, will be shown apart from the user's own; the method follows.
+- **Dashboard** keeps the user's own positions and trades, and shows their own [profit and loss](#profit-and-loss) per broker. Today's simulated results of callouts go, and so do Recaps and Performance. In their place come [Caller results](#caller-results), with the P&L from callouts, kept apart from the user's own.
 - **Brokers**: Robinhood, Alpaca or both under one login, each with its own rules and its own on/off switch. "Copy settings" brings one in line with another.
 
 The browser talks only to our API. It never calls RelayDesk, and nothing a user does here changes anything on RelayDesk's side.
@@ -64,8 +64,10 @@ Made by the owner on 2026-12-29, in our words.
 | Each trim sells a fixed % that the user sets, **of what is left**. That covers a Caller's own trim, such as "Sold 2 of 10", and every "Close or trim" update. Repeats keep trimming. All buys of the same contract from one Caller on that broker count together, and one contract in total stays until "fully out" or one of the user's own exits | No starting value, and required before exits are copied. The setting says all of this, and that many can arrive for one trade. See [How much a trim sells](#how-much-a-trim-sells) |
 | Following covers the whole Caller, with all their risk feeds and without test feeds | One entry per Caller on the Callers page. See [One Caller, several feeds](#one-caller-several-feeds) |
 | For a callout, show only what RelayDesk provides. Today's simulated results go | The user's own positions, orders and account results stay. See [Callout metrics](#callout-metrics) |
-| Show each Caller's results, calculated by us, because RelayDesk has none | Win rate and average return. The method follows. See [Caller results](#caller-results) |
-| The P&L from callouts is shown on the Dashboard. It works the same whichever broker a user has, with prices through an adapter | Kept apart from the user's own profit and loss. See [Caller results](#caller-results) |
+| Show each Caller's results, calculated by us, because RelayDesk has none | Win rate and average return, from the prices the Caller posted. See [Caller results](#caller-results) |
+| Contracts that a Caller never sold are valued at expiration, with the closing price from the viewer's own connected broker | Only that viewer sees results that use it. There is no paid price service |
+| Only Callers who usually post their sales show a win rate | The others show the reason, such as "Rarely posts sales" |
+| The P&L from callouts is shown on the Dashboard. The calculation is the same for every broker, with prices through an adapter | Kept apart from the user's own profit and loss. See [Caller results](#caller-results) |
 | The Dashboard shows the profit and loss of the user's own trades for the day, the week and all time, separately for each broker, from real or paper fills. Totals count only trades made through this app | See [Profit and loss](#profit-and-loss) |
 | UI and API first, broker wiring after | |
 | The RelayDesk version is built in this repo on the branch `relaydesk`, with its own Railway environment and database | The live trader keeps running until the switch |
@@ -131,6 +133,7 @@ Everything else in this file is this spec's proposal. No question is waiting for
 23. As a trader who tightens a stop, I want to know which positions it does not reach, so I never think I am protected when I am not.
 24. As a trader, I want to connect a broker by signing in on its own page, so I never give this app a password or a key.
 25. As a trader, I want to see what my own trades made today, this week and in all, per broker, and be told when a figure is incomplete.
+26. As a trader choosing whom to follow, I want to see how each Caller's callouts turned out, and be told when that can't be known, so a good-looking number doesn't mislead me.
 
 ## Parity with RelayDesk
 
@@ -149,7 +152,7 @@ Everything else in this file is this spec's proposal. No question is waiting for
 
 ## Navigation
 
-Dashboard, Activity, Callers, Settings. PR #29 also has Recaps and Performance. Both leave the navigation on `relaydesk`, but their code stays for now; see [Caller results](#caller-results).
+Dashboard, Activity, Callers, Settings. PR #29 also has Recaps and Performance. Both leave the navigation on `relaydesk`. What happens to their code is under [What must keep working without the book](#what-must-keep-working-without-the-book).
 
 Before any of these comes the sign-in screen (`AuthScreen`), with an email and a password field. Today it asks only for the email. Its design belongs to the sign-in change, not to this spec.
 
@@ -166,7 +169,7 @@ Before any of these comes the sign-in screen (`AuthScreen`), with an email and a
 
 ## Callout metrics
 
-**For a callout itself we show only what RelayDesk provides** (owner's decision, 2026-12-29). That is the contract, the Caller's stated entry price and the time. The capture has a price on 1,102 of the 1,107 entries that name a contract, and no result of any kind for a callout or a Caller. [Caller results](#caller-results), with the P&L from callouts, are the one exception: we calculate those. They replace the figures below, which go because of how they were made.
+**For a callout itself we show only what RelayDesk provides** (owner's decision, 2026-12-29). That is the contract, the Caller's stated entry price and the time. The capture has a price on 1,102 of the 1,107 entries that name a contract, and no result of any kind for a callout or a Caller. [Caller results](#caller-results), with the P&L from callouts, are the one exception: we calculate those, and only they use the prices a Caller posts with a sale. They replace the figures below, which go because of how they were made.
 
 | Goes from the screen | Where it is today |
 | --- | --- |
@@ -178,7 +181,7 @@ Before any of these comes the sign-in screen (`AuthScreen`), with an email and a
 All but the last come from **the simulated book**. It follows every callout as if somebody had bought it, usually for about $5,000. Performance, and Recaps for older days, use the recap posts from Discord.
 
 - **RelayDesk's own bots have results, but they are not a Caller's.** They depend on how this RelayDesk account set up its bots, so we don't show them.
-- **Numbers typed in a message appear only in the original message**, such as "+25%, close or trim". We don't make a figure from them.
+- **Numbers typed in a message appear only in the original message**, such as "+25%, close or trim". We don't make a figure from them, except for [Caller results](#caller-results).
 - "4 recent callouts" on a Caller's card stays. It counts what RelayDesk sent and is not a result.
 
 ### Figures that mix the two
@@ -188,7 +191,7 @@ The removed cards hold no figure of the user's own, so nothing in them had to be
 | Figure | How it is split |
 | --- | --- |
 | My trades, "Ours" beside "Theirs" | Ours is the user's own fill. Theirs is RelayDesk's stated entry price. Both stay **for buys**, with the gap in %, which says how good the user's fill was |
-| The same on a sell, and "Caller $" in Activity | Shows "-". RelayDesk gives no exit price; today it is read out of the message text |
+| The same on a sell, and "Caller $" in Activity | Shows "-". RelayDesk gives no exit price; today it is read out of the message text. Only [Caller results](#caller-results) use that one |
 | My trades, "Live" | Stays. It is the user's own position, from their broker |
 | A callout's card, with this account's outcome on it | The card goes. The outcome is in Activity and My trades |
 
@@ -196,7 +199,7 @@ Portfolio value, open positions, and P/L in $ and % for each position also stay.
 
 ### What must keep working without the book
 
-**No trade reads the book.** It is written beside the trading path, and [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has no tables for it or for recaps. But other code uses parts that sit in the same folders. The code stays until the method for [Caller results](#caller-results) is decided. Before any of it is deleted, move these. Paths are under `server/src/trader/` and `client/src/`, as on `relaydesk` at `5603a7f` and on PR #29.
+**No trade reads the book.** It is written beside the trading path, and [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has no tables for it or for recaps. But other code uses parts that sit in the same folders. It can be deleted once these are moved. Paths are under `server/src/trader/` and `client/src/`, as on `relaydesk` at `5603a7f` and on PR #29.
 
 | Still needed by | What it uses | What to do |
 | --- | --- | --- |
@@ -208,31 +211,128 @@ Portfolio value, open positions, and P/L in $ and % for each position also stay.
 | `PositionsTable`, `ActivityLedger` | Formatting in `lib/book.ts` and `components/performance/format.ts`, `OPTION_MULTIPLIER` in `lib/sessions.ts` | Move to one formatting file |
 | `CallerScopeSelect`, `/activity`, the Callers page | `CallerSelection` and its helpers in `lib/book.ts` | Move beside `CallerScopeSelect` |
 | Targets in Settings | `TrimLadder` in `components/book/` | Move to `components/settings/` |
+| [Caller results](#caller-results) | Percent helpers in `book/ladder.ts`; average, median and best in `recaps/analytics.ts`; the layout of `KpiGrid`, `PeriodToggle`, `ClosedRow` and `PositionCard` | Move, and give them the new figures |
 | My positions, "Live", the account card | The `performance` event and `/api/trades/performance` | **Keep. Only the name is like the removed page:** these are the broker's positions |
 
-**What the method doesn't use can then be deleted:** `book/`, `recaps/`, the call to `trackCallout` in the pipeline, `startBookMonitor` and `reparseStaleRecaps` at startup, `/api/book`, `/api/recaps/performance`, the `book` event, and the recap branch of the poller with its setting. The mapper still has to recognize a recap message, so that it never trades one.
+**Then the rest can be deleted.** Caller results use neither the simulated ladder, the book's monitor, the recap parser nor `tracked_callouts`: `book/`, `recaps/`, the call to `trackCallout` in the pipeline, `startBookMonitor` and `reparseStaleRecaps` at startup, `/api/book`, `/api/recaps/performance`, the `book` event, and the recap branch of the poller with its setting. The mapper still has to recognize a recap message, so that it never trades one.
 
 The live trader on `main` keeps all of it until the switch.
 
 ### Caller results
 
-**What the Callers' callouts made will be shown, calculated by us** (owner's decision, 2026-12-29), because RelayDesk has no results. That is each Caller's win rate and average return, and the **P&L from callouts on the Dashboard**.
+**What the Callers' callouts made, calculated by us** (owner's decision, 2026-12-29), because RelayDesk has no results: a win rate and an average return per Caller, and the **P&L from callouts on the Dashboard**.
 
-- **The method is still being worked out.** It will say what counts, how the figures are calculated, which are shown and where, and what is stored. Until it is in this spec, no page shows a result of a callout or a Caller.
-- **It is the same whichever broker a user has.** Two users see the same result for the same callout. No user's broker, account or fills go into it.
-- **Prices come through an adapter**: one interface for the price of a contract, with the source behind it. The calculation and the Dashboard never name a broker, so a source can be added or replaced without changing them. The shared quotes in `broker/quotes.ts` already work like this, but they need at least one connected account whose broker prices options. Which source is used follows with the method.
-- **It is never mixed with the user's own [profit and loss](#profit-and-loss):**
+1. **A result comes from the prices the Caller posted**: entry, trims, averages and exit. This part is the same for everyone.
+2. **What was never sold is valued at expiration**, with the closing price that the viewer's own connected broker gives. Only that viewer sees results that use it.
+3. **Unsold contracts always count.** Leaving them out would leave mostly the callouts that ended well, and flatter the Caller.
+4. **Only Callers who usually post their sales get a win rate.**
+
+**It is never mixed with the user's own [profit and loss](#profit-and-loss).** No figure adds the two, and neither is used to work out the other:
 
 | | P&L from callouts | The user's own profit and loss |
 | --- | --- | --- |
 | Says | What the callouts made | What this user made |
-| Made from | The callout, and prices through the adapter | The fills at the user's broker, real or paper |
-| Depends on the user's broker | No | Yes, one row per broker |
-| On the Dashboard | A block of its own, whose title says that these are not the user's trades | [Profit and loss](#profit-and-loss) |
+| Made from | The prices the Caller posted, and closing prices from the viewer's broker | The fills at the user's broker, real or paper |
+| Depends on the user's broker | Only for contracts that expired unsold, and for open callouts | Yes, one row per broker |
+| Depends on the user's trades | No | Yes |
+| On the Dashboard | [A block of its own](#dashboard-pl-from-callouts), which says that these are not the user's trades | [Profit and loss](#profit-and-loss) |
 
-No figure adds the two, and neither is used to work out the other.
+| The same for everyone | The viewer's own |
+| --- | --- |
+| Entry, sales, averages and exit of each callout | What unsold contracts were worth at expiration |
+| Results of callouts the Caller closed at posted prices | Results of callouts that expired with contracts unsold |
+| Which Callers get a rate, and the reason when they don't | Win rate, average, median, best, and the P&L from callouts |
+| How many callouts were posted, unsold or not counted | Prices and results of open callouts |
 
-**Until the method is here, the code of the simulated book, Recaps and Performance is not deleted.** The method may use parts of it.
+**There is one win rate and one average per Caller**, and both include the viewer's own expired results. The page says how many callouts were valued, and with which broker. So two users can see slightly different figures.
+
+#### How a result is worked out
+
+**Return = average exit ÷ average entry − 1**, both weighted by contracts. **Percent is the main figure. Dollars always mean one contract**, (exit − entry) × 100, because we don't know how many a Caller bought. Results are before fees.
+
+- **Closed by the Caller:** bought at $1.00, sold 2 at $1.25 and the other 8 at $1.50. Average exit $1.45, so **+45%**, or $45 for one contract.
+- **Expired with contracts unsold:** a contract is worth closing price − strike for a call, strike − closing price for a put, and never less than zero. 5 bought at $1.00, 1 sold at $1.25, 4 never sold. If the stock closes $1.50 above the strike, the average exit is (1.25 + 4 × 1.50) ÷ 5 = $1.45, so **+45%**. Below the strike it is 1.25 ÷ 5 = $0.25, so **−75%**.
+- **With an average after a trim:** 4 bought at $2.00, 2 sold at $3.00, 2 added at $1.00, which makes the average $1.50, then 4 sold at $1.80. Average entry $1.67, average exit $2.20, so **+32%**.
+- **Won** counts gains out of all counted callouts. Break-even is not won.
+
+| Case | Rule |
+| --- | --- |
+| "Sold X of Y" | X is a [running total](#sold-x-of-y-is-a-running-total). This sale is X less the highest X before it |
+| A "sold all" card with entry and average exit | Settles the whole callout, and replaces what the trims gave |
+| A closing message posted twice | Counts once |
+| The same contract again while open | Part of the same callout. At another price it counts only once the Caller states the average |
+| The same contract again after a close | A new callout |
+| "Close or trim" updates | Ignored. They are automatic, not something the Caller did |
+| An exit with only a percentage | Used only if it closes the whole position, nothing was trimmed before, and it has exactly one percentage and says whether it is a gain or a loss |
+| Posted sales alone already beat the entry | Won, whatever the closing price |
+| Expiration recaps | Never a result. Their percentage appears to be the highest gain, not what was made |
+| Risk feeds | Count under the Caller, with their label |
+| Test feeds, and entries that name no contract | Never callouts |
+
+**Some callouts can't be counted**, for anyone. They are listed, with the reason, and are in no figure: no entry price; closed without a price; a trim whose size isn't known; an average the Caller didn't state; an exit that could belong to several callouts; a period we never read; and an index contract that expired on a monthly date (third Friday), which can settle on that morning's price instead of the close.
+
+#### Which Callers get a win rate
+
+All three must be true. The limits are ours, and the owner agreed to them:
+
+- at least **10** finished callouts can be counted;
+- at least **half** of the finished callouts can be counted;
+- at least **half** of the finished callouts have a sale or close posted.
+
+They look at everything we have of that Caller, not only the period on screen, and only at what the Caller posted, never at whether a viewer has a closing price. So the same Callers are rated for everybody. The period on screen needs 10 counted callouts of its own; with fewer it says "Too few callouts in this period".
+
+**A Caller without a rate shows the first reason that fits:**
+
+| Reason | When |
+| --- | --- |
+| "Too few callouts" | Fewer than 10 are finished |
+| "Rarely posts sales" | Under half have a sale or close posted |
+| "Sales posted without enough detail" | Under half can be counted |
+| "Too few callouts" | Fewer than 10 can be counted |
+
+They have no average, median or best either, and **don't count in the P&L from callouts**; the block says how many Callers that leaves out. Their callouts are still listed one by one, with a result where there is one.
+
+#### Without a broker, or without some prices
+
+A missing closing price is never replaced by the current price or by another user's.
+
+| The viewer has | A rated Caller shows |
+| --- | --- |
+| **No broker** | "At least 33 of 96": unsold contracts count as worth nothing, so the true figure is the same or higher. No average, median, best or P&L. Marked **Incomplete**: "38 callouts expired unsold. Connect a broker to value them." |
+| **Prices for under 90%** of that Caller's unsold callouts in the period | The same, with how many are missing: "12 of 38 have no closing price from your broker." |
+| **Prices for 90% or more** | Everything. While any are missing, the rate still says "At least", the average, median, best and P&L leave those out, and the number missing stands beside them |
+
+The 90% is our default. A callout the Caller closed is complete for everyone.
+
+**Connecting a broker later fills in past closing prices once**, for every unsold callout we have. Until that is done the page says "At least".
+
+#### Closing prices
+
+- **The right price is the last regular trade of the day over all exchanges**, not adjusted for later splits, because the strike isn't.
+- **Each stock and day has one saved price per user**, so two callouts on it always agree. It doesn't follow the broker shown on the Dashboard.
+- **With two brokers, an official close beats a last trade.** If both have an official close, the broker connected first is used. If one has none, the other is asked. They are never averaged.
+- **They are read after 20:00 New York time** on the day of expiration, and again before the next open. Until then the callout says "Expired, result tonight".
+- **A saved price stays.** Only an official close replaces a last trade.
+- **After a disconnect the saved prices stay**, so past results don't change. They go when the account row or the user is deleted. Contracts that expire later have none until a broker is connected again.
+
+| | Tonight's close | Past closes | Index |
+| --- | --- | --- | --- |
+| **Alpaca** | Official | Official | Sold separately by Alpaca, so usually none |
+| **Robinhood** | Official | The last trade, not the official close: marked "approximate" | Not an official close: marked "approximate". It can refuse an index |
+
+**So somebody with only Alpaca may see incomplete results** when a Caller posts index callouts such as SPX. How often is being counted. The page then says "Your broker gives no index prices", not that something failed.
+
+**Each broker adapter supplies its closing prices through one interface.** The calculation gets a price and never learns which broker it came from, so another broker is one new class.
+
+#### Keeping one user's prices from another
+
+Both brokers' terms, as we read them, forbid passing their prices on to other people. So:
+
+- **Only one private table holds closing prices, per user. A result that uses them is never saved**; it is worked out when the page is opened.
+- The server takes the user from the session, never from the request.
+- What is pushed to everybody carries posted results only. The viewer's part comes from their own request, sent as `private, no-store`, and the browser drops it on sign-out.
+- Logs, alerts and AI prompts never contain these prices or results.
+- **Prices of open callouts come only from the viewer's own brokers**: the one shown on the Dashboard first, then another of theirs with a price under 2 minutes old. An older price is shown with its time and left out of the total. `broker/quotes.ts` shares prices between users today, so this needs a way of its own.
 
 ## Profit and loss
 
@@ -420,6 +520,7 @@ It slides over the right side of the page and closes with X, Esc or a click outs
 ```
 
 - **One card per Caller**, however many feeds they post in. The card names the risk labels they use, and what this account does with those: "Some High Risk, Speculative. You skip those."
+- **Each card has the Caller's result over everything we have**, by the rules of [Caller results](#caller-results): "Won 41 of 96, average -8%", "Won at least 33 of 96, incomplete", or the reason there is none, such as "Rarely posts sales". It links to their callouts in the Dashboard block.
 - The checkbox picks Callers for a group edit. It never changes Following. The Follow button never changes settings.
 - The picture shows Avery just unfollowed and not saved yet. The bar at the bottom appears only while there are unsaved follow changes.
 - `((o))v` is followed: full color, brand ring, check. `(o)` is not: gray.
@@ -743,6 +844,8 @@ New. It opens from "Copy settings" in Settings, and is offered when a broker is 
 | (!) 1 trade not counted: expired, result not known yet          [See it]    |
 | Days start at midnight, Los Angeles time. The week starts on Monday.        |
 |                                                                             |
+| P&L FROM CALLOUTS    what the Callers' callouts made            (see below) |
+|                                                                             |
 | MY POSITIONS     from your broker, with P/L in $ and %                      |
 | MY TRADES        your orders and fills                                      |
 | CALLOUT FEED     newest first, with what this account did                   |
@@ -750,6 +853,53 @@ New. It opens from "Copy settings" in Settings, and is offered when a broker is 
 ```
 
 The order is today's, without the book, and with [Profit and loss](#profit-and-loss) in its place. That lists every broker, whichever one is shown; the rest of the page is about the one shown. On a phone each broker is a block of its own, with the four figures under each other. Waiting trades keep their buttons, as on PR #29.
+
+### Dashboard, P&L from callouts
+
+New. It stands below the user's own profit and loss, under its own heading. The rules are under [Caller results](#caller-results). With a broker:
+
+```text
++---------------------------------------------------------------------------+
+| P&L FROM CALLOUTS                      [Today] [7 days] [30 days] [All]   |
+| From the prices Callers posted. Not your trades, and not checked.         |
+|                                                                           |
+| Caller    Won        Average  Median   Best    1 contract of each         |
+| Avery     41 of 96   -8%      -22%     +140%   -$310 on $9,400            |
+|           58 as posted, 38 valued with your Robinhood, 6 not counted      |
+| Jordan    Rarely posts sales (2 of 30)                                    |
+|                                                                           |
+| All       One contract of each: -$310. 1 Caller without a rate left out.  |
+|                                                                           |
+| Avery     SPY $600 put 12/29   $1.00 -> $0.25   -75%   calculated         |
+|           1 of 5 sold at $1.25, the rest expired worthless                |
+|                                                                           |
+| Open now (3)                            Prices from your Robinhood, 10:42 |
+| Avery     NVDA $150 call 1/15   $2.40 -> $2.88   +20%   +$48 a contract   |
++---------------------------------------------------------------------------+
+```
+
+Without a broker:
+
+```text
++---------------------------------------------------------------------------+
+| P&L FROM CALLOUTS   INCOMPLETE         [Today] [7 days] [30 days] [All]   |
+| 38 callouts expired unsold. Connect a broker to value them.               |
+|                                                                           |
+| Caller    Won                                                             |
+| Avery     At least 33 of 96                                               |
+| Jordan    Rarely posts sales (2 of 30)                                    |
+|                                                                           |
+| Avery     SPY $600 put 12/29   $1.00 -> ?     1 of 5 sold at $1.25        |
+|           Expired with contracts unsold. Connect a broker to see it       |
++---------------------------------------------------------------------------+
+```
+
+- **Every Caller is listed**, followed or not, the followed ones first. A click on one lists all their callouts of that period, also when they have no rate.
+- **A callout belongs to the New York day it closed or expired.** The user's own profit and loss uses the browser's time zone, so "Today" can differ between the two. The block says "New York trading days".
+- **All** names the day it starts: the first day we have callouts for.
+- **"Calculated"** marks a result that uses a closing price. **"Approximate"** marks one whose price was a last trade or an index value. Hovering or tapping it says which price, from which broker and day.
+- Closed and open callouts stay apart and are never added up.
+- On a phone each Caller is a card with the figures under each other.
 
 ### Dashboard, exits to check
 
@@ -852,7 +1002,8 @@ These replace the `ActivityCard` and `CallerAvatarRow` of the first draft.
 | `ProfitPanel` | `components/ProfitPanel.tsx` | new: closed and open profit per broker, and the list of what is not counted |
 | `PositionActions` | `components/PositionActions.tsx` | new: Close and Trim, per purchase |
 | `TradesTable`, `TradeRow` | `components/TradesTable.tsx` | existing. A row keeps its approval buttons and expands to its details. A sell shows no Caller price |
-| `KpiGrid`, `PeriodToggle`, `PositionCard`, `ClosedRow`, and all of `components/recaps/` and `components/performance/` | | no longer shown. The code stays until the method for [Caller results](#caller-results) is decided |
+| `CalloutResultsPanel` | `components/CalloutResultsPanel.tsx` | new: the P&L from callouts, per Caller, with their callouts and the open ones. It takes the layout of `KpiGrid`, `PeriodToggle`, `PositionCard` and `ClosedRow` |
+| All of `components/recaps/` and `components/performance/`, and the rest of `components/book/` | | deleted once the [parts still needed](#what-must-keep-working-without-the-book) have moved |
 
 ```ts
 interface CallerSettingsDrawerProps {
@@ -1471,13 +1622,16 @@ Needed for the decisions above:
 21. **The cooldown leaves out a contract still held**, so that [the same call from two feeds](#the-same-call-from-two-feeds) is bought from each.
 22. **[Following a whole Caller](#one-caller-several-feeds).** Feeds are grouped into Callers by name, each with its risk label and whether it is a test feed. The operator can correct the grouping.
 23. **The [trim %](#how-much-a-trim-sells)** for every copied trim, with no default, no copied exits without it, and one contract per position that no trim sells. Today a trim sells the share the Caller states, or half.
-24. **The simulated book and recaps are switched off, not deleted.** Today the pipeline and startup call both, and their tables don't exist in the new database. Their code stays until the method for [Caller results](#caller-results) is decided.
+24. **The simulated book and recaps go.** Today the pipeline and startup call both, and their tables don't exist in the new database. Switch them off first, move the [parts still needed](#what-must-keep-working-without-the-book), then delete the rest.
 25. **An entry whose feed has no name goes to no Caller.** It is `failed` with the code `missing_caller`, nobody buys it, and the operator is alerted. The mapper on PR #21 does this; the trader has to save the verdict and send the alert.
 26. **Expirations are recorded.** Nothing does that today: an expired contract is only left out of the checks. The broker adapter needs a new read for it, which can answer "this broker doesn't report it". See [How each case counts](#how-each-case-counts).
 27. **A sale's fill is saved with its real price and time.** `filledAt` is set today only when an order filled completely, and to the time we noticed. A sale that filled in part needs it too, with the broker's time where it gives one. Every adapter gives only a real fill price, or none. The Robinhood reader takes the order's `price` when there is none, which must stop.
 28. **A buy that was found late stays recognizable.** `not_found_at` is cleared once it is found, so the trader also saves `foundLateAt` in `order_payload`: the time on our clock when we found it, not when it filled. Without it, "This buy went through after all" can't be shown after a reload. The orders that could be a buy are kept in memory from the trader's last check, about 15 seconds apart, and pushed to the account when they change.
 29. **Exits deal with buys that are still open**, by the [rules above](#exits-while-a-buy-is-still-open): what each exit cancels, and a limit sale beside a buy that stays open. The trader never cancels an order it didn't place.
 30. **A buy that an exit cancelled keeps the reason**, as `cancelledFor` in its `order_payload`: `max_loss`, `button`, `stop`, `time`, `end_of_day`, `caller_sell` or `caller_trim`. Without it the row can only say "Order cancelled". A Max Loss sale blocked by the user's own buy needs a mark too, so that Needs attention can list and count it.
+31. **Callouts and their steps are saved** for [Caller results](#caller-results), in the same transaction as the verdict, unclear exits included. They must never delay or decide a trade. The mapper also has to return the prices it skips today: the price of each sale, the average of everything sold, the entry on a "sold all" card, and a new average. A price it can't read leaves that field empty and never changes the verdict.
+32. **Closing prices are read per user**, every evening and once after a broker is connected. Prices of open callouts are read with the viewer's own login only.
+33. **The saved capture fills in the past**, into the callout tables only, never into the trader's queue: an old exit there could sell something a user holds. It goes straight into the private database, never into this repository.
 
 ## Rules per broker
 
@@ -1514,6 +1668,7 @@ A user can have one Robinhood account, as today, and any number of Alpaca accoun
 | Coming back | As today: the window ends on an address that doesn't load. The user copies it and clicks back on the dashboard, which reads it from the clipboard, or they paste it | The window returns to our own page, which finishes and closes it |
 | What we store | Its login, encrypted | A token for the environment they approved, encrypted. Never a key or secret |
 | Paper or live | Live | The one chosen in the panel, confirmed by Alpaca |
+| Asked for | As today | Trading, and market data (`data`), which Alpaca lists as a permission of its own. [Closing prices](#closing-prices) need it |
 
 **What the panel shows:**
 
@@ -1532,7 +1687,7 @@ A user can have one Robinhood account, as today, and any number of Alpaca accoun
 - The dashboard can't read the clipboard while the popup is in front. So the text says "Copy its whole address, then click back here."
 - **Nothing is connected until the server has checked the login.** An abandoned first login leaves no broker behind. A failed or abandoned reconnect leaves a working connection as it was.
 - **The broker says which account it is, and whether it is paper or live.** The user's choice is never enough, because `paper_only` lets a paper account trade. A reconnect to a different account is refused.
-- **Disconnect** asks first and names the open positions, because nothing can sell them afterwards. It deletes the login and cancels logins in progress. Settings and trades stay. If we can't end the access at the broker, the panel says how to do it in the broker's app.
+- **Disconnect** asks first and names the open positions, because nothing can sell them afterwards. It deletes the login and cancels logins in progress. Settings, trades and saved [closing prices](#closing-prices) stay. If we can't end the access at the broker, the panel says how to do it in the broker's app.
 
 **Security:**
 
@@ -1735,10 +1890,13 @@ PR #29 works on today's routes. These replace them. The new version has one clie
 | GET | `/api/trades?cursor=` | One page of `TradeItem`. Replaces `/api/decisions` |
 | GET | `/api/profit?timeZone=` | `ProfitReport`: closed profit of every broker of the login. `timeZone` is a name such as `America/Los_Angeles`; 400 when it is not one |
 | GET | `/api/profit/open?accountId=` | `Profit`: open profit of one broker, read from it now |
+| GET | `/api/caller-results?period=` | `CallerResults`. `period` is `today`, `7d`, `30d` or `all`. Worked out for the signed-in user, and never cached between users |
+| GET | `/api/caller-results/:callerId/callouts?period=&cursor=` | One page of `CalloutItem`, newest first |
+| GET | `/api/caller-results/open?accountId=` | Open callouts with a price from the user's own brokers, at most every 15 s while the block is on screen |
 
 The four connection routes replace `/api/broker/connect`, `/api/broker/callback` and `/api/alpaca/paper`. The first three belong to the login, not to the account on screen.
 
-`/api/callouts` goes once Activity and the Dashboard feed read `/api/activity`. No page calls `/api/book` and `/api/recaps/performance` any more; their code stays until the method for [Caller results](#caller-results) is decided. Approve, reject, settings, portfolio and accounts keep their current routes; approve and reject take the id of the trade, because a waiting sale can have no alert of its own. As today, the session names the user, and a write carries the account it was rendered for so a stale tab is refused. A copy names both accounts itself, and works whichever is on screen. `/api/accounts` gains `isTradingOn`, `needsEntryAmount` and the number waiting on each account.
+`/api/callouts` goes once Activity and the Dashboard feed read `/api/activity`. No page calls `/api/book` and `/api/recaps/performance` any more, and both are deleted with the book. Approve, reject, settings, portfolio and accounts keep their current routes; approve and reject take the id of the trade, because a waiting sale can have no alert of its own. As today, the session names the user, and a write carries the account it was rendered for so a stale tab is refused. A copy names both accounts itself, and works whichever is on screen. `/api/accounts` gains `isTradingOn`, `needsEntryAmount` and the number waiting on each account.
 
 ```ts
 /** The same for every account, so it can be pushed to all of them at once. */
@@ -1914,6 +2072,60 @@ interface NotCountedTrade {
   reason: 'no_buy_price' | 'no_sale_price' | 'no_sale_time' | 'no_answer' | 'no_live_price' | 'not_at_broker' | 'expired_not_known' | 'exercised'
 }
 
+interface CallerResults {
+  /** The first New York day of the period that we have callouts for. */
+  startsOn: string
+  callers: CallerResult[]
+  /** Rated Callers with a P&L only. Null when there is none. */
+  total: { usdPerContract: number; costUsdPerContract: number } | null
+  callersLeftOut: number
+}
+
+interface CallerResult {
+  caller: { id: string; displayName: string; avatarUrl: string | null }
+  /** The same for every user. Null for a rated Caller. */
+  noRateReason: 'too_few_callouts' | 'rarely_posts_sales' | 'not_enough_detail' | null
+  finishedCount: number
+  withSalePostedCount: number
+  notCountedCount: number
+  /** Null without a rate, or with fewer than 10 counted callouts in the period. */
+  won: { count: number; of: number; isAtLeast: boolean } | null
+  asPostedCount: number
+  expiredUnsoldCount: number
+  /** Of those, how many this user has a closing price for, and from which brokers. */
+  valuedCount: number
+  valuedWith: string[]
+  /** Null until 90% of the unsold callouts have a price. */
+  figures: {
+    averagePct: number
+    medianPct: number
+    bestPct: number
+    /** One contract of each callout. */
+    usdPerContract: number
+    costUsdPerContract: number
+  } | null
+}
+
+interface CalloutItem {
+  id: string
+  callerId: string
+  ticker: string
+  option: OptionContract
+  riskLabel: 'High Risk' | 'Speculative' | null
+  openedAt: string
+  /** The New York day it closed or expired. */
+  finishedOn: string | null
+  entry: number | null
+  exit: number | null
+  returnPct: number | null
+  /** The part of the position that was never sold, 0 to 1. */
+  unsoldShare: number | null
+  state: 'open' | 'posted' | 'calculated' | 'approximate' | 'result_tonight' | 'no_closing_price' | 'not_counted'
+  notCountedReason: 'no_entry_price' | 'exit_without_price' | 'trim_amount_unknown' | 'average_unknown' | 'exit_unclear' | 'settlement_unclear' | 'gap_in_our_data' | null
+  /** The closing price or live price behind it, for this user only. */
+  price: { value: number; broker: string; at: string } | null
+}
+
 interface SettingsComparison {
   from: ComparedAccount
   to: ComparedAccount
@@ -2024,7 +2236,7 @@ The alternative is a change notice that makes every dashboard refetch its page a
 
 ### What is pushed
 
-The existing stream ([`client/src/lib/stream.ts`](../../client/src/lib/stream.ts)) gains five events:
+The existing stream ([`client/src/lib/stream.ts`](../../client/src/lib/stream.ts)) gains six events:
 
 | Event | Sent to | Carries | Database work |
 | --- | --- | --- | --- |
@@ -2033,12 +2245,14 @@ The existing stream ([`client/src/lib/stream.ts`](../../client/src/lib/stream.ts
 | `notice` | the account it belongs to | one `MissedExitNotice`, opened, updated or closed, and `attentionCount` | the same |
 | `broker` | every open dashboard of the same login | `{ accountId, attentionCount, isTradingOn, needsReconnect, needsEntryAmount }`, when one changes on any of its brokers | none; it reuses the count above |
 | `ingest` | every open dashboard | `IngestStatus`, only when `isStale` flips | one read of one row every 15 s, per trader process |
+| `callout_result` | every open dashboard | the Caller's id, when a callout of theirs closed or changed. No price and no result | none; it is sent with the verdict |
 
 - `activity` holds nothing private, so the text is built once and the same bytes go to everybody. The browser applies "Whose activity" itself, from Following and the open position counts in the roster.
 - Alerts that arrive together go out together, at most one `activity` event every 500 ms. After an outage it holds the newest 100, and the client replaces its list instead of merging, so no gap is left in the middle.
 - The browser joins an outcome to its alert by id, whichever comes first. A pushed outcome beats a page that was requested before it arrived.
 - An `outcome` that opens or closes a position also refreshes that account's roster. Nobody else's.
 - **Profit and loss** loads closed profit once, and again after an `outcome` with a new fill and at `nextDayAt`, plus a random 0 to 10 s so that midnight doesn't bring every dashboard at once. Open profit of the broker on screen comes with the `performance` event, which already reads its positions and prices. For the user's other brokers it is read when the page opens and then once a minute.
+- **The P&L from callouts** loads when its block comes on screen. After a `callout_result` it loads again, at most once a minute and after a random 0 to 10 s. It takes one indexed query over the callouts and the user's closing prices, then arithmetic.
 - A dashboard that reads too slowly is disconnected once 1 MB is waiting for it, and starts again. It must not use up the server's memory.
 
 ### What is loaded
@@ -2118,6 +2332,7 @@ None of this has been measured. The numbers in [Acceptance](#acceptance) are pro
 | Refetch failed | Last good table stays, with the error above it |
 | Broker not connected | Table still loads; `ConnectBanner` stays on top |
 | Profit and loss | See [When something is missing](#when-something-is-missing) |
+| P&L from callouts | See [Without a broker, or without some prices](#without-a-broker-or-without-some-prices). With no finished callout in the period: "No callouts finished in this period." |
 | Needs attention empty | "Nothing is waiting for you." |
 | Approve refused | The server's reason in the drawer; the buttons come back only if the trade is still waiting |
 | Save following or Save settings failed | The server's reason beside the button; the draft stays |
@@ -2136,7 +2351,7 @@ None of this has been measured. The numbers in [Acceptance](#acceptance) are pro
 UI and API first, brokers after, as the owner asked. The branch contains the broker code from its first commit, so "after" means that **no account is connected before step 7**. Until then nothing can trade, and a setting on screen cannot promise something the server does not do yet.
 
 1. **Branch.** Land the open PRs on `relaydesk`.
-2. **Dashboard.** PR #29, after PR #34. Merge it before taking Performance, Recaps and the book off the screen, because all of them change `__root.tsx` or the Dashboard. Delete none of their code yet: that waits for [Caller results](#caller-results). It runs on the sample data of `devServer.ts` until step 4.
+2. **Dashboard.** PR #29, after PR #34. Merge it before taking Performance, Recaps and the book off the screen, because all of them change `__root.tsx` or the Dashboard. Delete their code once the [parts still needed](#what-must-keep-working-without-the-book) have moved. It runs on the sample data of `devServer.ts` until step 4.
 3. **Schema and ingest.** Then PR #23's tables with the [additions below](#what-the-schema-needs), the mapper (PR #21) and the worker (PR #31). The worker also writes `ingest_status`.
 4. **API.** Activity, attention, callers, following, trades and closed profit, the pushed events and `FeedStatus`. From here Settings no longer writes Following, and loses its Callers section.
 5. **Per-Caller settings.** Storage and merge (change 7), then the settings drawer and group edit. Then Copy settings, with `settings_version`, `settings_copies`, `exit_rules` and the offers for [later edits](#later-edits).
@@ -2144,12 +2359,13 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 7. **Connect accounts.** [Connecting](#connecting-a-broker) and the trading switch (change 14). Alpaca paper first. It can be built against a fake Alpaca until the app is registered. Then Robinhood in the same panel. While `TRADE_EXECUTION_MODE=paper_only`, Robinhood can't be connected. Live accounts of either broker wait for [Before trading live](#before-trading-live).
 8. **Close settings**, one at a time, in [this order](#order-to-build-them) (change 15). The Close button can come with step 6.
 9. **Fixed-dollar and contract sizing.**
+10. **Caller results.** Callouts and steps are saved from step 3 on (change 31), because raw messages are deleted after 90 days. The block with posted results can follow step 4, and says "At least". Closing prices and open callouts need connected brokers, so they come after step 7 (change 32).
 
 **An account must never be connected to both traders.** Max Loss checks every position the broker reports, whoever bought it, so both would sell the same one. Disconnect the account in the live trader first. Its open positions then have only Max Loss in the new one (change 6), so it is best to switch with nothing open.
 
 ### What the schema needs
 
-The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `120db88`, except `held_before` on `caller_trims`. It has no tables for the simulated book or for recaps. Whether [Caller results](#caller-results) need any follows with their method.
+The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `120db88`, except `held_before` on `caller_trims` and the three tables for [Caller results](#caller-results). It has no tables for the simulated book or for recaps, and needs none.
 
 | Addition | For |
 | --- | --- |
@@ -2195,6 +2411,9 @@ Names and columns, the same as PR #23's at that commit:
 | `caller_signals` | `signal_id` (the primary key), `signal_name`, `risk_label` (`High Risk`, `Speculative`, or null for none), `is_test`, `caller_id` (null only when `is_test` is true; a feed renamed to a test name has both), `last_seen_at` |
 | `caller_positions` | `id`, `account_id`, `caller_id`, `symbol`, `option`, unique together, and `trim_fraction`: the part of a contract kept for the next trim |
 | `caller_trims` | one row per event and account (`ingest_event_id`, `account_id`): `position_id`, `share_pct`, `quantity`, `fraction_kept`, `held_before`, `sale_id`. A waiting trim's row is saved when the message arrives, with `held_before`, and gets `quantity` and `fraction_kept` on approval. `held_before` is what the position held, filled and not taken by another sale, when the trim was worked out. Working it out again can lower it, never raise it. Without it a trim that sold nothing looks the same whether nothing had filled or one contract was left, and "25% of the 4" can't be shown after a reload |
+| `callouts`, not in PR #23 yet | Shared by all users: Caller, risk label, contract, opened and closed times, state, the reason it isn't counted, entry, posted exit and return, what the posted sales add to the exit, and the share never sold. No broker's price, and no result made with one |
+| `callout_steps`, not in PR #23 yet | Shared: one row per message and callout, with its kind, amounts and stated prices. It has to outlive the event it came from |
+| `viewer_closing_prices`, not in PR #23 yet | Private: `user_id`, `account_id`, `symbol`, `kind` (`stock`, `index`), `trading_day`, `price`, `basis` (`official_close`, `last_regular_trade`, `index_value`), `source_id`, `read_at`. One row per user, symbol and day, and the account must belong to that user |
 | `broker_connect_attempts` | `id`, `user_id`, `session_hash`, `account_id` (null for a new one until it is connected), `broker`, `environment`, `state_hash`, `secrets` (encrypted: the PKCE verifier and client details), `status`, `error_code`, `created_at`, `expires_at`, `used_at` |
 | `missed_exit_notices` | `id`, `account_id`, `caller_id`, `latest_event_id`, `ingest_gap_id`, `message_count`, `opened_at`, `closed_at`; an open one has an event, a gap or both; unique on `(account_id, caller_id)` while `closed_at` is null |
 | `trades`, buys only | adds `open_quantity numeric`, `peak_price numeric` (the highest price seen since the fill), and `exit_rules jsonb`, null by default, holding a complete `ExitRules` with off written as 0 |
@@ -2287,7 +2506,7 @@ A table check sees one row, so the five checks above cover the account's own set
 81. With 4 and a newer 4 from Avery at 25%, the first trim sells 2 of the older buy, and the contract that stays at the end is from the newer one. If the older buy uses own exits, the trim sells 1 of the newer 4 and nothing of the older.
 82. With 4 saved at 25% and a newer 4 at 50%, a trim sells 4 of 8, and the open position said 50% before it came. Once the newer buy has closed, trims sell 25%.
 83. After a buy fills further, the trim that came before sells nothing more. After a position has closed, a new buy starts with no part kept.
-84. Until the method for Caller results is in this spec, no page shows a P&L, win rate, peak or return for a callout or a Caller. There is no Recaps or Performance page.
+84. A callout or a Caller shows a result only as [Caller results](#caller-results) describe, on the Dashboard block and the Callers cards. Activity and My trades show none. There is no Recaps or Performance page.
 85. A callout shows its contract, stated entry price and time. A sell shows no Caller price, also when the message names one.
 86. My positions, portfolio value and My trades show the same figures before and after the book is switched off.
 87. With the book switched off, Max Loss, targets and trailing stops still sell on a broker that gives no option prices, and a new entry is still checked against the market.
@@ -2304,7 +2523,7 @@ A table check sees one row, so the five checks above cover the account's own set
 98. After a followed Caller's feed is renamed to a test name, its next entry is not bought and shows the `renamed_to_test` text under Following. A waiting buy from it can't be approved. Its next exit still sells what is open from that Caller, from any of their feeds. After it is renamed back, the next entry is bought and the blocked one is not.
 99. An exit from a feed we don't know yet sells nothing and shows only under Everyone. When the feed gets its Caller, each holder who copies their exits gets one notice, except for a purchase called after the exit, and still nothing is sold.
 100. With 4 contracts open and 2 of them in an unfilled target, a late Sell offers 4. Approving it cancels the target and sells 4. If 1 fills before the cancel, it sells 3.
-101. The P&L from callouts is the same for two users with different brokers, and stays the same when one of them trades or connects another broker. It is in a block of its own, and changes no figure in the user's own profit and loss.
+101. The P&L from callouts is in a block of its own and changes no figure in the user's own profit and loss. A user's own trades never change it. Two users with different brokers see the same posted results and the same rated Callers, and can differ only where contracts expired unsold or are still open.
 102. The user's own profit and loss gives the same figures for the same fills, whichever broker they came from.
 103. A sale whose fill time isn't known is in All time, and in no Today or This week. The ones it could belong to say "1 trade not counted". The next day's Today, and the next week's This week, don't mention it.
 104. A buy the broker has no trace of says "We're still watching for it", and is never sent again. When it shows up, the row says so, also after a reload, and its exits and Max Loss apply.
@@ -2321,6 +2540,15 @@ A table check sees one row, so the five checks above cover the account's own set
 115. Max Loss sells Avery's purchase while our buy of the same contract from Jordan is open: Jordan's buy is cancelled first, and its row says that max loss did it. A stop on Avery's purchase leaves Jordan's buy open.
 116. A buy the user placed at the broker is never cancelled. When it blocks a Max Loss sale, Needs attention says so and what to do, it counts in the number, and the operator is alerted.
 117. Settings and a Caller's settings say, before anything is saved, that Max Loss cancels this app's open buys in the contract, from any Caller. Settings adds that it never cancels a buy the user placed at the broker.
+118. The examples under [How a result is worked out](#how-a-result-is-worked-out) give +45%, +45%, −75% and +32%.
+119. Without a broker, a rated Caller with 96 counted callouts, 38 of them unsold, shows "At least 33 of 96" and "Incomplete", with no average, median, best or P&L. With closing prices for all 38, the same Caller shows "41 of 96" and every figure, and says "38 valued with your Robinhood".
+120. With closing prices for 34 of 38 the averages stay hidden, because that is under 90%. With 35 they appear, the rate still says "At least", and "3 without a price" stands beside them.
+121. A Caller with sales posted on 2 of 30 finished callouts shows "Rarely posts sales", also without a broker. They have no figure, are left out of the total, and their callouts can still be opened.
+122. Two users with different closing prices for the same stock and day each see results from their own. Neither price nor result reaches the other, on any route, pushed event or log. A user without a broker never sees one.
+123. A Robinhood past price and an index value are marked "approximate". Once an official close is saved for that day, the mark goes. With only Alpaca, an index callout says that the broker gives no index prices, and counts as missing.
+124. After a disconnect, past results stay as they were. After connecting a first broker, past closing prices are filled in once, and "At least" goes when none is missing.
+125. A contract that expired today says "Expired, result tonight" until its closing price is saved. The current price is never used for it.
+126. A Caller posts "sold 10 of 10" twice, and "Close or trim" updates in between: one callout, one result, and the updates change nothing.
 
 ## Testing Decisions
 
@@ -2331,6 +2559,7 @@ A table check sees one row, so the five checks above cover the account's own set
 - The open quantity is tested against today's `openOptionLots` on the same trades. Both must agree, with one exception: `openOptionLots` ignores every sell without an order id. Ours counts one that is being sent, as PR #18 and the schema do, so that case has a test of its own.
 - The comparison and its risk marks are one pure function, tested as a table with a row per setting and direction. A test fails when a setting is added to `TradeSettingsSchema` without a rule for copying it.
 - Closed profit is tested on a database with PR #23's tables, one test per row of [How each case counts](#how-each-case-counts). The start of the day and the week is a pure function: an instant and a time zone in. It is tested on both days the clocks change, and in Tokyo and Auckland.
+- **Caller results are one pure function**: a callout's steps in, a result or a reason out. A second one adds a closing price. Neither imports anything from a broker or RelayDesk. One test per row of the rules, with invented callouts. One shared test suite runs against every adapter's closing prices.
 - The stop, the choice between exits and the risky size are pure functions: rules, purchase and price in, one sale or none out.
 - Trim sizes are one pure function: the contracts left, the part kept and the % in; contracts to sell and the part kept out. The table in this spec is its test. A second one picks the buys that count, the % and the buys to sell from, oldest first.
 - Connecting is tested against a fake Robinhood and a fake Alpaca, with the popup, the tab, and a popup closed early.
@@ -2361,12 +2590,15 @@ A table check sees one row, so the five checks above cover the account's own set
 - **The popup in Safari, Firefox and on phones.** Copying Robinhood's address from it was tried in Chrome on Linux only, with an invented address.
 - **What Robinhood reports about a fill.** Our reader takes the order's `price` when there is no average price, and on a limit order that is normally the limit. Whether its orders carry the time of a fill has not been checked, nor whether they show a sale that Robinhood itself makes just before a contract expires.
 - **How often "Is this ours?" is asked.** Alpaca can look up an order by our id. Whether Robinhood's order list returns that id has not been tested. If it doesn't, every late buy there needs the question.
+- **Whether the brokers allow showing and storing their prices this way.** Showing users prices from their own login fits both terms far better than sharing them, but neither clearly allows it for an app like this one. Both have to be asked before launch, also about what must happen on a disconnect.
+- **How far Robinhood's past closes are from its official ones.** To compare for a few stocks with a connected login. If they match, "approximate" can go.
+- **How many callouts are on an index**, for the rated Callers. It decides whether somebody with only Alpaca gets their averages.
 - **What a structured exit would look like.** None of the 7,790 captured items is one. If RelayDesk ever sends one under the entry's own id, the ingest worker (PR #31) stores it as an event of its own.
 - **RelayDesk's signed-in layout and exit settings.** Both come from public docs and bundle analysis (PRs [#12](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/12), [#15](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/15), [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16)).
 
 ## Open Questions
 
-None is waiting for the owner. **Being worked out:** the method for [Caller results](#caller-results), the P&L from callouts included, and where its prices come from.
+None is waiting for the owner.
 
 ### Settled here with safe defaults
 
@@ -2386,6 +2618,9 @@ The owner did not decide these. Each can be changed without redoing other work.
 | With own exits, does the Caller's sell cancel a buy that has not filled? | Yes. It sells nothing that has filled |
 | Does an exit that closes a purchase cancel what it is still waiting to buy? | Yes, first, the Close button included. Otherwise the user could buy more just after getting out |
 | Which buys does Max Loss cancel? | Every open one our trader placed in that contract, from any Caller. Never one the user placed at the broker |
+| When do a Caller's average and P&L appear? | Once the viewer has a closing price for 90% of the unsold callouts in the period |
+| Which Callers does the P&L from callouts list? | All of them, the followed ones first |
+| Which day does a callout belong to? | The New York day it closed or expired |
 | Do edits to exit settings affect open positions? | Yes, as today, except those that keep earlier rules, which are named and offered the change |
 | Do ticker lists, minimum confidence and regular hours apply to exits? | No, to buys only |
 | Do copied exits wait for a click on an account that asks first? | Yes, as today. The user's own rules don't |
