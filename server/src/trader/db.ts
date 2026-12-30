@@ -43,7 +43,15 @@ import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 
 import { INGEST_CHANNEL } from '../relaydesk/store.js';
-import { CALLER_ROSTER_PROBE_SQL, profileSource, type CallerRosterProbeRow } from '../relaydesk/callerRoster.js';
+import {
+  CALLER_ROSTER_PROBE_SQL,
+  callerFromProfile,
+  profileListSql,
+  profileSource,
+  type CallerRosterProbeRow,
+  type ProfileListRow,
+  type ProfileSource,
+} from '../relaydesk/callerRoster.js';
 import {
   INGEST_MODE_PROBE_SQL,
   toIngestModeProbe,
@@ -568,6 +576,9 @@ export function createTraderDb(): TraderDb {
 // =============================================================================
 
 class DrizzleTraderDb implements TraderDb {
+  /** Cached: the roster split does not change while this process runs. */
+  private profileTable: ProfileSource | undefined;
+
   constructor(
     private readonly db: PostgresJsDatabase,
     private readonly client: postgres.Sql
@@ -1270,15 +1281,26 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async listCallers(): Promise<Caller[]> {
-    const roster = await this.callerRoster();
-    const rows = await this.db.select().from(roster).orderBy(asc(roster.displayName));
+    const source = await this.callerProfileSource();
+    if (source !== 'discord') {
+      const rows = await this.client.unsafe<ProfileListRow[]>(profileListSql(source));
+      return rows.map(callerFromProfile);
+    }
+    const rows = await this.db.select().from(callers).orderBy(asc(callers.displayName));
     return rows.map((row) => ({
       id: row.id,
-      authorId: row.discordAuthorId ?? row.id,
+      authorId: row.discordAuthorId,
       displayName: row.displayName,
       avatarUrl: row.avatarUrl,
       lastSeenAt: row.lastSeenAt.toISOString(),
     }));
+  }
+
+  private async callerProfileSource(): Promise<ProfileSource> {
+    if (this.profileTable) return this.profileTable;
+    const [row] = await this.client.unsafe<CallerRosterProbeRow[]>(CALLER_ROSTER_PROBE_SQL);
+    this.profileTable = profileSource(row);
+    return this.profileTable;
   }
 
   async saveRecap(recap: StoredRecap): Promise<void> {
