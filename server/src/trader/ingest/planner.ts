@@ -1,6 +1,6 @@
 import { createLogger, errorFields } from '../../shared/logger.js';
 import { DatabaseError } from '../db/errors.js';
-import { startDrainLoop } from '../drainLoop.js';
+import { startDrainLoop, type RunningLoop } from '../drainLoop.js';
 import { judge, type StoredEvent } from './judge.js';
 import type { IngestQueue, PlanOutcome } from './queue.js';
 
@@ -12,9 +12,13 @@ const LONGEST_RETRY_MS = 5 * 60_000;
 /** A feed that changes its Caller again and again within milliseconds waits for the next round. */
 const MAX_JUDGEMENTS = 3;
 
+export type PlannerQueue = Pick<IngestQueue, 'listPending' | 'claim' | 'plan' | 'listen'>;
+
 export interface PlannerDeps {
-  readonly queue: IngestQueue;
+  readonly queue: PlannerQueue;
   readonly now?: () => Date;
+  /** Called after a round that planned something. */
+  readonly onPlanned?: () => void;
 }
 
 interface Failure {
@@ -67,7 +71,7 @@ export function createPlanner({ queue, now = () => new Date() }: PlannerDeps): P
 }
 
 /** False when another trader has the event. */
-async function planOne(queue: IngestQueue, eventId: string, now: () => Date): Promise<boolean> {
+async function planOne(queue: PlannerQueue, eventId: string, now: () => Date): Promise<boolean> {
   for (let attempt = 0; attempt < MAX_JUDGEMENTS; attempt += 1) {
     const event = await queue.claim(eventId);
     if (!event) return false;
@@ -77,7 +81,7 @@ async function planOne(queue: IngestQueue, eventId: string, now: () => Date): Pr
   throw new Error('the Caller of this event kept changing while it was judged');
 }
 
-async function judgeAndSave(queue: IngestQueue, event: StoredEvent, at: Date): Promise<PlanOutcome> {
+async function judgeAndSave(queue: PlannerQueue, event: StoredEvent, at: Date): Promise<PlanOutcome> {
   const judgement = judge(event, at);
   const outcome = await queue.plan(event, judgement);
   if (outcome.kind === 'planned') {
@@ -91,11 +95,14 @@ async function judgeAndSave(queue: IngestQueue, event: StoredEvent, at: Date): P
   return outcome;
 }
 
-/** Not started anywhere yet: buying from RelayDesk is switched on once the whole move is done. */
-export function startPlanner(deps: PlannerDeps): () => void {
+export function startPlanner(deps: PlannerDeps): RunningLoop {
   const planner = createPlanner(deps);
   return startDrainLoop({
-    drain: () => planner.drain(),
+    async drain() {
+      const planned = await planner.drain();
+      if (planned > 0) deps.onPlanned?.();
+      return planned;
+    },
     batchSize: PLAN_BATCH_SIZE,
     listen: (wake) => deps.queue.listen(wake),
     log,

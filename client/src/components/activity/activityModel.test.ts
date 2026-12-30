@@ -130,6 +130,10 @@ test.each([
   ['trading_off', 'Trading off'],
   ['risky_blocked', 'Risky'],
   ['risky_over_limit', 'Over your risky limit'],
+  ['unfollowed', 'Not followed'],
+  ['renamed_to_test', 'Test feed'],
+  ['max_loss_required', 'No Max Loss'],
+  ['close_or_trim_required', 'No trim size'],
 ] as const)('a callout skipped as %s reads "%s"', (code, label) => {
   const skipped = decision({ kind: 'risk_rejected', code, reason: 'why, in full' })
   const [item] = buildActivity([callout()], new Map([['m1', skipped]]), new Map())

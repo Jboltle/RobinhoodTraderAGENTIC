@@ -2,15 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { DatabaseError } from '../../db/errors.js';
 import type { Judgement, StoredEvent } from '../judge.js';
-import { PLAN_BATCH_SIZE, createPlanner, startPlanner } from '../planner.js';
-import type { IngestQueue, PlanOutcome } from '../queue.js';
+import { PLAN_BATCH_SIZE, createPlanner, startPlanner, type PlannerQueue } from '../planner.js';
+import type { PlanOutcome } from '../queue.js';
 import { NOW, entryEvent, secondsAgo } from './events.js';
 
 const PLANNED: PlanOutcome = { kind: 'planned' };
 const CONNECTION_LOST = new DatabaseError('The database did not answer. Try again in a moment.', true, null);
 const REFUSED = new DatabaseError('The database could not do that. The reason is in the server log.', false, null);
 
-interface FakeQueue extends IngestQueue {
+interface FakeQueue extends PlannerQueue {
   readonly events: Map<string, StoredEvent>;
   readonly saved: Map<string, Judgement>;
 }
@@ -123,7 +123,7 @@ describe('startPlanner', () => {
     queue.listPending = async () => {
       throw CONNECTION_LOST;
     };
-    const stop = startPlanner({ queue, now: () => NOW });
+    const { stop } = startPlanner({ queue, now: () => NOW });
     await vi.advanceTimersByTimeAsync(0);
     expect(queue.saved.size).toBe(0);
 
@@ -141,7 +141,7 @@ describe('startPlanner', () => {
       wake = onWake;
       return true;
     };
-    const stop = startPlanner({ queue, now: () => NOW });
+    const { stop } = startPlanner({ queue, now: () => NOW });
     await vi.advanceTimersByTimeAsync(0);
     queue.events.set('new', entryEvent({}, { id: 'new' }));
     wake();

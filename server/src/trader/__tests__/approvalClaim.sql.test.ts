@@ -73,7 +73,7 @@ describe.skipIf(!RUN)('claiming a pending trade, in the real SQL', () => {
   });
 
   beforeEach(async () => {
-    messageId = randomUUID();
+    messageId = `message-${randomUUID()}`;
     await processes[0].recordDecision(accountId, {
       at: APPROVED_AT,
       messageId,

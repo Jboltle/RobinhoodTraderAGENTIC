@@ -365,6 +365,10 @@ export type RejectionCode =
   | 'no_stated_price'       // the callout states no price and the user does not buy those
   | 'no_quote'              // the callout states no price and no limit could be set from a live quote
   | 'price_mismatch'        // strike or premium sits outside the live-market band, or the contract does not exist
+  | 'unfollowed'            // the account stopped following the Caller before the buy went out
+  | 'renamed_to_test'       // the feed got a test name, so nothing is bought from it
+  | 'max_loss_required'     // the account may not buy without a Max Loss
+  | 'close_or_trim_required' // the account copies exits and has not set how much a trim sells
   | 'own_targets'           // account uses its own trim ladder, so this caller trim is not copied
   | 'ambiguous_exit'        // the exit matches more than one of this caller's open lots
   | 'broker_unavailable'    // user's Robinhood session not connected / needs re-authorization

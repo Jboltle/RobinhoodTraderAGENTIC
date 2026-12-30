@@ -11,6 +11,8 @@ export const ingestEvents = pgTable('ingest_events', {
   occurredAt: isoTimestamp('occurred_at'),
   capturedAt: isoTimestamp('captured_at').notNull(),
   signalId: text('signal_id'),
+  /** The feed's name as sent, risk label included. */
+  callerLabel: text('caller_label'),
   callerId: uuid('caller_id'),
   raw: jsonb('raw').$type<unknown>(),
   soldCount: numeric('sold_count', { mode: 'number' }),

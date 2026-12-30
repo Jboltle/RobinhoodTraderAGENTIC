@@ -14,7 +14,7 @@ interface SettingsRule {
 }
 
 /** 0 means off, like null. */
-const hasMaxLoss = ({ maxLossPct, maxLossUsd }: ResolvedTradeSettings): boolean =>
+export const hasMaxLoss = ({ maxLossPct, maxLossUsd }: Pick<ResolvedTradeSettings, 'maxLossPct' | 'maxLossUsd'>): boolean =>
   (maxLossPct ?? 0) > 0 || (maxLossUsd ?? 0) > 0;
 
 export const SETTINGS_RULES: readonly SettingsRule[] = [
