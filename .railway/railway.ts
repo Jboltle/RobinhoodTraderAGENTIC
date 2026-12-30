@@ -74,7 +74,7 @@ export default defineRailway((ctx) => {
       ...(isProd ? { DISCORD_USER_TOKEN: preserve() } : {}),
       // callout-trader gets no broker, Discord or parser keys, so none can be the live ones.
       ...(isCalloutTrader
-        ? { PORT: CALLOUT_TRADER_PORT, DECISION_ENGINE: "jev" }
+        ? { PORT: CALLOUT_TRADER_PORT, DECISION_ENGINE: "parser" }
         : {
             // Shared Alpaca paper keys (deployment-level). Under paper_only only the
             // paper account trades; production can still use the same keys for testing.
