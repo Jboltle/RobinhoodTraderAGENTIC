@@ -8,6 +8,8 @@
  * separate from index.ts (which auto-runs main() on import) so routes can be
  * tested with fastify.inject and mocked deps.
  */
+import { randomUUID } from 'node:crypto';
+
 import fastifyCors from '@fastify/cors';
 import fastifyEtag from '@fastify/etag';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -35,16 +37,15 @@ import {
   viewOf,
   type BookPeriod,
 } from './book/ladder.js';
-import { unknownOrder, type ApprovalOutcome, type AuthUser, type StoredCallout, type TraderDb, type UnusableAccount } from './db.js';
-import { DatabaseError } from './db/errors.js';
+import { type ApprovalOutcome, type AuthUser, type StoredCallout, type TraderDb, type UnusableAccount } from './db.js';
+import { DatabaseError, saveFailure } from './db/errors.js';
 import type { TraderEvents } from './events.js';
 import { stillHeld, type OpenOptionLot } from './lots.js';
-import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
+import { isSentOrder, resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
 import {
   CapitalConstraintError,
   riskyLimitUsd,
   sharesHeld,
-  submitOrder,
   tradeFailure,
   withinRiskyLimit,
 } from './pipeline/execute.js';
@@ -58,10 +59,10 @@ import {
   isoDateDaysAgo,
 } from './recaps/analytics.js';
 import { readTokenStatus } from './robinhood/mcpClient.js';
-import { saveSentOrder } from './sentOrders.js';
+import { sendSaved } from './sendOrder.js';
 import { SettingsRuleError } from './settingsRules.js';
 import { executionModeFor } from './broker/paperAccount.js';
-import { BrokerBusyError, BrokerUnavailableError, OrderUnconfirmedError } from './broker/errors.js';
+import { BrokerBusyError, BrokerUnavailableError } from './broker/errors.js';
 import type { McpRegistry } from './broker/registry.js';
 import { readEquityMarks } from './broker/equityMarks.js';
 import type { AccountRow, Broker, BrokerPosition, UserBroker } from './broker/types.js';
@@ -1172,47 +1173,35 @@ async function claimAndSubmit(
   held: SubmittedOrder,
   toSubmit: SubmittedOrder,
   broker: Broker
-): Promise<ApprovalResult> {
+): Promise<ApprovalResult | { readonly stillPending: string }> {
   const { messageId } = pending;
-  const approvedAt = new Date().toISOString();
-  if (!(await deps.db.claimPendingApproval(accountId, messageId, toSubmit, approvedAt))) return null;
-
-  const outcome = await submitClaimed(deps, accountId, held, toSubmit, broker, approvedAt);
-  const isSaved = await saveSentOrder(
-    () => deps.db.settleClaimedApproval(accountId, messageId, outcome),
-    { accountId, messageId, orderId: outcome.order?.orderId },
-    () => announce(deps, accountId, pending, outcome)
-  );
-  // Until it is saved the row says the order's state is unknown, and so does the page.
-  return announce(deps, accountId, pending, isSaved ? outcome : unknownOrder(toSubmit, approvedAt));
-}
-
-async function submitClaimed(
-  deps: ServerDeps,
-  accountId: string,
-  held: SubmittedOrder,
-  toSubmit: SubmittedOrder,
-  broker: Broker,
-  approvedAt: string
-): Promise<ApprovalOutcome> {
+  const order = { ...toSubmit, approvalId: randomUUID() };
+  let clientOrderId: string | null;
   try {
-    if (toSubmit.assetType === 'option' && toSubmit.side === 'sell') {
-      await cancelStops(deps.db, accountId, broker, toSubmit.symbol, toSubmit.option);
+    // Before the claim: a stop that already sold these contracts ends the approval here.
+    if (order.assetType === 'option' && order.side === 'sell') {
+      await cancelStops(deps.db, accountId, broker, order.symbol, order.option);
     }
-    const placed = await submitOrder(toSubmit, broker);
-    const order = { ...toSubmit, orderId: placed.orderId, status: placed.status ?? 'submitted' };
-    const changes = toSubmit.limitFromQuote ? summarizeApprovalChanges(held, order) : '';
-    return {
-      kind: 'submitted',
-      code: null,
-      reason: `Approved — ${summarize(order, null)}${changes}`,
-      order,
-      approvedAt,
-    };
+    clientOrderId = await deps.db.claimPendingApproval(accountId, messageId, order, new Date().toISOString());
   } catch (err) {
-    const order = err instanceof OrderUnconfirmedError ? toSubmit : held;
-    return { ...tradeFailure(err), reason: errorText(err), order, approvedAt };
+    const why = err instanceof DatabaseError ? saveFailure(err) : errorText(err);
+    return { stillPending: `${why.replace(/\.$/, '')}. ${APPROVE_AGAIN}` };
   }
+  if (clientOrderId === null) return null;
+
+  const decision = await sendSaved(
+    deps,
+    broker,
+    {
+      accountId,
+      decision: pending,
+      order,
+      describe: (placed) =>
+        `Approved — ${summarize(placed, null)}${order.limitFromQuote ? summarizeApprovalChanges(held, placed) : ''}`,
+    },
+    clientOrderId
+  );
+  return { decision };
 }
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -1494,7 +1483,7 @@ async function collectPerformance(
     }),
   ]);
   // Already newest-first, so find() picks the most recent entry for a position.
-  const submitted = decisions.filter((d) => d.kind === 'submitted' && d.order);
+  const submitted = decisions.filter(isSentOrder);
   // Real option fills for the entry basis; degrade to the trade log when the
   // broker offers no order history or the call fails.
   const orders = await broker.getOrders().catch(() => null);

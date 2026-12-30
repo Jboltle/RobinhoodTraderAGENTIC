@@ -425,14 +425,15 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
       expect((await db.listOpenOptionLots(other.id)).map((lot) => lot.stopOrderId)).toEqual([null]);
     });
 
-    it('the own-target ladder: no sell is placed or recorded for the other account', async () => {
+    it('the own-target ladder: no sell is placed for the other account, and its record says none was', async () => {
       const { db, events, brokers, behind } = worldWithOpenLots(other, LADDER, { optionMark: WINNING_MARK });
 
       expect(await sweepLadders({ now: () => ON_EXPIRATION_DAY, db, brokers, events, executionMode: 'immediate' })).toBe(1);
 
       expect(placedOrders(behind(PAPER), 'option')).toHaveLength(1);
       expect(writes(behind(other))).toBe(0);
-      expect(await decisionsOf(db, other)).toHaveLength(1);
+      const failed = (await decisionsOf(db, other)).filter(({ action }) => action === 'sell');
+      expect(failed.map(({ kind, order }) => [kind, order?.orderId])).toEqual([['execution_failed', null]]);
     });
 
     it('the fill sweep, with broker-side stops on: the paper account rests its stop, the other account none', async () => {

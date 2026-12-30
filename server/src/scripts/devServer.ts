@@ -43,8 +43,8 @@ await db.setPassword(USER.id, await hashPassword(DEV_PASSWORD));
 // Broker data now serves only with a stored connection of record; without
 // this the sandbox portfolio/performance would answer 409 "not connected".
 db.seedBrokerTokens(ACCOUNT_ID, fakeTokens('dev-access-token', 'dev-refresh-token'));
-// Two of the seeded trades below are buys with no stated price; Approve refuses those while this is off.
-db.seedSettings(ACCOUNT_ID, { buyUnpricedCallouts: true, entryPct: 2, closeOrTrimPct: 25, maxLossPct: 20 });
+// Approve refuses a buy while trading is off, and two of the seeded ones, which state no price, without buyUnpricedCallouts.
+db.seedSettings(ACCOUNT_ID, { tradingEnabled: true, buyUnpricedCallouts: true, entryPct: 2, closeOrTrimPct: 25, maxLossPct: 20 });
 
 // A roster to exercise the Following picker. Deliberately more than a handful:
 // the bug this sandbox exists to check is a fresh account copying everyone.

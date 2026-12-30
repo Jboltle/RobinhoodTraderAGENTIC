@@ -980,6 +980,44 @@ describe('sweepMaxLoss entry price from the account ledger', () => {
     expect(await exitsOf(db, USER)).toHaveLength(0);
   });
 
+  it("still reads a lot's own price, and leaves the winner alone, while a sale of it has no answer yet", async () => {
+    // Too far under its limit for the broker's figure alone to show it is per contract.
+    const CHEAP_FILL = 0.07;
+    const { db, broker, flattening, deps } = setupMonitor({
+      maxLossPct: MAX_LOSS_PCT,
+      optionPositions: holding(2),
+      markFor: () => 1,
+      orders: [brokerBuy(CHEAP_FILL * OPTION_MULTIPLIER)],
+    });
+    const buy = submittedBuy('SPY', LIMIT, CONTRACT);
+    seedLot(db, USER, buy, { averageFillPrice: CHEAP_FILL });
+    db.seedDecision(USER, {
+      ...buy,
+      messageId: 'unanswered-sale',
+      kind: 'sending',
+      action: 'sell',
+      order: { ...buy.order!, side: 'sell', orderId: null, status: null, lots: [{ lotId: buy.messageId, quantity: 2 }] },
+    });
+
+    await sweepMaxLoss(deps, flattening);
+
+    expect(placedOrders(broker, 'option')).toHaveLength(0);
+  });
+
+  it('sells shares whose buy never got an answer, at a loss against the limit it was sent with', async () => {
+    const { db, broker, flattening, deps } = setupMonitor({
+      maxLossPct: MAX_LOSS_PCT,
+      equityPositions: [{ symbol: 'PLTR', quantity: 10 }],
+      quoteFor: () => 0.9,
+    });
+    const buy = submittedBuy('PLTR', 2, null, { quantity: 10 });
+    db.seedDecision(USER, { ...buy, kind: 'sending', order: { ...buy.order!, orderId: null, status: null } });
+
+    await sweepMaxLoss(deps, flattening);
+
+    expect(placedOrders(broker, 'equity')).toMatchObject([{ side: 'sell', quantity: 10, type: 'market' }]);
+  });
+
   it('sells that lot once the mark is 50% below its 1.59 fill, with the order it always sent', async () => {
     const { db, broker, flattening, deps } = setupMonitor({
       maxLossPct: MAX_LOSS_PCT,

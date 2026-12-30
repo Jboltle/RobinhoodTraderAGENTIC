@@ -88,20 +88,26 @@ describe.skipIf(!RUN)('claiming a pending trade, in the real SQL', () => {
 
   const stored = async (): Promise<Decision> =>
     (await processes[1].decisionsByMessageId(accountId, [messageId])).get(messageId)!;
-  const claim = (db: TraderDb) => db.claimPendingApproval(accountId, messageId, ORDER, APPROVED_AT);
+  const claim = (db: TraderDb) => 
+    db.claimPendingApproval(accountId, messageId, { ...ORDER, approvalId: randomUUID() }, APPROVED_AT);
 
   it('gives the trade to one of many approves, and leaves its order state unknown', async () => {
     const claims = await Promise.all(Array.from({ length: 10 }, (_, i) => claim(processes[i % 2]!)));
 
     expect(claims.filter(Boolean)).toHaveLength(1);
-    expect(await stored()).toMatchObject({ kind: 'execution_failed', code: 'order_unknown', order: ORDER });
+    expect(await stored()).toMatchObject({ kind: 'sending', code: null, order: ORDER });
     expect(await processes[1].resolvePendingApproval(accountId, messageId, REJECTED)).toBe(false);
   });
 
   it('records the answer for the claimed trade', async () => {
     await claim(processes[0]);
     const order = { ...ORDER, orderId: 'order-1', status: 'queued' };
-    await processes[0].settleClaimedApproval(accountId, messageId, { ...REJECTED, kind: 'submitted', reason: 'sent', order });
+    await processes[0].settleSending(accountId, messageId, {
+      kind: 'submitted',
+      code: null,
+      reason: 'sent',
+      order: { orderId: 'order-1', status: 'queued' },
+    });
 
     expect(await stored()).toMatchObject({ kind: 'submitted', code: null, reason: 'sent', order });
   });
@@ -109,7 +115,7 @@ describe.skipIf(!RUN)('claiming a pending trade, in the real SQL', () => {
   it('cannot take a trade that was rejected first', async () => {
     expect(await processes[1].resolvePendingApproval(accountId, messageId, REJECTED)).toBe(true);
 
-    expect(await claim(processes[0])).toBe(false);
+    expect(await claim(processes[0])).toBeNull();
     expect((await stored()).kind).toBe('rejected');
   });
 });

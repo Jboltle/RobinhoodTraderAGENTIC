@@ -138,6 +138,8 @@ export type DecisionKind =
   | 'risk_rejected'
   | 'pending_approval'
   | 'rejected'
+  /** Saved before its order goes out; the broker's answer is not known yet. */
+  | 'sending'
   | 'submitted'
   | 'execution_failed'
   | 'missed'

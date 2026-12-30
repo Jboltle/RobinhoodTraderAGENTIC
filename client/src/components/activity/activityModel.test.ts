@@ -53,6 +53,7 @@ const order = (status: string): SubmittedOrder => ({
 
 test('each kind of decision falls under one tab', () => {
   const expected: Record<DecisionKind, ActivityCategory> = {
+    sending: 'trades',
     submitted: 'trades',
     max_loss_exit: 'trades',
     pending_approval: 'attention',

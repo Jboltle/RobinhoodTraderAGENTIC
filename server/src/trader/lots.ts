@@ -23,6 +23,8 @@ export interface LotRow {
   readonly authorId: string | null;
   readonly at: string;
   readonly order: SubmittedOrder | null;
+  /** Saved as sent, with no answer from the broker yet. */
+  readonly isSending?: boolean;
 }
 
 export interface OpenOptionLot {
@@ -60,9 +62,20 @@ const PREMIUM_BAND = 0.3;
 
 const DEAD_SELL = new Set(['cancelled', 'canceled', 'rejected', 'failed', 'expired']);
 
-/** A sell parked for approval (no order id yet) holds nothing back: Max Loss and later exits still see the contracts. */
-function countsAsSold(order: SubmittedOrder): boolean {
-  if (!order.orderId) return false;
+export interface OpenLotsOptions {
+  /**
+   * Also count contracts whose sale has no answer yet as held. For Max Loss:
+   * a sale that may never have arrived must not hide a losing position.
+   */
+  readonly includeUnanswered?: boolean;
+  /** Also list purchases whose Caller is not on record, with an empty authorId. */
+  readonly includeUnknownCallers?: boolean;
+}
+
+/** A sell parked for approval holds nothing back: Max Loss and later exits still see the contracts. */
+function countsAsSold({ order, isSending }: LotRow, { includeUnanswered = false }: OpenLotsOptions): boolean {
+  if (isSending) return !includeUnanswered;
+  if (!order?.orderId) return false;
   const status = order.status?.toLowerCase() ?? '';
   return !DEAD_SELL.has(status);
 }
@@ -73,24 +86,16 @@ function buyFilledQty(order: SubmittedOrder): number {
   return order.status?.toLowerCase() === 'filled' ? Math.floor(order.quantity) : 0;
 }
 
-export interface OpenLotsOptions {
-  /** Also list purchases whose Caller is not on record, with an empty authorId. */
-  readonly includeUnknownCallers?: boolean;
-}
-
 export const UNKNOWN_CALLER = '';
 
 /** Open option lots for one user, oldest first. */
-export function openOptionLots(
-  rows: readonly LotRow[],
-  { includeUnknownCallers = false }: OpenLotsOptions = {}
-): OpenOptionLot[] {
+export function openOptionLots(rows: readonly LotRow[], options: OpenLotsOptions = {}): OpenOptionLot[] {
   const consumed = new Map<string, number>();
   const byGain = new Map<string, Map<number, number>>();
   const ownTargetSells = new Map<string, { gainPct: number; at: string }[]>();
   for (const row of rows) {
     if (row.action === 'buy' || !row.order?.lots) continue;
-    const sold = countsAsSold(row.order);
+    const sold = countsAsSold(row, options);
     for (const link of row.order.lots) {
       if (link.gainPct !== undefined) {
         ownTargetSells.set(link.lotId, [
@@ -110,7 +115,7 @@ export function openOptionLots(
   const lots: OpenOptionLot[] = [];
   for (const row of rows) {
     const order = row.order;
-    if (row.action !== 'buy' || !order?.option || (!row.authorId && !includeUnknownCallers)) continue;
+    if (row.action !== 'buy' || !order?.option || (!row.authorId && !options.includeUnknownCallers)) continue;
     const originalQty = buyFilledQty(order);
     const openQty = originalQty - (consumed.get(row.id) ?? 0);
     if (openQty < 1) continue;

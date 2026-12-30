@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TradeSettingsSchema, type Decision, type OptionContract, type TradeSettings } from '../../shared/types.js';
 import { brokerStops } from '../brokerStops.js';
 import type { Broker, BrokerOrder, BrokerPosition, Instrument } from '../broker/types.js';
+import { OrderUnconfirmedError } from '../broker/errors.js';
+import { DatabaseError } from '../db/errors.js';
 import { TraderEvents } from '../events.js';
 import {
   LADDER_INTERVAL_MS,
@@ -102,7 +104,7 @@ async function sweep(deps: LadderDeps): Promise<number> {
 }
 
 async function ladderRows(db: FakeDb): Promise<Decision[]> {
-  return (await db.listDecisions(USER, 50)).filter((row) => row.messageId.startsWith('ladder:'));
+  return (await db.listDecisions(USER, 50)).filter((row) => row.messageId.startsWith('target-'));
 }
 
 /** Parsed log lines written while `run` executes. */
@@ -181,7 +183,7 @@ describe('ladder — one sell per level', () => {
     const rows = await ladderRows(db);
     expect(rows.map((row) => row.order?.status).sort()).toEqual(['cancelled', 'queued']);
     expect(new Set(rows.map((row) => row.messageId)).size).toBe(2);
-    expect(rows.every((row) => row.messageId.startsWith('ladder:lot-a:25:'))).toBe(true);
+    expect(rows.every((row) => row.messageId.startsWith('target-25:lot-a:'))).toBe(true);
     const [lot] = await db.listOpenOptionLots(USER);
     expect(lot).toMatchObject({ openQty: 3, soldAtGain: { 25: 1 } });
   });
@@ -250,6 +252,32 @@ describe('ladder — a level whose sells keep dying', () => {
     expect((await db.listOpenOptionLots(USER))[0]).toMatchObject({ openQty: 4, soldAtGain: {} });
     // A level that is left alone costs no positions read either.
     expect(positions).toHaveBeenCalledTimes(MAX_LADDER_PLACEMENTS_PER_DAY);
+  });
+
+  it('is not sold again while its sell has no answer, nor by a second trader that saw it due at the same time', async () => {
+    const place = vi.fn<Broker['placeOrder']>().mockRejectedValue(new OrderUnconfirmedError('socket hang up'));
+    const { db, deps } = setup({ trimLevels: FIRST_QUARTER, positions: [held(4)], overrides: { placeOrder: place } });
+    seedLot(db, 'lot-a', '2026-06-11T13:00:00.000Z', 4);
+
+    await Promise.all([sweepLadders(deps), sweepLadders(deps)]);
+    await sweep(deps);
+
+    expect(place).toHaveBeenCalledOnce();
+    expect(await ladderRows(db)).toMatchObject([{ kind: 'sending', code: 'order_unknown' }]);
+    expect(await db.listOpenOptionLots(USER)).toMatchObject([{ openQty: 3, soldAtGain: { 25: 1 } }]);
+  });
+
+  it('is not sold when the database refuses to save it, and says why; it still counts toward the maximum', async () => {
+    const { db, deps, place } = setup({ trimLevels: FIRST_QUARTER, positions: [held(4)] });
+    seedLot(db, 'lot-a', '2026-06-11T13:00:00.000Z', 4);
+    vi.spyOn(db, 'saveSending').mockRejectedValue(new DatabaseError('refused', false, null));
+
+    for (let i = 0; i < SWEEPS; i += 1) await sweep(deps);
+
+    expect(place).not.toHaveBeenCalled();
+    const rows = await ladderRows(db);
+    expect(rows).toHaveLength(MAX_LADDER_PLACEMENTS_PER_DAY);
+    expect(rows[0]).toMatchObject({ kind: 'execution_failed', reason: 'This trade could not be saved. No order was sent.' });
   });
 
   it('counts each level on its own: the next level is still sold', async () => {
@@ -535,7 +563,7 @@ describe('ladder — what a placement asks of the broker and records', () => {
     ]);
     expect(cancel).not.toHaveBeenCalled();
     const [decision] = await ladderRows(db);
-    expect(decision!.messageId).toMatch(/^ladder:lot-a:50:\d+$/);
+    expect(decision!.messageId).toMatch(/^target-50:lot-a:\d{4}-\d\d-\d\d:1$/);
     expect(decision).toMatchObject({
       kind: 'submitted',
       action: 'sell',

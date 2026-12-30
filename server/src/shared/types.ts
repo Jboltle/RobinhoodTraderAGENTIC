@@ -374,7 +374,7 @@ export type RejectionCode =
   | 'cooldown_active'       // per-ticker cooldown still running
   | 'insufficient_capital'  // buying power zero or trade unviable at current balance
   | 'futures_not_enabled'   // futures callout on an account whose futures expansion cannot execute yet
-  | 'order_unknown'         // handed to the broker, but no answer came or it was not saved: it may have been placed
+  | 'order_unknown'         // sent to the broker, but no answer came or it was not saved: it may have been placed
   | 'execution_error';      // broker/quote/order call failed
 
 // =============================================================================
@@ -412,6 +412,8 @@ export type DecisionKind =
   | 'pending_approval'
   /** The user turned down a pending_approval. Terminal. */
   | 'rejected'
+  /** Saved before its order goes out; the broker's answer is not known yet, so the order may exist. */
+  | 'sending'
   | 'submitted'
   | 'execution_failed'
   /** Seen on catch-up but too old to execute at a price that still makes sense. */
@@ -458,6 +460,8 @@ export interface SubmittedOrder {
   readonly lots?: readonly { readonly lotId: string; readonly quantity: number; readonly gainPct?: number }[];
   /** Resting broker stop for this buy, when Max Loss placed one. */
   readonly stopOrderId?: string | null;
+  /** Which approve took this trade; see claimPendingApproval. */
+  readonly approvalId?: string;
 }
 
 /** Broker states after which an order will never change again. */

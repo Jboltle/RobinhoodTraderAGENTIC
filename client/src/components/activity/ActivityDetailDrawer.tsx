@@ -82,7 +82,7 @@ export function ActivityDetailDrawer({ item, onClose }: ActivityDetailDrawerProp
             <Fact label="Limit" value={formatPrice(order.limitPrice)} />
             <Fact
               label="Filled"
-              value={isOrderUnknown(decision) ? '—' : `${order.filledQuantity ?? 0} of ${order.quantity}`}
+              value={isOrderUnknown(decision) || decision?.kind === 'sending' ? '—' : `${order.filledQuantity ?? 0} of ${order.quantity}`}
             />
             <Fact label="Average fill" value={formatPrice(order.averageFillPrice)} />
           </dl>

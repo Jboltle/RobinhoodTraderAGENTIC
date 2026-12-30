@@ -243,8 +243,8 @@ test('two clicks before the page redraws send one request', async () => {
   expect(pathsSent().filter((path) => path.startsWith('/api/trades/'))).toEqual(['/api/trades/callout-1/approve'])
 })
 
-test('an order whose state is unknown says to check the broker, and offers no Approve', () => {
-  const unknown: Decision = { ...pendingOn(ROBINHOOD), kind: 'execution_failed', code: 'order_unknown', reason: 'why' }
+test.each(['sending', 'execution_failed'] as const)('an order whose state is unknown (%s) says to check the broker, and offers no Approve', (kind) => {
+  const unknown: Decision = { ...pendingOn(ROBINHOOD), kind, code: 'order_unknown', reason: 'why' }
   const utils = render(<Outcome decision={unknown} />)
 
   expect(utils.container.textContent).toMatch(/order state unknown.*check your broker/i)
