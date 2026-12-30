@@ -24,7 +24,7 @@ import type { StoredCallout } from '../db.js';
 import { brokerStops } from '../brokerStops.js';
 import type { Broker, BrokerOrder } from '../broker/types.js';
 import { BrokerBusyError } from '../broker/errors.js';
-import { fakeAlpacaPaperAccount, fakeTokens, firstAccountId } from './fakeDb.js';
+import { BUYING, callerIdOf, fakeAlpacaPaperAccount, fakeTokens, firstAccountId } from './fakeDb.js';
 import { equityPosition, makeHarness, markReads, optionPosition, type Harness } from './harness.js';
 
 const USER = { id: 'user-1', email: 'user@example.com' };
@@ -110,6 +110,7 @@ describe('/api/trades/:messageId/approve|reject', () => {
   // connection of record.
   beforeEach(() => {
     harness.db.seedBrokerTokens(ACCOUNT_ID, fakeTokens('access-token'));
+    harness.db.seedSettings(ACCOUNT_ID, BUYING);
   });
 
   it('approve submits the sized order and flips the row to submitted', async () => {
@@ -567,7 +568,7 @@ describe('/api/settings', () => {
 
     const { settings } = response.json() as { settings: Record<string, unknown> };
     expect(settings.minConfidence).toBe(0.7);
-    expect(settings.equityFullPct).toBe(5);
+    expect(settings).toMatchObject({ tradingEnabled: false, entryPct: null, closeOrTrimPct: null });
     expect(settings.allowedTickers).toEqual([]);
   });
 
@@ -590,7 +591,7 @@ describe('/api/settings', () => {
     };
     expect(settings.minConfidence).toBe(0.95);
     expect(settings.maxTradesPerDay).toBe(2);
-    expect(settings.equityFullPct).toBe(5); // default fills the rest
+    expect(settings.maxSingleContractPct).toBe(5); // default fills the rest
   });
 
   it('PUT rejects settings that fail schema validation', async () => {
@@ -618,6 +619,38 @@ describe('/api/settings', () => {
     expect(settings.slippagePct).toBe(3);
   });
 
+  describe('the trading switch', () => {
+    const switchTrading = (enabled: unknown) => send('POST', '/api/settings/trading', { enabled });
+
+    it('says what is missing instead of turning on', async () => {
+      const response = await switchTrading(true);
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toEqual({ error: expect.stringMatching(/entry amount/) });
+      expect((await harness.db.getSettings(ACCOUNT_ID)).tradingEnabled).toBe(false);
+    });
+
+    it('turns on once the amounts are set, and off without touching them', async () => {
+      const amounts = { entryPct: 2, closeOrTrimPct: 25, maxLossPct: 20 };
+      await send('PUT', '/api/settings', amounts);
+
+      expect((await switchTrading(true)).json()).toMatchObject({ settings: { ...amounts, tradingEnabled: true } });
+      expect((await switchTrading(false)).json()).toMatchObject({ settings: { ...amounts, tradingEnabled: false } });
+    });
+
+    it('is not moved by a settings save, which may not even name it', async () => {
+      harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, closeOrTrimPct: 25, maxLossPct: 20 });
+
+      expect((await send('PUT', '/api/settings', { tradingEnabled: false })).statusCode).toBe(400);
+      const saved = await send('PUT', '/api/settings', { entryPct: 3, closeOrTrimPct: 25, maxLossPct: 20 });
+      expect(saved.json()).toMatchObject({ settings: { tradingEnabled: true, entryPct: 3 } });
+    });
+
+    it('takes only a yes or a no', async () => {
+      expect((await switchTrading('on')).statusCode).toBe(400);
+    });
+  });
+
   it('PUT rejects unknown keys instead of silently stripping them', async () => {
     const response = await send('PUT', '/api/settings', { maxTradesperDay: 2 }); // typo'd casing
     expect(response.statusCode).toBe(400);
@@ -626,7 +659,7 @@ describe('/api/settings', () => {
 
   // Settings and the Callers page both save to this row. A save that does not
   // mention Following must not stop (or restart) copying anyone.
-  it.each([{ followed: ['demon', 'bob'] }, { followed: null }, { followed: [] }])(
+  it.each([{ followed: ['demon', 'bob'].map(callerIdOf) }, { followed: [] }])(
     'PUT without followedCallerIds keeps the saved list ($followed)',
     async ({ followed }) => {
       await send('PUT', '/api/settings', { followedCallerIds: followed });
@@ -642,20 +675,20 @@ describe('/api/settings', () => {
   it('PUT /following writes the list and nothing else', async () => {
     await send('PUT', '/api/settings', { maxTradesPerDay: 1, maxLossPct: 20 });
 
-    const put = await send('PUT', '/api/settings/following', { followedCallerIds: ['demon'] });
+    const put = await send('PUT', '/api/settings/following', { followedCallerIds: [callerIdOf('demon')] });
 
     expect(put.statusCode).toBe(200);
-    const expected = { followedCallerIds: ['demon'], maxTradesPerDay: 1, maxLossPct: 20 };
+    const expected = { followedCallerIds: [callerIdOf('demon')], maxTradesPerDay: 1, maxLossPct: 20 };
     expect(put.json()).toMatchObject({ settings: expected });
     expect((await get('/api/settings')).json()).toMatchObject({ settings: expected });
   });
 
   it('PUT /following refuses a body without a list, and other settings', async () => {
-    await send('PUT', '/api/settings/following', { followedCallerIds: ['demon'] });
-    for (const body of [{}, { followedCallerIds: 'demon' }, { followedCallerIds: [], maxTradesPerDay: 9 }]) {
+    await send('PUT', '/api/settings/following', { followedCallerIds: [callerIdOf('demon')] });
+    for (const body of [{}, { followedCallerIds: callerIdOf('demon') }, { followedCallerIds: ['demon'] }, { followedCallerIds: [], maxTradesPerDay: 9 }]) {
       expect((await send('PUT', '/api/settings/following', body)).statusCode).toBe(400);
     }
-    expect((await get('/api/settings')).json()).toMatchObject({ settings: { followedCallerIds: ['demon'] } });
+    expect((await get('/api/settings')).json()).toMatchObject({ settings: { followedCallerIds: [callerIdOf('demon')] } });
   });
 });
 
@@ -826,6 +859,7 @@ describe('GET /api/callers', () => {
     expect(response.json()).toEqual({
       callers: [
         {
+          id: callerIdOf('author-001'),
           authorId: 'author-001',
           displayName: 'Demon Alerts',
           avatarUrl: 'https://cdn.discordapp.com/avatars/author-001/abc.png',
@@ -1232,7 +1266,7 @@ describe('GET /api/trades/performance', () => {
 
     const response = await get('/api/trades/performance');
     expect(response.statusCode).toBe(503);
-    expect(response.json()).toMatchObject({ error: 'robinhood unavailable' });
+    expect(response.json()).toMatchObject({ error: 'Robinhood did not answer. Its figures come back on their own once it does.' });
   });
 });
 
@@ -1278,7 +1312,7 @@ describe('GET /api/portfolio', () => {
 
     const response = await get('/api/portfolio');
     expect(response.statusCode).toBe(503);
-    expect(response.json()).toMatchObject({ error: 'robinhood unavailable' });
+    expect(response.json()).toMatchObject({ error: 'Robinhood did not answer. Its figures come back on their own once it does.' });
   });
 
   it('tells an Alpaca account the broker is busy, and never that Robinhood failed', async () => {
@@ -1317,7 +1351,7 @@ describe('GET /api/portfolio', () => {
 
     const response = await get('/api/portfolio');
     expect(response.statusCode).toBe(503);
-    expect(response.json()).toMatchObject({ error: 'broker unavailable' });
+    expect(response.json().error).toMatch(/did not answer/);
     expect(response.body.toLowerCase()).not.toContain('robinhood');
   });
 });

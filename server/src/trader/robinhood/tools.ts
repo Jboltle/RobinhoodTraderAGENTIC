@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { createLogger } from '../../shared/logger.js';
 import type { OptionContract, OptionType, OrderSide } from '../../shared/types.js';
-import { BrokerUnavailableError, SymbolNotFoundError } from '../broker/errors.js';
+import { BrokerUnavailableError, OrderUnconfirmedError, SymbolNotFoundError } from '../broker/errors.js';
 import { STOCK_MIN_TICKS, roundPremiumToTick } from '../broker/instrument.js';
 import { livePrice } from '../broker/liveQuote.js';
 import type { BuyQuote } from '../broker/types.js';
@@ -204,7 +204,7 @@ export class RobinhoodTools {
     if (args.orderType === 'limit' && typeof args.limitPrice !== 'number') {
       throw new Error('limitPrice required for limit orders');
     }
-    return this.callTool(
+    return this.placeOnce(
       TOOL_NAMES.placeOrder,
       {
         account_number: await this.getDefaultAccountNumber(),
@@ -216,14 +216,11 @@ export class RobinhoodTools {
         // validation with -32602.
         quantity: String(args.quantity),
         time_in_force: toRhTimeInForce(args.timeInForce),
-        // Constant across withRetry attempts, so a retry after a lost
-        // response can't fill the same order twice.
-        ref_id: randomUUID(),
+        ref_id: args.clientOrderId ?? randomUUID(),
         ...(args.orderType === 'limit' && args.limitPrice !== undefined
           ? { limit_price: String(args.limitPrice) }
           : {}),
-      },
-      parsePlaceOrder
+      }
     );
   }
 
@@ -259,7 +256,7 @@ export class RobinhoodTools {
       }
     }
 
-    return this.callTool(
+    return this.placeOnce(
       TOOL_NAMES.placeOptionsOrder,
       {
         account_number: await this.getDefaultAccountNumber(),
@@ -278,7 +275,7 @@ export class RobinhoodTools {
         quantity: String(args.contracts),
         // A market order must be gfd. A stop rests until it triggers, so it is gtc.
         time_in_force: args.orderType === 'stop_market' ? 'gtc' : toRhTimeInForce(args.timeInForce),
-        ref_id: randomUUID(),
+        ref_id: args.clientOrderId ?? randomUUID(),
         // price is required for limit and must be OMITTED for market and stop orders.
         ...(args.orderType === 'limit' && limitPremium !== undefined
           ? { price: String(limitPremium) }
@@ -286,8 +283,7 @@ export class RobinhoodTools {
         ...(args.orderType === 'stop_market' && args.stopPrice !== undefined
           ? { stop_price: String(roundPremiumToTick(args.stopPrice, 'sell', instrument.minTicks)) }
           : {}),
-      },
-      parsePlaceOrder
+      }
     );
   }
 
@@ -373,6 +369,24 @@ export class RobinhoodTools {
   }
 
   /**
+   * Send an order. Never retried: Robinhood takes each ref_id once, so a
+   * second send after a lost answer is refused with 409 although the first one
+   * was placed (docs/reports/2026-10-13-trading-forensics.md, R6).
+   */
+  private async placeOnce(name: string, args: Record<string, unknown>): Promise<PlaceOrderResult> {
+    await this.requireAdvertised(name);
+    let answer: CallToolResult;
+    try {
+      answer = await this.mcp.callTool(name, args);
+    } catch (err) {
+      if (err instanceof BrokerUnavailableError) throw err;
+      if (err instanceof McpToolError && !MAY_HAVE_ARRIVED.test(err.message)) throw err;
+      throw new OrderUnconfirmedError((err as Error).message, { cause: err });
+    }
+    return parsePlaceOrder(answer);
+  }
+
+  /**
    * Validate the live MCP server advertises the tool, call it with retries,
    * and parse the raw response into the typed result.
    */
@@ -381,6 +395,11 @@ export class RobinhoodTools {
     args: Record<string, unknown>,
     parse: (raw: CallToolResult) => T
   ): Promise<T> {
+    await this.requireAdvertised(name);
+    return withRetry(name, async () => parse(await this.mcp.callTool(name, args)));
+  }
+
+  private async requireAdvertised(name: string): Promise<void> {
     // A dropped or never-restored session reconnects here from stored tokens,
     // so trading self-heals instead of failing every callout until restart.
     // Throws BrokerUnavailableError when that needs a human (OAuth consent).
@@ -390,7 +409,6 @@ export class RobinhoodTools {
         `Robinhood MCP does not advertise "${name}". Available: ${advertised.join(', ')}`
       );
     }
-    return withRetry(name, async () => parse(await this.mcp.callTool(name, args)));
   }
 
   /** The live tool list, connecting first — empty before connect otherwise. */
@@ -642,6 +660,7 @@ function parseOptionOrders(result: CallToolResult): OptionOrdersResult {
 
     orders.push({
       orderId: deepFindString(item, ['id', 'order_id']),
+      clientOrderId: deepFindString(item, ['ref_id']),
       symbol: symbol.toUpperCase(),
       optionType,
       strike,
@@ -776,6 +795,9 @@ function parsePlaceOrder(result: CallToolResult): PlaceOrderResult {
 // =============================================================================
 // Internal helpers
 // =============================================================================
+
+/** Refusals that do not rule out a placed order: a ref_id it already has, and its own server errors. */
+const MAY_HAVE_ARRIVED = /reference id must be unique|(?:error|http|status)(?: code)?:? ?(?:408|409|5\d\d)\b|timed? ?out/i;
 
 const RETRY_ATTEMPTS = 3;
 const RETRY_INITIAL_DELAY_MS = 250;

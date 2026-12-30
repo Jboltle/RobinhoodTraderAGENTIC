@@ -1,62 +1,11 @@
 import { isAllowed } from '../../shared/config.js';
-import type {
-  Callout,
-  PositionSize,
-  ResolvedTradeSettings,
-  RiskCheck,
+import {
+  isRiskyCallout,
+  type Callout,
+  type RejectionCode,
+  type ResolvedTradeSettings,
+  type RiskCheck,
 } from '../../shared/types.js';
-
-// =============================================================================
-// Sizing — keyword → portfolio percentage
-//
-// Every size setting is already a plain percentage of available buying power,
-// so resolving a keyword is a lookup, not a calculation. There is exactly one
-// rule to remember: `full` is the per-trade ceiling. Small and Medium clamp to
-// it, and so do explicit dollar / share / contract counts, so no callout can
-// ever deploy more than Full no matter how the other fields are set.
-//
-// Equity:   portfolioPct → notional = buyingPower × pct/100 → shares via quote
-// Options:  portfolioPct → notional = buyingPower × pct/100 → contracts via premium
-//
-// The pipeline fetches buying power once and does the dollar conversion.
-// =============================================================================
-
-function sizePct(
-  size: PositionSize,
-  isOption: boolean,
-  settings: ResolvedTradeSettings
-): number {
-  const ceiling = isOption ? settings.optionsFullPct : settings.equityFullPct;
-  // Nothing may exceed the ceiling, including a Small or Medium that the user
-  // typed above it. Without this a "medium size" callout would quietly deploy
-  // more than a "full size" one.
-  switch (size) {
-    case 'small':  return Math.min(isOption ? settings.optionsSmallPct  : settings.equitySmallPct,  ceiling);
-    case 'medium': return Math.min(isOption ? settings.optionsMediumPct : settings.equityMediumPct, ceiling);
-    case 'full':   return ceiling;
-  }
-}
-
-/**
- * A number the Caller states fits their account, not this user's, so it never
- * sizes an entry. An exit is sized from what the account holds, never from this.
- */
-function resolveSize(
-  callout: Callout,
-  settings: ResolvedTradeSettings
-): number {
-  const isOption = callout.assetType === 'option';
-  const ceilingPct = sizePct('full', isOption, settings);
-
-  // A lotto has its own size. The label outranks any size word riding along
-  // with it: "Super Lotto … Trim Targets:" once sized medium off "trim".
-  if (isOption && callout.isLotto) {
-    return Math.min(settings.optionsLottoPct, ceilingPct);
-  }
-
-  const size: PositionSize = callout.positionSize ?? (isOption ? 'small' : 'medium');
-  return sizePct(size, isOption, settings);
-}
 
 // =============================================================================
 // Daily state, derived from the trades table
@@ -72,6 +21,22 @@ export const UNPRICED_BUYS_OFF = {
   code: 'no_stated_price',
   reason: 'the callout states no price, and buying those is off in your settings',
 } as const;
+
+/** Why the account's own settings buy nothing from this callout, or null. Says nothing about a sale: those never stop here. */
+export function entryRefusal(
+  settings: Pick<ResolvedTradeSettings, 'entryPct' | 'tradingEnabled' | 'allowRiskyTrades'>,
+  isRisky: boolean
+): { readonly code: RejectionCode; readonly reason: string } | null {
+  // First, because it has to be fixed before trading can be turned on at all.
+  if (settings.entryPct === null) {
+    return { code: 'entry_size_required', reason: 'This account buys nothing until you set an entry amount in Settings' };
+  }
+  if (!settings.tradingEnabled) return { code: 'trading_off', reason: 'Trading is off for this account' };
+  if (isRisky && !settings.allowRiskyTrades) {
+    return { code: 'risky_blocked', reason: 'This is a risky callout, and this account skips those' };
+  }
+  return null;
+}
 
 /** One user's trading history, reduced to what the guards below need. */
 export interface DerivedRiskState {
@@ -144,6 +109,10 @@ export function checkRisk(
   if (callout.assetType === 'equity' && callout.sizeHint?.kind === 'contracts') {
     return { allow: false, code: 'invalid_sizing', reason: 'contracts sizing is not valid for equity orders' };
   }
+  if (callout.action === 'buy') {
+    const refusal = entryRefusal(settings, isRiskyCallout(callout));
+    if (refusal !== null) return { allow: false, ...refusal };
+  }
   // minConfidence in settings is the floor for both engines; approval mode is
   // the only other hold.
   if (callout.confidence < settings.minConfidence) {
@@ -165,11 +134,6 @@ export function checkRisk(
     !isAllowed(ticker, settings.allowedTickers)
   ) {
     return { allow: false, code: 'ticker_not_allowed', reason: `${ticker} not in allowlist` };
-  }
-  // Entries only: a lotto the user did take still has to be sold when the
-  // Caller sells it, whatever the toggle says by then.
-  if (callout.action === 'buy' && callout.isLotto && !settings.allowLottoTrades) {
-    return { allow: false, code: 'lotto_blocked', reason: 'lotto trades are off in your settings' };
   }
   const limitPrice = callout.orderType === 'limit' ? callout.limitPrice : null;
   if (callout.action === 'buy' && limitPrice === null && !settings.buyUnpricedCallouts) {
@@ -196,11 +160,13 @@ export function checkRisk(
   return {
     allow: true,
     assetType: callout.assetType,
-    portfolioPct: resolveSize(callout, settings),
+    // A number or a size word the Caller states fits their account, not this
+    // user's, so it never sizes an entry. An exit is sized from what is held.
+    portfolioPct: settings.entryPct ?? 0,
     limitPrice,
     orderType: callout.orderType,
     maxSingleContractPct: settings.maxSingleContractPct,
-    optionsFullPct: settings.optionsFullPct,
+    closeOrTrimPct: settings.closeOrTrimPct,
   };
 }
 

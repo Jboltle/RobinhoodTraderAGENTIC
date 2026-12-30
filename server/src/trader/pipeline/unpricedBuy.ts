@@ -9,7 +9,14 @@ import { optionLabel, type ResolvedTradeSettings, type SubmittedOrder } from '..
 import { BrokerUnavailableError } from '../broker/errors.js';
 import { floorToTick, instrumentOf } from '../broker/instrument.js';
 import type { Broker, BuyQuote } from '../broker/types.js';
-import { NoQuoteError, capContracts, capShares, requireBuyingPower } from './execute.js';
+import {
+  NoQuoteError,
+  capContracts,
+  capShares,
+  requireBuyingPower,
+  riskyLimitUsd,
+  withinRiskyLimit,
+} from './execute.js';
 import { dollars } from './summarize.js';
 
 const log = createLogger('trader:pipeline');
@@ -58,21 +65,17 @@ export async function requoteHeldBuy(
   settings: ResolvedTradeSettings,
   broker: Broker
 ): Promise<SubmittedOrder> {
-  const { buyingPowerUsd } = await withinTimeLimit(broker.getAccount(), 'the account');
+  const account = await withinTimeLimit(broker.getAccount(), 'the account');
+  const { buyingPowerUsd } = account;
   requireBuyingPower(buyingPowerUsd);
   const limitPrice = await quoteBuyLimit(order, settings.slippagePct, broker);
-  const budgetUsd = order.budgetUsd ?? Infinity;
+  const budgetUsd = Math.min(order.budgetUsd ?? Infinity, (buyingPowerUsd * (settings.entryPct ?? 0)) / 100);
   const quantity =
     order.assetType === 'option'
-      ? capContracts(order.symbol, order.quantity, limitPrice, buyingPowerUsd, settings, budgetUsd)
-      : capShares(
-          order.symbol,
-          order.quantity,
-          limitPrice,
-          buyingPowerUsd,
-          Math.min(budgetUsd, (buyingPowerUsd * settings.equityFullPct) / 100)
-        );
-  return { ...order, quantity, orderType: 'limit', limitPrice, limitFromQuote: true };
+      ? capContracts(order.symbol, order.quantity, limitPrice, buyingPowerUsd, settings.maxSingleContractPct, budgetUsd)
+      : capShares(order.symbol, order.quantity, limitPrice, buyingPowerUsd, budgetUsd);
+  const requoted: SubmittedOrder = { ...order, quantity, orderType: 'limit', limitPrice, limitFromQuote: true };
+  return order.isRisky === true ? withinRiskyLimit(requoted, riskyLimitUsd(settings, account)) : requoted;
 }
 
 async function readUsableQuote(order: OrderedInstrument, broker: Broker): Promise<BuyQuote> {

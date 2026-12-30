@@ -34,11 +34,14 @@ export function CallerScopeSelect({ label, callers, value, onChange }: CallerSco
         {unlistedId !== null && (
           <option value={callerSelectionKey({ authorId: unlistedId })}>Caller {unlistedId}</option>
         )}
-        {callers.map((caller) => (
-          <option key={caller.authorId} value={callerSelectionKey({ authorId: caller.authorId })}>
-            {caller.displayName}
-          </option>
-        ))}
+        {callers.map(
+          ({ id, authorId, displayName }) =>
+            authorId !== null && (
+              <option key={id} value={callerSelectionKey({ authorId })}>
+                {displayName}
+              </option>
+            ),
+        )}
       </select>
     </label>
   )

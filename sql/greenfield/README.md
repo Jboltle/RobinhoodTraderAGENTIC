@@ -1,6 +1,6 @@
 # Greenfield schema (RelayDesk ingest)
 
-The starting schema for RelayDesk ingest, for an empty database. Nothing in this repo applies or reads it yet.
+The starting schema for RelayDesk ingest, for an empty database. Nothing in this repo applies it: load the files by hand. The trader signs people in, keeps accounts and settings, and saves trades here. It does not read `ingest_events` or the other RelayDesk tables yet.
 
 **Do not move these files into `supabase/migrations/`.** `supabase start` and `supabase db push` run everything in that directory, and these files create tables that already exist there. There is no data migration from `messages`.
 
@@ -623,7 +623,7 @@ returning id, account_id, broker, environment, secrets;
 | one Robinhood account per user, found by `user_id` | any number, unique by `(user_id, adapter, external_account_id)` |
 | adapter `snaptrade` | removed |
 
-`followedCallerIds` in `TradeSettingsSchema` must stop accepting null. An id in it that matches no Caller is accepted and does nothing, so validate it when saving.
+An id in `followed_caller_ids` that matches no Caller is accepted and does nothing, so validate it when saving.
 
 ## To confirm with a real RelayDesk capture
 

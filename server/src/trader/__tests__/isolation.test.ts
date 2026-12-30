@@ -26,7 +26,9 @@ import {
 } from '../pipeline/__tests__/fixtures/discordMessages.js';
 import { createMessageProcessor, type MessageProcessor } from '../pipeline/index.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
-import { createFakeDb, fakeAccount, fakeTokens, firstAccountId, type FakeDb } from './fakeDb.js';
+import { BUYING,
+  callerIdOf,
+  createFakeDb, fakeAccount, fakeTokens, firstAccountId, type FakeDb } from './fakeDb.js';
 import {
   equityPosition,
   makeFakeBroker,
@@ -137,7 +139,7 @@ const B_REQUESTS = [
     name: 'PUT /api/settings/following',
     method: 'PUT' as const,
     url: '/api/settings/following',
-    payload: { followedCallerIds: ['someone'] },
+    payload: { followedCallerIds: [callerIdOf('someone')] },
   },
   { name: 'GET /api/decisions', method: 'GET' as const, url: '/api/decisions' },
   { name: 'GET /api/callouts', method: 'GET' as const, url: '/api/callouts' },
@@ -358,23 +360,23 @@ const PAPER: AccountRow = {
   expansion: 'options',
 };
 
-/** Auto-executing and following everyone, with the calendar guards relaxed. */
+/** Auto-executing and following the entry's Caller, with the calendar guards relaxed. */
 const TRADING: TradeSettings = {
+  ...BUYING,
   executionMode: 'immediate',
-  followedCallerIds: null,
+  followedCallerIds: [callerIdOf('test-author')],
   regularHoursOnly: false,
   cooldownSeconds: 0,
-  optionsFullPct: 10,
   maxSingleContractPct: 10,
 };
 
 const CONTRACT = { optionType: 'call', strike: 707, expiration: '2026-06-11' } as const;
 const ENTRY_PREMIUM = 1;
 // Both fake accounts have $10,000 buying power and a contract costs $100, so
-// each account's own "small" percentage is its own contract count.
-const ROBINHOOD_SMALL_PCT = 4;
+// each account's entry percentage is its own contract count.
+const ROBINHOOD_ENTRY_PCT = 4;
 const ROBINHOOD_CONTRACTS = 4;
-const PAPER_SMALL_PCT = 2;
+const PAPER_ENTRY_PCT = 2;
 const PAPER_CONTRACTS = 2;
 
 const ENTRY_FIXTURE = {
@@ -421,8 +423,8 @@ describe('two accounts of one user', () => {
     db.addAccount(PAPER);
     db.seedBrokerTokens(ROBINHOOD.id, fakeTokens('robinhood-token'));
     db.seedBrokerTokens(PAPER.id, fakeTokens('paper-token'));
-    db.seedSettings(ROBINHOOD.id, { ...TRADING, optionsSmallPct: ROBINHOOD_SMALL_PCT });
-    db.seedSettings(PAPER.id, { ...TRADING, optionsSmallPct: PAPER_SMALL_PCT });
+    db.seedSettings(ROBINHOOD.id, { ...TRADING, entryPct: ROBINHOOD_ENTRY_PCT });
+    db.seedSettings(PAPER.id, { ...TRADING, entryPct: PAPER_ENTRY_PCT });
     // The entry's author is what a later trim is matched against.
     db.seedMessage({ messageId: ENTRY_ENVELOPE.messageId, sentAt: ENTRY_ENVELOPE.timestamp, authorId: ENTRY_ENVELOPE.authorId });
 
@@ -677,7 +679,7 @@ describe('routes act on the selected account, never on the user id', () => {
     harness.db.addUser(OWNER, TOKEN_OWNER, ROBINHOOD.id);
     harness.db.addAccount(PAPER);
     harness.db.seedBrokerTokens(ROBINHOOD.id, fakeTokens('robinhood-token'));
-    harness.db.seedSettings(ROBINHOOD.id, { maxTradesPerDay: 4 });
+    harness.db.seedSettings(ROBINHOOD.id, { ...BUYING, closeOrTrimPct: 25, maxLossPct: 20, maxTradesPerDay: 4 });
     harness.db.seedSettings(PAPER.id, { maxTradesPerDay: 7 });
     harness.db.seedDecision(ROBINHOOD.id, ROBINHOOD_TRADE);
     harness.db.seedDecision(ROBINHOOD.id, A_PENDING);
@@ -738,7 +740,7 @@ describe('routes act on the selected account, never on the user id', () => {
       method: 'PUT',
       url: '/api/settings',
       headers: { 'content-type': 'application/json', [VIEWED_ACCOUNT_HEADER]: ROBINHOOD.id },
-      payload: JSON.stringify({ maxTradesPerDay: 2 }),
+      payload: JSON.stringify({ maxTradesPerDay: 2, maxLossPct: 20 }),
     });
 
     expect((await harness.db.getSettings(ROBINHOOD.id)).maxTradesPerDay).toBe(2);

@@ -6,7 +6,7 @@ import { createQuoteSource } from '../../broker/quotes.js';
 import type { Broker } from '../../broker/types.js';
 import { TraderEvents } from '../../events.js';
 import type { RobinhoodMcpClient } from '../../robinhood/mcpClient.js';
-import { createFakeDb, fakeTokens, type FakeDb } from '../../__tests__/fakeDb.js';
+import { BUYING, callerIdOf, createFakeDb, fakeTokens, type FakeDb } from '../../__tests__/fakeDb.js';
 import { equityPosition, makeFakeBroker, makeFakeRegistry, optionPosition } from '../../__tests__/harness.js';
 import { createMessageProcessor } from '../index.js';
 
@@ -36,9 +36,9 @@ const OPTION_BUY: Callout = {
   limitPrice: PREMIUM,
   option: { optionType: 'call', strike: 100, expiration: EXPIRATION },
 };
-/** What a $10,000 account buys at the default sizes: 2.5% in stock, 0.5% in options. */
+/** What a $10,000 account that enters with 2.5% buys. */
 const SHARES_BOUGHT = 12;
-const CONTRACTS_BOUGHT = 2;
+const CONTRACTS_BOUGHT = 12;
 
 const sells = (entry: Callout): Callout => ({ ...entry, action: 'sell', orderType: 'market', limitPrice: null });
 const shares = (value: number): Partial<Callout> => ({ sizeHint: { kind: 'shares', value } });
@@ -84,7 +84,9 @@ function trader(entry: Callout, options: { held?: number; settings?: Parameters<
     executionMode: 'immediate',
     regularHoursOnly: false,
     cooldownSeconds: 0,
-    followedCallerIds: [CALLER],
+    followedCallerIds: [callerIdOf(CALLER)],
+    ...BUYING,
+    entryPct: 2.5,
     ...options.settings,
   });
   const brokers = makeFakeRegistry(() => ({
@@ -139,8 +141,8 @@ describe("an exit stating a number sells the Caller's fraction of what the accou
     { name: 'buys 10 shares, sells 3, 3 and 4', entry: STOCK_BUY, size: shares(10), exits: [shares(3), shares(3), shares(4)], sold: [3, 3, 6] },
     { name: 'buys 100 shares, sells 500', entry: STOCK_BUY, size: shares(100), exits: [shares(500)], sold: [12] },
     { name: 'buys $5,000 of stock, sells $2,500', entry: STOCK_BUY, size: usd(5_000), exits: [usd(2_500)], sold: [6] },
-    { name: 'buys 10 contracts, trims 5, sells 5', entry: OPTION_BUY, size: contracts(10), exits: [contracts(5), contracts(5)], sold: [1, 1] },
-    { name: 'buys 1 contract, sells 1', entry: OPTION_BUY, size: contracts(1), exits: [contracts(1)], sold: [2] },
+    { name: 'buys 10 contracts, trims 5, sells 5', entry: OPTION_BUY, size: contracts(10), exits: [contracts(5), contracts(5)], sold: [6, 6] },
+    { name: 'buys 1 contract, sells 1', entry: OPTION_BUY, size: contracts(1), exits: [contracts(1)], sold: [12] },
   ])('$name', async ({ entry, size, exits, sold }) => {
     const account = trader(entry);
     await account.buy(size);

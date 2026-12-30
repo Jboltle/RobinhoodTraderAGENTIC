@@ -1,3 +1,5 @@
+import type { Caller } from './api'
+
 /**
  * An unsaved edit to Following, kept as what changed rather than as the
  * resulting list, so that saving applies it to whatever the list is by then:
@@ -13,26 +15,15 @@ export interface FollowingEdit {
 export const NO_FOLLOWING_EDIT: FollowingEdit = { cleared: false, follow: [], unfollow: [] }
 export const CLEAR_ALL_EDIT: FollowingEdit = { ...NO_FOLLOWING_EDIT, cleared: true }
 
-/** The explicit roster, not `null`: a Caller added later must never be followed unchosen. */
+/** Everyone on the roster now: a Caller added later must never be followed unchosen. */
 export const selectAllEdit = (rosterIds: readonly string[]): FollowingEdit => ({
   ...NO_FOLLOWING_EDIT,
   follow: rosterIds,
 })
 
-export const isFollowed = (followed: readonly string[] | null, authorId: string): boolean =>
-  followed === null || followed.includes(authorId)
-
-/**
- * The list an edit leads to. `null` means "follow everyone, including future
- * Callers", so any edit to it starts from every Caller on the roster now.
- */
-export function applyFollowingEdit(
-  saved: string[] | null,
-  edit: FollowingEdit,
-  rosterIds: readonly string[],
-): string[] | null {
-  if (!edit.cleared && edit.follow.length === 0 && edit.unfollow.length === 0) return saved
-  const followed = new Set(edit.cleared ? [] : (saved ?? rosterIds))
+/** The list an edit leads to. */
+export function applyFollowingEdit(saved: readonly string[], edit: FollowingEdit): string[] {
+  const followed = new Set(edit.cleared ? [] : saved)
   for (const id of edit.unfollow) followed.delete(id)
   for (const id of edit.follow) followed.add(id)
   return [...followed]
@@ -41,48 +32,56 @@ export function applyFollowingEdit(
 /** The edit after one more click on a Caller; clicking twice leaves no trace of them. */
 export function toggleInEdit(
   edit: FollowingEdit,
-  saved: string[] | null,
-  rosterIds: readonly string[],
-  authorId: string,
+  saved: readonly string[],
+  callerId: string,
 ): FollowingEdit {
   const without: FollowingEdit = {
     ...edit,
-    follow: edit.follow.filter((id) => id !== authorId),
-    unfollow: edit.unfollow.filter((id) => id !== authorId),
+    follow: edit.follow.filter((id) => id !== callerId),
+    unfollow: edit.unfollow.filter((id) => id !== callerId),
   }
-  const wasFollowed = isFollowed(applyFollowingEdit(saved, edit, rosterIds), authorId)
-  const isUndone = isFollowed(applyFollowingEdit(saved, without, rosterIds), authorId) !== wasFollowed
+  const wasFollowed = applyFollowingEdit(saved, edit).includes(callerId)
+  const isUndone = applyFollowingEdit(saved, without).includes(callerId) !== wasFollowed
   if (isUndone) return without
   return wasFollowed
-    ? { ...without, unfollow: [...without.unfollow, authorId] }
-    : { ...without, follow: [...without.follow, authorId] }
+    ? { ...without, unfollow: [...without.unfollow, callerId] }
+    : { ...without, follow: [...without.follow, callerId] }
+}
+
+/**
+ * The followed Callers by the id their messages carry. Following names a Caller
+ * by `id`; a message, a position and a trade know only its author.
+ */
+export function followedAuthorIds(
+  followedCallerIds: readonly string[],
+  roster: readonly Pick<Caller, 'id' | 'authorId'>[],
+): string[] {
+  return roster.flatMap(({ id, authorId }) =>
+    authorId !== null && followedCallerIds.includes(id) ? [authorId] : [],
+  )
 }
 
 /**
  * Whether a Following view shows something this author posted. `null` is
- * "follow everyone"; rows stored before author identity was kept have no
- * author to filter on, so they stay visible.
+ * "not known yet", which hides nothing; rows stored before author identity was
+ * kept have no author to filter on, so they stay visible.
  */
 export function isShownToFollower(
   authorId: string | null,
-  followed: readonly string[] | null,
+  followedAuthors: readonly string[] | null,
 ): boolean {
-  return authorId == null || isFollowed(followed, authorId)
+  return authorId == null || followedAuthors === null || followedAuthors.includes(authorId)
 }
 
-/** Same Callers followed, whatever the order. `null` equals only `null`. */
-export function isSameFollowing(
-  a: readonly string[] | null,
-  b: readonly string[] | null,
-): boolean {
-  if (a === null || b === null) return a === b
+/** Same Callers followed, whatever the order. */
+export function isSameFollowing(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((id) => b.includes(id))
 }
 
 /** Discord derives which of its 6 default avatars a user gets from their ID. */
-export function discordDefaultAvatarUrl(authorId: string): string {
-  // A non-numeric id (malformed input) gets index 0 instead of a BigInt throw.
-  const index = /^\d+$/.test(authorId) ? (BigInt(authorId) >> 22n) % 6n : 0n
+export function discordDefaultAvatarUrl(authorId: string | null): string {
+  // A Caller with no Discord id, or a malformed one, gets the first.
+  const index = authorId !== null && /^\d+$/.test(authorId) ? (BigInt(authorId) >> 22n) % 6n : 0n
   return `https://cdn.discordapp.com/embed/avatars/${index}.png`
 }
 
@@ -92,6 +91,10 @@ export interface TradeCallerFace {
 }
 
 type RosterFaces = ReadonlyMap<string, { displayName: string; avatarUrl: string | null }>
+
+/** The roster by the id its messages carry; a Caller without one posted nothing the screens show. */
+export const callersByAuthorId = (roster: readonly Caller[]): Map<string, Caller> =>
+  new Map(roster.flatMap((caller) => (caller.authorId === null ? [] : [[caller.authorId, caller] as const])))
 
 /** Who posted a callout; null when it carries no author identity at all. */
 export function callerFace(

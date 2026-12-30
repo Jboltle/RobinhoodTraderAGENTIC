@@ -138,8 +138,8 @@ export const CalloutSchema = z
     tickerOnlyExit: z.boolean().optional(),
     /**
      * True when the Caller labels the trade a lotto ("Lotto", "super lotto").
-     * Read deterministically from the Caller's own words by both engines; the
-     * per-user `allowLottoTrades` setting decides whether to take it.
+     * Read deterministically from the Caller's own words by both engines. A
+     * lotto counts as risky (isRiskyCallout).
      */
     isLotto: z.boolean().optional(),
     /** The feed is labelled High Risk or Speculative. */
@@ -190,6 +190,10 @@ export const CalloutSchema = z
 
 export type Callout = z.infer<typeof CalloutSchema>;
 
+/** Risky by its feed's label, or called a lotto by the Caller. */
+export const isRiskyCallout = (callout: Pick<Callout, 'isLotto' | 'isRisky'>): boolean =>
+  callout.isRisky === true || callout.isLotto === true;
+
 // =============================================================================
 // Trade settings — runtime-tunable risk parameters
 //
@@ -205,48 +209,42 @@ const pct = z.number().positive().max(100);
  * maxLoss.ts), so slippage stops there too.
  */
 export const MAX_SLIPPAGE_PCT = 10;
+export const EXIT_MODES = ['caller', 'ladder', 'both'] as const;
 const tickerList = z.array(z.string().transform((t) => t.toUpperCase()));
 
 export const TradeSettingsSchema = z.object({
+  /**
+   * Whether this account may buy. Off never stops a sale. A switch rather than
+   * a rule: a settings save cannot change it (SettingsSaveSchema).
+   */
+  tradingEnabled: z.boolean().default(false),
   executionMode: z.enum(EXECUTION_MODES).default('approval'),
   /**
-   * Position sizing. Every value below is a plain percentage of buying power,
-   * so a "medium size" stock callout deploys exactly equityMediumPct of the
-   * account — nothing is multiplied by anything else. The `full` value doubles
-   * as the per-trade ceiling: an explicit dollar, share or contract count from
-   * a callout is clamped to it.
+   * What one trade may use, in % of buying power, stocks and options alike. No
+   * default on purpose: null = not set yet, and nothing is bought until it is.
    */
-  equitySmallPct: pct.default(1.25),
-  equityMediumPct: pct.default(2.5),
-  equityFullPct: pct.default(5),
-  optionsSmallPct: pct.default(0.5),
-  optionsMediumPct: pct.default(1),
-  optionsFullPct: pct.default(2),
-  /** What a lotto entry deploys; the label outranks any size word in the message. Clamped to optionsFullPct. */
-  optionsLottoPct: pct.default(0.25),
+  entryPct: pct.nullable().default(null),
   /** Skip options trades where even 1 contract exceeds this % of buying power. */
   maxSingleContractPct: pct.default(5),
-  maxTradesPerDay: z.number().int().nonnegative().default(10),
+  maxTradesPerDay: z.int32().nonnegative().default(10),
   cooldownSeconds: z.number().nonnegative().default(300),
   /** Empty = allow every ticker. */
   allowedTickers: tickerList.default([]),
   blockedTickers: tickerList.default([]),
   minConfidence: z.number().min(0).max(1).default(0.7),
   regularHoursOnly: z.boolean().default(true),
-  /** Take entries the Caller labels a lotto. Off by default: a lotto is skipped until the user opts in. */
-  allowLottoTrades: z.boolean().default(false),
+  /** Take risky callouts (isRiskyCallout). Off by default; on needs at least one of the two limits below. */
+  allowRiskyTrades: z.boolean().default(false),
+  /** The most one risky trade may cost, in % of the account's total value. With both limits set, the lower counts. */
+  riskyMaxPct: pct.nullable().default(null),
+  /** The most one risky trade may cost, in dollars. */
+  riskyMaxUsd: z.number().positive().nullable().default(null),
   /** Buy callouts that state no price, at the live price. Off by default: without a price they are skipped. */
   buyUnpricedCallouts: z.boolean().default(false),
   /** How far above the live price a buy with no stated price may go, in %. Priced buys never use it. */
   slippagePct: z.number().min(0).max(MAX_SLIPPAGE_PCT).default(5),
-  /**
-   * Following: [] = follow no one (default — a new account trades nothing until
-   * its owner picks Callers), non-empty = follow exactly those Discord author
-   * ids. null still means "follow every Caller including future ones" so rows
-   * written before this default flipped keep their meaning, but nothing in the
-   * UI produces it any more.
-   */
-  followedCallerIds: z.array(z.string()).nullable().default([]),
+  /** Following: the `callers.id` values this account copies. [] = nobody, the default. */
+  followedCallerIds: z.array(z.guid()).default([]),
   /**
    * Max Loss: flatten one open position when unrealized loss hits either
    * threshold. null / 0 = that side is off. Both off (the default) = feature off.
@@ -262,9 +260,15 @@ export const TradeSettingsSchema = z.object({
   maxDailyLossUsd: z.number().min(0).nullable().default(null),
   /**
    * caller: copy the Caller's trims. ladder: ignore those trims and sell
-   * trimLevels instead. A Caller's full close still closes what remains.
+   * trimLevels instead. both: whichever comes first. A Caller's full close
+   * still closes what remains.
    */
-  exitMode: z.enum(['caller', 'ladder']).default('caller'),
+  exitMode: z.enum(EXIT_MODES).default('caller'),
+  /**
+   * How much of what is left of a position each copied trim sells, in %. No
+   * default on purpose, like entryPct.
+   */
+  closeOrTrimPct: pct.nullable().default(null),
   /** Own-target rungs. Portions are of the original lot and should sum to 100. */
   trimLevels: z
     .array(
@@ -284,13 +288,19 @@ export const TradeSettingsSchema = z.object({
 });
 
 /**
- * A settings save. An absent field takes its default, except Following: `[]`
- * there means "copy nobody", so a save that does not mention it must leave the
- * saved list as it is.
+ * A settings save. An absent field takes its default, except the three whose
+ * default would undo a choice nothing else can restore: whom the account
+ * follows and the two amounts that have no default. Those are left as saved.
+ * The trading switch is not part of a save at all.
  */
-export const SettingsSaveSchema = TradeSettingsSchema.extend({
+export const SettingsSaveSchema = TradeSettingsSchema.omit({ tradingEnabled: true }).extend({
   followedCallerIds: TradeSettingsSchema.shape.followedCallerIds.unwrap().optional(),
+  entryPct: TradeSettingsSchema.shape.entryPct.unwrap().optional(),
+  closeOrTrimPct: TradeSettingsSchema.shape.closeOrTrimPct.unwrap().optional(),
 });
+
+/** The trading switch alone. */
+export const TradingSwitchSchema = z.strictObject({ enabled: z.boolean() });
 
 /** A save of Following alone. Required, so an empty body cannot pass for "nobody". */
 export const FollowingSaveSchema = z.strictObject({
@@ -347,7 +357,10 @@ export type RejectionCode =
   | 'parse_inconsistent'    // parse contradicts message text or market price (e.g. options language but equity parse)
   | 'ticker_blocked'        // ticker on the blocklist
   | 'ticker_not_allowed'    // ticker missing from a non-empty allowlist
-  | 'lotto_blocked'         // entry labelled a lotto and the user has lotto trades off
+  | 'entry_size_required'   // the account has no entry amount yet
+  | 'trading_off'           // the account's trading switch is off
+  | 'risky_blocked'         // a risky entry, and the account skips those
+  | 'risky_over_limit'      // not even one share or contract fits the account's risky limit
   | 'ticker_invalid'        // broker has no equity quote for the parsed ticker
   | 'no_stated_price'       // the callout states no price and the user does not buy those
   | 'no_quote'              // the callout states no price and no limit could be set from a live quote
@@ -361,7 +374,7 @@ export type RejectionCode =
   | 'cooldown_active'       // per-ticker cooldown still running
   | 'insufficient_capital'  // buying power zero or trade unviable at current balance
   | 'futures_not_enabled'   // futures callout on an account whose futures expansion cannot execute yet
-  | 'order_unknown'         // approved and handed to the broker, but no answer was saved: it may have been placed
+  | 'order_unknown'         // handed to the broker, but no answer came or it was not saved: it may have been placed
   | 'execution_error';      // broker/quote/order call failed
 
 // =============================================================================
@@ -374,19 +387,17 @@ export type RiskCheck =
       readonly allow: true;
       readonly assetType: AssetType;
       /**
-       * Percentage of available buying power to deploy (0–100), resolved
-       * straight from the size keyword's setting. The pipeline fetches buying
-       * power once and computes:
+       * Percentage of available buying power to deploy (0–100): the account's
+       * entry amount. The pipeline fetches buying power once and computes:
        *   notionalUsd = buyingPower × portfolioPct / 100
        * Entries only: an exit is sized from what the account holds.
        */
       readonly portfolioPct: number;
       readonly limitPrice: number | null;
       readonly orderType: OrderType;
-      /** Resolved caps carried through so execution honours per-request settings. */
       readonly maxSingleContractPct: number;
-      /** The options ceiling: no trade may exceed this % of buying power. */
-      readonly optionsFullPct: number;
+      /** See TradeSettingsSchema.closeOrTrimPct. */
+      readonly closeOrTrimPct: number | null;
     };
 
 // =============================================================================
@@ -423,6 +434,8 @@ export interface SubmittedOrder {
    * keeps to at the new price. Absent on trades held before it was stored.
    */
   readonly budgetUsd?: number;
+  /** A buy from a risky callout: approval holds it to the account's risky limit again. */
+  readonly isRisky?: boolean;
   /** Populated for options orders; null for equity. */
   readonly option: OptionContract | null;
   /** Robinhood order id (null until the broker accepts the request). */

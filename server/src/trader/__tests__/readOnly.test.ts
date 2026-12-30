@@ -25,7 +25,8 @@ import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import { RobinhoodTools, TOOL_NAMES } from '../robinhood/tools.js';
 import { cancelStops, restMissingStops } from '../stops.js';
 import { createFakeDb, fakeAccount, fakeAlpacaPaperAccount, fakeTokens, type FakeDb } from './fakeDb.js';
-import { makeFakeBroker, makeFakeRegistry, type FakeBroker } from './harness.js';
+import { expectReaches,
+  makeFakeBroker, makeFakeRegistry, type FakeBroker } from './harness.js';
 
 // Broker-side stops are off unless a test turns them on for itself.
 afterEach(() => {
@@ -109,14 +110,13 @@ describe.each(ADAPTERS)('read_only deployment over %s', (_name, makeAdapter) => 
     expect(adapter.callsReachingBroker()).toBe(0);
   });
 
-  it.each(['immediate', 'approval'] as const)(
-    '%s is not held here: the registry hands out the adapter\'s own broker',
-    (mode) => {
-      const adapter = makeAdapter();
+  it.each(['immediate', 'approval'] as const)('%s is not held here: a write is not refused', async (mode) => {
+    const refusal = await registryOver(makeAdapter(), mode)
+      .cancelOrder(RESTING_STOP_ID)
+      .catch((err: unknown) => err);
 
-      expect(registryOver(adapter, mode)).toBe(adapter.broker);
-    }
-  );
+    expect(refusal).not.toBeInstanceOf(BrokerWritesDisabledError);
+  });
 });
 
 // registryOver opens a direct Robinhood account: never a paper account.
@@ -231,11 +231,11 @@ describe('a registry over several adapters', () => {
     return { brokers: createMcpRegistry([adapter('robinhood'), adapter('alpaca')], mode), behind, opened };
   }
 
-  it('opens each account with the adapter its row names, once, handing it the row', () => {
+  it('opens each account with the adapter its row names, once, handing it the row', async () => {
     const { brokers, behind, opened } = setup('immediate');
 
-    expect(brokers.for(ROBINHOOD_ACCOUNT)).toMatchObject({ broker: behind.robinhood, quotesOptions: true });
-    expect(brokers.for(PAPER_ACCOUNT)).toMatchObject({ broker: behind.alpaca, quotesOptions: true });
+    await expectReaches(brokers.for(ROBINHOOD_ACCOUNT).broker, behind.robinhood);
+    await expectReaches(brokers.for(PAPER_ACCOUNT).broker, behind.alpaca);
     expect(brokers.for(PAPER_ACCOUNT)).toBe(brokers.existing(PAPER_ACCOUNT.id));
     expect(opened).toEqual([ROBINHOOD_ACCOUNT, PAPER_ACCOUNT]);
   });
@@ -257,7 +257,7 @@ describe('a registry over several adapters', () => {
     }
   });
 
-  it("paper_only refuses every write on the Robinhood account and hands the paper account its adapter's own broker", async () => {
+  it("paper_only refuses every write on the Robinhood account and passes the paper account's on", async () => {
     const { brokers, behind } = setup('paper_only');
 
     const { broker } = brokers.for(ROBINHOOD_ACCOUNT);
@@ -268,7 +268,8 @@ describe('a registry over several adapters', () => {
     expect(behind.robinhood.placeOrder).not.toHaveBeenCalled();
     expect(behind.robinhood.cancelOrder).not.toHaveBeenCalled();
 
-    expect(brokers.for(PAPER_ACCOUNT).broker).toBe(behind.alpaca);
+    await brokers.for(PAPER_ACCOUNT).broker.cancelOrder(RESTING_STOP_ID);
+    expect(behind.alpaca.cancelOrder).toHaveBeenCalledOnce();
   });
 
   it('an account whose adapter this deployment does not have is unavailable, not opened by another', () => {

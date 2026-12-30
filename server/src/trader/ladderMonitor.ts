@@ -15,6 +15,7 @@ import type { AccountRow } from './broker/types.js';
 import { BrokerUnavailableError, BrokerWritesDisabledError } from './broker/errors.js';
 import { instrumentOf } from './broker/instrument.js';
 import { markFor, type QuoteSource } from './broker/quotes.js';
+import { saveSentOrder } from './sentOrders.js';
 import { cancelStops } from './stops.js';
 
 const log = createLogger('trader:ladder');
@@ -72,28 +73,31 @@ export function startLadderMonitor(deps: LadderDeps): () => void {
 }
 
 export async function sweepLadders(deps: LadderDeps): Promise<number> {
-  let placed = 0;
   // A limit sell placed outside the session cannot fill, and a quote read
   // there is a wasted call against the shared rate limit.
-  if (!isRegularUsTradingHours(deps.now?.() ?? new Date())) return placed;
-  for (const account of await unheldAccounts(deps.db, deps.brokers, deps.executionMode)) {
-    try {
-      placed += await sweepAccount(account, deps);
-    } catch (err: unknown) {
-      if (err instanceof BrokerUnavailableError) continue;
-      log.warn('ladder sweep skipped account', {
-        accountId: account.id,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-  return placed;
+  if (!isRegularUsTradingHours(deps.now?.() ?? new Date())) return 0;
+  const accounts = await unheldAccounts(deps.db, deps.brokers, deps.executionMode);
+  // At the same time: one broker that does not answer must not make the others wait.
+  const placed = await Promise.all(
+    accounts.map((account) =>
+      sweepAccount(account, deps).catch((err: unknown) => {
+        if (!(err instanceof BrokerUnavailableError)) {
+          log.warn('ladder sweep skipped account', {
+            accountId: account.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return 0;
+      })
+    )
+  );
+  return placed.reduce((sum, count) => sum + count, 0);
 }
 
 async function sweepAccount(account: AccountRow, deps: LadderDeps): Promise<number> {
   const accountId = account.id;
   const settings = await deps.db.getSettings(accountId);
-  if (settings.exitMode !== 'ladder') return 0;
+  if (settings.exitMode === 'caller') return 0;
   const broker = deps.brokers.for(account);
   await broker.session.ensureReady();
   // An expired lot can no longer be sold or quoted: skip it.
@@ -187,7 +191,11 @@ async function sweepAccount(account: AccountRow, deps: LadderDeps): Promise<numb
           ? { ...order, status: FAILED_SELL_STATUS }
           : { ...order, orderId: result.orderId, status: result.status ?? 'submitted' },
       };
-      await deps.db.recordDecision(accountId, decision);
+      await saveSentOrder(() => deps.db.recordDecision(accountId, decision), {
+        accountId,
+        messageId,
+        orderId: decision.order?.orderId,
+      });
       deps.events.emitDecision(accountId, decision);
       if (failed) throw result;
       placed += 1;

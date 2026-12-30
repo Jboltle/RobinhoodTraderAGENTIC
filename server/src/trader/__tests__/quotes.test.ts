@@ -8,10 +8,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BrokerUnavailableError } from '../broker/errors.js';
 import { createQuoteSource, MARK_CACHE_MS, type QuoteSessionState } from '../broker/quotes.js';
 import { createMcpRegistry } from '../broker/registry.js';
-import type { Instrument } from '../broker/types.js';
+import type { Broker, Instrument } from '../broker/types.js';
 import { READY_TIMEOUT_MS, type RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import { createFakeDb, fakeTokens } from './fakeDb.js';
-import { makeFakeBroker, makeFakeRegistry, markReads, type FakeBroker } from './harness.js';
+import { expectReaches, makeFakeBroker, makeFakeRegistry, markReads, type FakeBroker } from './harness.js';
 
 const START = new Date('2026-10-20T14:30:00.000Z');
 const SPY_CALL: Instrument = {
@@ -127,11 +127,11 @@ describe('quote source: which session is asked', () => {
     const state: QuoteSessionState = { preferredAccountId: null };
     const { quotes } = setup({ u1: dead, u2: live }, state);
 
-    expect(await quotes.broker()).toBe(live.broker);
+    await expectReaches(await quotes.broker(), live.broker);
     expect(state.preferredAccountId).toBe('u2');
 
     // The remembered session is tried first: the dead one is not asked again.
-    expect(await quotes.broker()).toBe(live.broker);
+    await expectReaches(await quotes.broker(), live.broker);
     expect(dead.session.ensureReady).toHaveBeenCalledOnce();
   });
 
@@ -150,7 +150,7 @@ describe('quote source: which session is asked', () => {
       return accountId === 'u2' ? exploding : live;
     });
 
-    expect(await createQuoteSource({ db, brokers }).broker()).toBe(live.broker);
+    await expectReaches(await createQuoteSource({ db, brokers }).broker(), live.broker);
     expect(exploding.session.ensureReady).toHaveBeenCalledOnce();
   });
 
@@ -171,9 +171,9 @@ describe('quote source: which session is asked', () => {
     const state: QuoteSessionState = { preferredAccountId: null };
     const { quotes } = setup({ u1: failed, u2: next }, state);
     const first = await quotes.broker();
-    expect(first).toBe(failed.broker);
+    await expectReaches(first, failed.broker);
 
-    expect(await quotes.broker(first!)).toBe(next.broker);
+    await expectReaches(await quotes.broker(first!), next.broker);
     expect(state.preferredAccountId).toBe('u2');
     expect(failed.session.ensureReady).toHaveBeenCalledOnce();
 
@@ -191,7 +191,7 @@ describe('quote source: which session is asked', () => {
     /** Runs the pick to the end on the fake clock: what it found and how long it waited. */
     async function timedPick(
       sessions: Record<string, Session>
-    ): Promise<{ picked: unknown; waitedMs: number }> {
+    ): Promise<{ picked: Broker | null; waitedMs: number }> {
       vi.useFakeTimers();
       const startedAt = Date.now();
       const pick = setup(sessions)
@@ -217,7 +217,8 @@ describe('quote source: which session is asked', () => {
 
       const outcome = await timedPick({ u1: stalled[0], u2: stalled[1], u3: live });
 
-      expect(outcome).toEqual({ picked: live.broker, waitedMs: READY_TIMEOUT_MS });
+      expect(outcome.waitedMs).toBe(READY_TIMEOUT_MS);
+      await expectReaches(outcome.picked, live.broker);
       expect(stalled[0].session.ensureReady).toHaveBeenCalledWith(READY_TIMEOUT_MS);
       expect(stalled[1].session.ensureReady).toHaveBeenCalledWith(0);
     });
@@ -227,7 +228,8 @@ describe('quote source: which session is asked', () => {
 
       const outcome = await timedPick({ u1: live, u2: stalledSession() });
 
-      expect(outcome).toEqual({ picked: live.broker, waitedMs: 0 });
+      expect(outcome.waitedMs).toBe(0);
+      await expectReaches(outcome.picked, live.broker);
     });
   });
 

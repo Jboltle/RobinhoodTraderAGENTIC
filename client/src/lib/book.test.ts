@@ -53,7 +53,7 @@ test('filterByCaller honours following, everyone and one Caller', () => {
   const rows = [position({ authorId: 'harvey' }), position({ authorId: 'swift' })]
   expect(filterByCaller(rows, 'all', ['harvey'])).toHaveLength(2)
   expect(filterByCaller(rows, 'following', ['harvey']).map((p) => p.authorId)).toEqual(['harvey'])
-  expect(filterByCaller(rows, 'following', null)).toHaveLength(2)
+  expect(filterByCaller(rows, 'following', [])).toEqual([])
   expect(filterByCaller(rows, { authorId: 'swift' }, []).map((p) => p.authorId)).toEqual(['swift'])
 })
 

@@ -2,6 +2,7 @@ import { expect, test } from 'vitest'
 
 import type { CalloutItem, Decision, DecisionKind, SubmittedOrder } from '../../lib/api'
 import {
+  REASON_LABELS,
   activityState,
   buildActivity,
   categorize,
@@ -109,7 +110,7 @@ test('search covers what the row and the drawer show', () => {
     reason: 'three trades already',
     order: order('new'),
   })
-  const roster = new Map([['demon', { authorId: 'demon', displayName: 'Renamed', avatarUrl: null, lastSeenAt: '' }]])
+  const roster = new Map([['demon', { id: 'caller-demon', authorId: 'demon', displayName: 'Renamed', avatarUrl: null, lastSeenAt: '' }]])
   const [item] = buildActivity([callout()], new Map([['m1', skipped]]), roster)
   for (const hit of ['', ' demon ', 'renamed', 'spy $600', '@ 2.40', 'THREE', 'trade cap', 'skipped']) {
     expect(matchesSearch(item!, hit), hit).toBe(true)
@@ -121,4 +122,16 @@ test('a trade not placed is never blamed on the user', () => {
   const sold = decision({ kind: 'rejected', reason: 'the contracts were already closed' })
   const [item] = buildActivity([callout()], new Map([['m1', sold]]), new Map())
   expect(activityState(item!).text).toBe('not placed')
+})
+
+test.each([
+  ['entry_size_required', 'No entry amount'],
+  ['trading_off', 'Trading off'],
+  ['risky_blocked', 'Risky'],
+  ['risky_over_limit', 'Over your risky limit'],
+] as const)('a callout skipped as %s reads "%s"', (code, label) => {
+  const skipped = decision({ kind: 'risk_rejected', code, reason: 'why, in full' })
+  const [item] = buildActivity([callout()], new Map([['m1', skipped]]), new Map())
+  expect(REASON_LABELS[code]).toBe(label)
+  expect(matchesSearch(item!, label)).toBe(true)
 })

@@ -125,7 +125,7 @@ test('a sign-in that may add Alpaca paper chooses first, and nothing starts unti
   const robinhoodChoice = await utils.findByRole('button', { name: /^Robinhood/ })
   const alpacaChoice = utils.getByRole('button', { name: /^Alpaca paper/ })
   expect(utils.getByRole('group', { name: 'What to connect' }).contains(alpacaChoice)).toBe(true)
-  expect(alpacaChoice.textContent).toContain('A new account starts in approval mode')
+  expect(alpacaChoice.textContent).toContain('A new account copies nothing from your other accounts')
   expect(utils.dialog().getAttribute('aria-label')).toBe('Connect an account')
   // Keyboard: focus lands on the first choice, and both are plain buttons.
   expect(document.activeElement).toBe(robinhoodChoice)

@@ -13,8 +13,11 @@
  * The connection authenticates as the database owner and is not subject to
  * RLS, so RLS is not what scopes these queries. This module is.
  *
- * Schema is owned by supabase/migrations/ and mirrored for the type system in
- * ./db/schema.ts — reconcile all three when it changes. Notable shape:
+ * Schema is owned by sql/greenfield/ and mirrored for the type system in
+ * ./db/schema.ts — reconcile both when it changes. The Discord tables
+ * (messages, recaps, tracked_callouts, recap_insights) are only in
+ * supabase/migrations/; where they are missing they read as empty. Notable
+ * shape:
  *   users               who can sign in: id, email and the account the
  *                       dashboard shows (selected_account_id)
  *   accounts            one row per brokerage account, fk -> users: how it is
@@ -35,19 +38,11 @@
  *   allowed_emails      invite list: an email here gets its users row when its
  *                       password is first set
  */
-import { DrizzleQueryError, and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, or, sql, type SQL } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 
-import {
-  CALLER_ROSTER_PROBE_SQL,
-  callerFromProfile,
-  profileListSql,
-  profileSource as chooseProfileSource,
-  type CallerRosterProbeRow,
-  type ProfileListRow,
-  type ProfileSource,
-} from '../relaydesk/callerRoster.js';
+import { CALLER_ROSTER_PROBE_SQL, profileSource, type CallerRosterProbeRow } from '../relaydesk/callerRoster.js';
 import { config } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
 import { connectPostgres } from '../shared/postgres.js';
@@ -76,9 +71,11 @@ import {
   accounts,
   allowedEmails,
   callers,
+  exitLots,
   messages,
   recapInsights,
   recaps,
+  renamedCallers,
   sessions,
   trackedCallouts,
   trades,
@@ -86,12 +83,14 @@ import {
   users,
 } from './db/schema.js';
 import { realizedOptionPnl } from './dailyLoss.js';
+import { brokenConstraint, guardDatabase, isMissingTable, isSaleRefusal } from './db/errors.js';
 import { applyStartupSchema } from './db/startupSchema.js';
-import { openOptionLots, type LotRow, type OpenOptionLot } from './lots.js';
-import { parseAlpacaCredentials, serializeAlpacaCredentials } from './alpaca/credentials.js';
+import { openOptionLots, type LotRow, type OpenLotsOptions, type OpenOptionLot } from './lots.js';
+import { parseAlpacaCredentials, serializeAlpacaCredentials, type AlpacaStoredCredentials } from './alpaca/credentials.js';
 import { decryptTokens, encryptTokens } from './robinhood/tokenCrypto.js';
 import type { RecapParse, RecapParseStatus } from './recaps/parser.js';
 import type { PersistedState } from './robinhood/types.js';
+import { SETTINGS_RULES, SettingsRuleError } from './settingsRules.js';
 
 const log = createLogger('trader:db');
 
@@ -157,13 +156,19 @@ export interface CalloutCard {
   readonly parse: Callout;
 }
 
-/** A row in the shared `callers` table: one Caller (Discord author) in the roster. */
+/** A row in the shared `callers` table: one Caller in the roster. */
 export interface Caller {
-  readonly authorId: string;
+  /** What followedCallerIds holds. */
+  readonly id: string;
+  /** Their Discord id; null for a Caller known only from RelayDesk. */
+  readonly authorId: string | null;
   readonly displayName: string;
   readonly avatarUrl: string | null;
   readonly lastSeenAt: string;
 }
+
+/** A Caller as one of their Discord messages shows them. */
+export type SeenCaller = Omit<Caller, 'id' | 'authorId'> & { readonly authorId: string };
 
 /** A row in the shared `recaps` table: raw daily-recap post plus the cached parse. */
 export interface StoredRecap {
@@ -204,6 +209,8 @@ export interface ApprovalOutcome {
   readonly order: Decision['order'];
   readonly approvedAt: string;
 }
+
+const SENT_BUT_NOT_SAVED = 'This sale was sent, but its details were not saved. Check it in your broker account.';
 
 /** What a claimed trade says until the broker's answer is saved. */
 export const unknownOrder = (order: SubmittedOrder, approvedAt: string): ApprovalOutcome => ({
@@ -246,8 +253,7 @@ export interface AccountListing {
   /** Has a connection of record (CONNECTED): the test listConnectedAccounts fans out by. */
   readonly connected: boolean;
   readonly executionMode: ExecutionMode;
-  /** Null = follows every Caller. */
-  readonly followedCallerIds: readonly string[] | null;
+  readonly followedCallerIds: readonly string[];
 }
 
 /**
@@ -277,10 +283,16 @@ export interface TraderDb {
   // ---- Per-account: accountId always first -----------------------------------
 
   getSettings(accountId: string): Promise<ResolvedTradeSettings>;
-  /** Without `followedCallerIds` the saved list is kept; any other absent field takes its default. */
+  /**
+   * SettingsSaveSchema says which absent fields are kept as saved; any other
+   * takes its default. Never changes the trading switch. Rejects with
+   * SettingsRuleError when the result would break a rule (settingsRules.ts).
+   */
   saveSettings(accountId: string, settings: TradeSettings): Promise<ResolvedTradeSettings>;
   /** Write whom the account follows and nothing else. */
-  saveFollowing(accountId: string, followedCallerIds: string[] | null): Promise<ResolvedTradeSettings>;
+  saveFollowing(accountId: string, followedCallerIds: string[]): Promise<ResolvedTradeSettings>;
+  /** Turn the account's buying on or off and nothing else. Rejects with SettingsRuleError like saveSettings. */
+  setTradingEnabled(accountId: string, enabled: boolean): Promise<ResolvedTradeSettings>;
 
   listDecisions(accountId: string, limit: number): Promise<Decision[]>;
   /**
@@ -290,9 +302,14 @@ export interface TraderDb {
    */
   listDecisionsToShow(accountId: string, limit: number): Promise<Decision[]>;
   /** Filled option buys this account still holds, minus the sells that name them. */
-  listOpenOptionLots(accountId: string): Promise<OpenOptionLot[]>;
+  listOpenOptionLots(accountId: string, options?: OpenLotsOptions): Promise<OpenOptionLot[]>;
   /** Realized option P&L on sells filled since `since`, from the lot ledger. Negative is a loss. */
   realizedOptionPnlSince(accountId: string, since: Date): Promise<number>;
+  /**
+   * Save a decision once, a sale together with the purchases it sells from.
+   * Rejects when those purchases do not account for a sale, except one the
+   * broker already has: that is a fact, and is saved anyway.
+   */
   recordDecision(accountId: string, decision: Decision): Promise<void>;
   /**
    * Move a pending-approval row to its post-approval state, in place.
@@ -339,11 +356,7 @@ export interface TraderDb {
   saveBrokerTokens(accountId: string, state: PersistedState): Promise<void>;
   /** Disconnect: the stored credentials go, the account, its settings and its trades stay. */
   deleteBrokerTokens(accountId: string): Promise<void>;
-  getAlpacaCredentials(accountId: string): Promise<import('./alpaca/credentials.js').AlpacaStoredCredentials | null>;
-  saveAlpacaCredentials(
-    accountId: string,
-    creds: import('./alpaca/credentials.js').AlpacaStoredCredentials
-  ): Promise<void>;
+  getAlpacaCredentials(accountId: string): Promise<AlpacaStoredCredentials | null>;
 
   // ---- Shared data: not account-scoped ---------------------------------------
 
@@ -399,8 +412,8 @@ export interface TraderDb {
   /** The stored callout for one message, with its author; null unless it was judged a callout. */
   getMessageParse(messageId: string): Promise<CalloutCard | null>;
 
-  /** Insert a Caller or refresh their display name/avatar/last-seen. */
-  upsertCaller(caller: Caller): Promise<void>;
+  /** Insert a Caller or refresh their display name/avatar/last-seen. Resolves their Caller id. */
+  upsertCaller(caller: SeenCaller): Promise<string>;
   listCallers(): Promise<Caller[]>;
 
   saveRecap(recap: StoredRecap): Promise<void>;
@@ -453,21 +466,23 @@ export interface TraderDb {
    */
   selectAccount(userId: string, accountId: string): Promise<boolean>;
   /**
-   * Attach the deployment's Alpaca paper account to this user, copying settings
-   * from `settingsFromAccountId`. Idempotent on the same external account id.
+   * Attach an Alpaca paper account to this user, in one write with its own
+   * `keys` where it has them. A new account starts from the default settings:
+   * nothing is copied from another account, so it buys nothing until its owner
+   * has set it up. Idempotent on the same external account id: settings already
+   * saved on it stay.
    */
   ensureAlpacaPaperAccount(
     userId: string,
-    settingsFromAccountId: string,
-    ids: { readonly externalAccountId: string; readonly accountNumber: string }
+    ids: { readonly externalAccountId: string; readonly accountNumber: string },
+    keys?: AlpacaStoredCredentials
   ): Promise<AccountRow>;
   /**
-   * Attach a futures expansion account (Alpaca paper or live keys), copying
-   * settings from `settingsFromAccountId`. Idempotent on the logical external id.
+   * Attach a futures expansion account (Alpaca paper or live keys), from the
+   * default settings like the one above. Idempotent on the logical external id.
    */
   ensureFuturesTradingAccount(
     userId: string,
-    settingsFromAccountId: string,
     ids: { readonly externalAccountId: string; readonly accountNumber: string; readonly isPaper: boolean }
   ): Promise<AccountRow>;
   /**
@@ -490,20 +505,6 @@ const MESSAGES_CHANNEL = 'messages_captured';
 /** How long the startup probe gets to come back before notifications are written off. */
 const LISTEN_PROBE_TIMEOUT_MS = 5000;
 
-/**
- * What the database said went wrong. A failed query's own message repeats the
- * values it was given, a password hash among them, so it is never shown.
- */
-export function databaseErrorReason(err: unknown): string {
-  const reason = err instanceof DrizzleQueryError ? err.cause : err;
-  return reason instanceof Error ? reason.message : 'the query failed';
-}
-
-/** For a query that carries credentials: its error reaches logs, trades and the browser. */
-function refuseWithoutValues(err: unknown): never {
-  throw new Error(databaseErrorReason(err));
-}
-
 /** Apply the additive schema changes in db/startupSchema.ts, on a short-lived connection. */
 export async function ensureTraderSchema(): Promise<void> {
   const client = connectPostgres({ max: 1 });
@@ -523,7 +524,7 @@ export function createTraderDb(): TraderDb {
   // network, which WireGuard already encrypts. (The Bun-era leak that first
   // forced this is in docs/reports/2026-10-20-bun-tls-upgrade-leak.md.)
   const client = connectPostgres();
-  return new DrizzleTraderDb(drizzle(client), client);
+  return guardDatabase<TraderDb>(new DrizzleTraderDb(drizzle(client), client), { once: ['listenForMessages'] });
 }
 
 // =============================================================================
@@ -531,9 +532,6 @@ export function createTraderDb(): TraderDb {
 // =============================================================================
 
 class DrizzleTraderDb implements TraderDb {
-  /** Discord roster, or the RelayDesk profiles table. Resolved once per process. */
-  private profileTable: ProfileSource | undefined;
-
   constructor(
     private readonly db: PostgresJsDatabase,
     private readonly client: postgres.Sql
@@ -556,8 +554,12 @@ class DrizzleTraderDb implements TraderDb {
     return this.updateSettings(accountId, SettingsSaveSchema.parse(settings));
   }
 
-  async saveFollowing(accountId: string, followedCallerIds: string[] | null): Promise<ResolvedTradeSettings> {
+  async saveFollowing(accountId: string, followedCallerIds: string[]): Promise<ResolvedTradeSettings> {
     return this.updateSettings(accountId, { followedCallerIds });
+  }
+
+  async setTradingEnabled(accountId: string, enabled: boolean): Promise<ResolvedTradeSettings> {
+    return this.updateSettings(accountId, { tradingEnabled: enabled });
   }
 
   private async updateSettings(
@@ -568,12 +570,17 @@ class DrizzleTraderDb implements TraderDb {
       .update(accounts)
       .set(values)
       .where(eq(accounts.id, accountId))
-      .returning(accountColumns);
+      .returning(accountColumns)
+      .catch((err: unknown) => {
+        const constraint = brokenConstraint(err);
+        const rule = SETTINGS_RULES.find((candidate) => candidate.constraint === constraint);
+        throw rule ? new SettingsRuleError(rule.message) : err;
+      });
     return row ? toSettings(row) : defaultSettings();
   }
 
-  async listOpenOptionLots(accountId: string): Promise<ReturnType<typeof openOptionLots>> {
-    return openOptionLots(await this.lotRows(accountId));
+  async listOpenOptionLots(accountId: string, options?: OpenLotsOptions): Promise<OpenOptionLot[]> {
+    return openOptionLots(await this.lotRows(accountId), options);
   }
 
   async realizedOptionPnlSince(accountId: string, since: Date): Promise<number> {
@@ -581,18 +588,25 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   private async lotRows(accountId: string): Promise<LotRow[]> {
-    const rows = await this.db
-      .select({
-        id: trades.id,
-        messageId: trades.messageId,
-        action: trades.action,
-        authorId: messages.authorId,
-        at: trades.timestamp,
-        order: trades.orderPayload,
-      })
-      .from(trades)
-      .leftJoin(messages, eq(messages.id, trades.messageId))
-      .where(eq(trades.accountId, accountId));
+    const trade = {
+      id: trades.id,
+      messageId: trades.messageId,
+      action: trades.action,
+      at: trades.timestamp,
+      order: trades.orderPayload,
+    };
+    const ofAccount = eq(trades.accountId, accountId);
+    const rows = await whereTableExists(
+      this.db
+        .select({ ...trade, authorId: messages.authorId })
+        .from(trades)
+        .leftJoin(messages, eq(messages.id, trades.messageId))
+        .where(ofAccount),
+      // Failing here instead would leave Max Loss without a ledger, and it then
+      // skips every option (maxLoss.ts scanAccount).
+      async () =>
+        (await this.db.select(trade).from(trades).where(ofAccount)).map((row) => ({ ...row, authorId: null }))
+    );
     return rows.map((row) => ({
       id: row.id,
       messageId: row.messageId,
@@ -634,21 +648,53 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async recordDecision(accountId: string, decision: Decision): Promise<void> {
-    // Backstop for the poller claim: one decision per account per message
-    // (trades_account_message_uidx) — a second write for the same pair is
-    // dropped. user_id is the account's owner, read in the same statement.
-    await this.db.insert(trades).values({
-      userId: sql`(select ${accounts.userId} from ${accounts} where ${accounts.id} = ${accountId})`,
-      accountId,
-      messageId: decision.messageId,
-      kind: decision.kind,
-      code: decision.code,
-      reason: decision.reason,
-      ticker: decision.ticker,
-      action: decision.action,
-      orderPayload: decision.order,
-      timestamp: new Date(decision.at),
-    }).onConflictDoNothing({ target: [trades.accountId, trades.messageId] });
+    try {
+      await this.insertDecision(accountId, decision);
+    } catch (err) {
+      if (!decision.order?.orderId || !isSaleRefusal(err)) throw err;
+      log.warn('saving a sent sale that its purchases do not account for', { accountId, messageId: decision.messageId });
+      await this.recordRefusedSale(accountId, decision, decision.order.orderId);
+    }
+  }
+
+  /**
+   * Backstop for the poller claim: one decision per account per message
+   * (trades_account_system_key). A second write for the same pair is dropped.
+   */
+  private async insertDecision(accountId: string, decision: Decision): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const [saved] = await tx
+        .insert(trades)
+        .values(tradeValues(accountId, decision))
+        .onConflictDoNothing(ONE_PER_MESSAGE)
+        .returning({ id: trades.id });
+      if (saved) await linkPurchases(tx, saved.id, decision.order);
+    });
+  }
+
+  /**
+   * The database checks a sale when it is saved as sent, not when a sale of
+   * unknown outcome turns out to have been sent. So this one takes both steps.
+   * Run again after a dropped connection, it finishes the second.
+   */
+  private async recordRefusedSale(accountId: string, sale: Decision, orderId: string): Promise<void> {
+    await this.insertDecision(accountId, {
+      ...sale,
+      kind: 'execution_failed',
+      code: 'order_unknown',
+      reason: SENT_BUT_NOT_SAVED,
+    });
+    await this.db
+      .update(trades)
+      .set({ kind: sale.kind, code: sale.code, reason: sale.reason })
+      .where(
+        and(
+          eq(trades.accountId, accountId),
+          eq(trades.messageId, sale.messageId),
+          eq(trades.code, 'order_unknown'),
+          sql`${trades.orderPayload} ->> 'orderId' = ${orderId}`
+        )
+      );
   }
 
   async resolvePendingApproval(
@@ -656,7 +702,7 @@ class DrizzleTraderDb implements TraderDb {
     messageId: string,
     outcome: ApprovalOutcome
   ): Promise<boolean> {
-    return this.moveApproval(accountId, messageId, eq(trades.kind, 'pending_approval'), outcome);
+    return (await moveApproval(this.db, accountId, messageId, eq(trades.kind, 'pending_approval'), outcome)) !== null;
   }
 
   async claimPendingApproval(
@@ -665,37 +711,19 @@ class DrizzleTraderDb implements TraderDb {
     order: SubmittedOrder,
     approvedAt: string
   ): Promise<boolean> {
-    return this.resolvePendingApproval(accountId, messageId, unknownOrder(order, approvedAt));
+    const claim = unknownOrder(order, approvedAt);
+    return this.db.transaction(async (tx) => {
+      const tradeId = await moveApproval(tx, accountId, messageId, eq(trades.kind, 'pending_approval'), claim);
+      if (tradeId === null) return false;
+      // Approving can cut the sale, and its purchases with it.
+      await tx.delete(exitLots).where(eq(exitLots.exitTradeId, tradeId));
+      await linkPurchases(tx, tradeId, order);
+      return true;
+    });
   }
 
   async settleClaimedApproval(accountId: string, messageId: string, outcome: ApprovalOutcome): Promise<void> {
-    await this.moveApproval(accountId, messageId, eq(trades.code, 'order_unknown'), outcome);
-  }
-
-  private async moveApproval(
-    accountId: string,
-    messageId: string,
-    from: SQL,
-    outcome: ApprovalOutcome
-  ): Promise<boolean> {
-    const updated = await this.db
-      .update(trades)
-      .set({
-        kind: outcome.kind,
-        code: outcome.code,
-        reason: outcome.reason,
-        orderPayload: outcome.order,
-        approvedAt: new Date(outcome.approvedAt),
-      })
-      .where(
-        and(
-          eq(trades.accountId, accountId),
-          eq(trades.messageId, messageId),
-          from
-        )
-      )
-      .returning({ messageId: trades.messageId });
-    return updated.length > 0;
+    await moveApproval(this.db, accountId, messageId, eq(trades.code, 'order_unknown'), outcome);
   }
 
   async updateOrder(accountId: string, messageId: string, order: SubmittedOrder): Promise<void> {
@@ -743,7 +771,7 @@ class DrizzleTraderDb implements TraderDb {
     // Same rows, filter and order as listCallouts, hashing every column the
     // feed shows (content and embeds change on Discord embed unfurls without
     // edited_at moving), plus the account's trades rows for those messages.
-    const [row] = await this.db.execute<{ version: string }>(sql`
+    const feed: PromiseLike<{ version: string }[]> = this.db.execute<{ version: string }>(sql`
       with feed as (
         select id, channel_id, channel_name, author_id, author_name, content, embeds,
                sent_at, disposition, parse
@@ -757,9 +785,10 @@ class DrizzleTraderDb implements TraderDb {
         (select string_agg(md5(feed::text), ',' order by sent_at desc, id) from feed),
         (select string_agg(md5(t::text), ',' order by t.timestamp, t.id)
            from trades t
-          where t.account_id = ${accountId} and t.message_id in (select id from feed))
+          where t.account_id = ${accountId} and t.system_key in (select id from feed))
       )) as version
     `);
+    const [row] = await whereTableExists(feed, () => [{ version: EMPTY_FEED_VERSION }]);
     return row!.version;
   }
 
@@ -806,18 +835,15 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async saveBrokerTokens(accountId: string, state: PersistedState): Promise<void> {
-    const blob = encryptTokens(JSON.stringify(state), config.rhTokensVaultKey);
     const saved = await this.db
       .update(accounts)
       .set({
-        credentials: blob.toString('base64'),
-        credentialsKeyVersion: CREDENTIALS_KEY_VERSION,
+        ...sealed(JSON.stringify(state)),
         disconnectedAt: null,
         needsReconnect: false,
       })
       .where(eq(accounts.id, accountId))
-      .returning({ id: accounts.id })
-      .catch(refuseWithoutValues);
+      .returning({ id: accounts.id });
     // A refreshed token that reaches no row is lost, and Robinhood has already
     // retired the one before it: fail loudly instead.
     if (saved.length === 0) throw new Error(`no account ${accountId} to store broker credentials on`);
@@ -830,7 +856,7 @@ class DrizzleTraderDb implements TraderDb {
       .where(eq(accounts.id, accountId));
   }
 
-  async getAlpacaCredentials(accountId: string): Promise<import('./alpaca/credentials.js').AlpacaStoredCredentials | null> {
+  async getAlpacaCredentials(accountId: string): Promise<AlpacaStoredCredentials | null> {
     const [row] = await this.db
       .select({ credentials: accounts.credentials, adapter: accounts.adapter })
       .from(accounts)
@@ -843,25 +869,6 @@ class DrizzleTraderDb implements TraderDb {
     } catch {
       return null;
     }
-  }
-
-  async saveAlpacaCredentials(
-    accountId: string,
-    creds: import('./alpaca/credentials.js').AlpacaStoredCredentials
-  ): Promise<void> {
-    const blob = encryptTokens(serializeAlpacaCredentials(creds), config.rhTokensVaultKey);
-    const saved = await this.db
-      .update(accounts)
-      .set({
-        credentials: blob.toString('base64'),
-        credentialsKeyVersion: CREDENTIALS_KEY_VERSION,
-        disconnectedAt: null,
-        needsReconnect: false,
-      })
-      .where(eq(accounts.id, accountId))
-      .returning({ id: accounts.id })
-      .catch(refuseWithoutValues);
-    if (saved.length === 0) throw new Error(`no account ${accountId} to store Alpaca credentials on`);
   }
 
   async markNeedsReconnect(accountId: string): Promise<void> {
@@ -889,22 +896,19 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async listUnprocessedMessages(limit: number): Promise<PendingMessage[]> {
-    const rows = await this.db
-      .select()
-      .from(messages)
-      .where(isNull(messages.processedAt))
-      .orderBy(asc(messages.sentAt))
-      .limit(limit);
+    const rows = await whereTableExists(
+      this.db.select().from(messages).where(isNull(messages.processedAt)).orderBy(asc(messages.sentAt)).limit(limit),
+      () => []
+    );
     return rows.map(toPendingMessage);
   }
 
   async latestIngestAt(): Promise<Date | null> {
     // Ordered by sent_at because it is indexed and captured_at is not.
-    const [row] = await this.db
-      .select({ capturedAt: messages.capturedAt })
-      .from(messages)
-      .orderBy(desc(messages.sentAt))
-      .limit(1);
+    const [row] = await whereTableExists(
+      this.db.select({ capturedAt: messages.capturedAt }).from(messages).orderBy(desc(messages.sentAt)).limit(1),
+      () => []
+    );
     return row?.capturedAt ?? null;
   }
 
@@ -974,23 +978,26 @@ class DrizzleTraderDb implements TraderDb {
 
   async listCallouts(limit: number): Promise<StoredCallout[]> {
     // Egress: only what the feed shows — never raw, the full Discord payload.
-    const rows = await this.db
-      .select({
-        id: messages.id,
-        channelId: messages.channelId,
-        channelName: messages.channelName,
-        authorId: messages.authorId,
-        authorName: messages.authorName,
-        content: messages.content,
-        embeds: messages.embeds,
-        sentAt: messages.sentAt,
-        disposition: messages.disposition,
-        parse: messages.parse,
-      })
-      .from(messages)
-      .where(and(isNotNull(messages.disposition), ne(messages.disposition, 'recap')))
-      .orderBy(desc(messages.sentAt))
-      .limit(limit);
+    const rows = await whereTableExists(
+      this.db
+        .select({
+          id: messages.id,
+          channelId: messages.channelId,
+          channelName: messages.channelName,
+          authorId: messages.authorId,
+          authorName: messages.authorName,
+          content: messages.content,
+          embeds: messages.embeds,
+          sentAt: messages.sentAt,
+          disposition: messages.disposition,
+          parse: messages.parse,
+        })
+        .from(messages)
+        .where(and(isNotNull(messages.disposition), ne(messages.disposition, 'recap')))
+        .orderBy(desc(messages.sentAt))
+        .limit(limit),
+      () => []
+    );
     return rows.map(toStoredCallout);
   }
 
@@ -1046,47 +1053,44 @@ class DrizzleTraderDb implements TraderDb {
     return row?.parse ? { authorId: row.authorId, parse: row.parse } : null;
   }
 
-  async upsertCaller(caller: Caller): Promise<void> {
-    await this.db
-      .insert(callers)
-      .values({
-        authorId: caller.authorId,
-        displayName: caller.displayName,
-        avatarUrl: caller.avatarUrl,
-        lastSeenAt: new Date(caller.lastSeenAt),
-      })
+  /**
+   * The table with a uuid per Caller. Looked up rather than assumed: on one
+   * deployment it was renamed by hand and `callers` holds something else there.
+   */
+  private async callerRoster(): Promise<typeof callers> {
+    const [row] = await this.client.unsafe<CallerRosterProbeRow[]>(CALLER_ROSTER_PROBE_SQL);
+    return profileSource(row) === 'relaydesk_callers' ? renamedCallers : callers;
+  }
+
+  async upsertCaller(caller: SeenCaller): Promise<string> {
+    const roster = await this.callerRoster();
+    const seen = { displayName: caller.displayName, lastSeenAt: new Date(caller.lastSeenAt) };
+    const [row] = await this.db
+      .insert(roster)
+      .values({ discordAuthorId: caller.authorId, avatarUrl: caller.avatarUrl, ...seen })
       .onConflictDoUpdate({
-        target: callers.authorId,
+        target: roster.discordAuthorId,
         set: {
-          displayName: caller.displayName,
-          lastSeenAt: new Date(caller.lastSeenAt),
+          ...seen,
           // Null avatar (old-bot envelopes) must not clobber a stored one:
           // omitting the column leaves the existing value untouched on conflict.
           ...(caller.avatarUrl !== null && { avatarUrl: caller.avatarUrl }),
         },
-      });
+      })
+      .returning({ id: roster.id });
+    return row!.id;
   }
 
   async listCallers(): Promise<Caller[]> {
-    const source = await this.profileSource();
-    if (source !== 'discord') {
-      const rows = await this.client.unsafe<ProfileListRow[]>(profileListSql(source));
-      return rows.map(callerFromProfile);
-    }
-    const rows = await this.db.select().from(callers).orderBy(asc(callers.displayName));
+    const roster = await this.callerRoster();
+    const rows = await this.db.select().from(roster).orderBy(asc(roster.displayName));
     return rows.map((row) => ({
-      authorId: row.authorId,
+      id: row.id,
+      authorId: row.discordAuthorId,
       displayName: row.displayName,
       avatarUrl: row.avatarUrl,
       lastSeenAt: row.lastSeenAt.toISOString(),
     }));
-  }
-
-  private async profileSource(): Promise<ProfileSource> {
-    if (this.profileTable) return this.profileTable;
-    const rows = await this.client.unsafe<CallerRosterProbeRow[]>(CALLER_ROSTER_PROBE_SQL);
-    this.profileTable = chooseProfileSource(rows[0]);
-    return this.profileTable;
   }
 
   async saveRecap(recap: StoredRecap): Promise<void> {
@@ -1123,34 +1127,46 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async listRecapsSince(sinceDate: string): Promise<StoredRecap[]> {
-    const rows = await this.db
-      .select()
-      .from(recaps)
-      .where(gte(recaps.recapDate, sinceDate))
-      .orderBy(asc(recaps.recapDate));
+    const rows = await whereTableExists(
+      this.db
+        .select()
+        .from(recaps)
+        .where(gte(recaps.recapDate, sinceDate))
+        .orderBy(asc(recaps.recapDate)),
+      () => []
+    );
     return rows.map(toStoredRecap);
   }
 
   async latestRecapPostedAt(): Promise<string | null> {
-    const [row] = await this.db
-      .select({ postedAt: recaps.postedAt })
-      .from(recaps)
-      .orderBy(desc(recaps.postedAt))
-      .limit(1);
+    const [row] = await whereTableExists(
+      this.db
+        .select({ postedAt: recaps.postedAt })
+        .from(recaps)
+        .orderBy(desc(recaps.postedAt))
+        .limit(1),
+      () => []
+    );
     return row ? row.postedAt.toISOString() : null;
   }
 
   async listRecapsWithStaleParse(version: number): Promise<StoredRecap[]> {
-    const rows = await this.db.select().from(recaps).where(lt(recaps.parserVersion, version));
+    const rows = await whereTableExists(
+      this.db.select().from(recaps).where(lt(recaps.parserVersion, version)),
+      () => []
+    );
     return rows.map(toStoredRecap);
   }
 
   async getRecapInsight(windowDays: number): Promise<StoredRecapInsight | null> {
-    const [row] = await this.db
-      .select()
-      .from(recapInsights)
-      .where(eq(recapInsights.windowDays, windowDays))
-      .limit(1);
+    const [row] = await whereTableExists(
+      this.db
+        .select()
+        .from(recapInsights)
+        .where(eq(recapInsights.windowDays, windowDays))
+        .limit(1),
+      () => []
+    );
     if (!row) return null;
     return {
       windowDays: row.windowDays,
@@ -1184,11 +1200,14 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async listTrackedOpen(): Promise<TrackedPosition[]> {
-    const rows = await this.db
-      .select()
-      .from(trackedCallouts)
-      .where(isNull(trackedCallouts.closedAt))
-      .orderBy(asc(trackedCallouts.openedAt));
+    const rows = await whereTableExists(
+      this.db
+        .select()
+        .from(trackedCallouts)
+        .where(isNull(trackedCallouts.closedAt))
+        .orderBy(asc(trackedCallouts.openedAt)),
+      () => []
+    );
     return rows.map(toTrackedPosition);
   }
 
@@ -1216,15 +1235,18 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async listTrackedClosedSince(since: Date | null): Promise<TrackedPosition[]> {
-    const rows = await this.db
-      .select()
-      .from(trackedCallouts)
-      .where(
-        since === null
-          ? isNotNull(trackedCallouts.closedAt)
-          : and(isNotNull(trackedCallouts.closedAt), gte(trackedCallouts.closedAt, since))
-      )
-      .orderBy(desc(trackedCallouts.closedAt));
+    const rows = await whereTableExists(
+      this.db
+        .select()
+        .from(trackedCallouts)
+        .where(
+          since === null
+            ? isNotNull(trackedCallouts.closedAt)
+            : and(isNotNull(trackedCallouts.closedAt), gte(trackedCallouts.closedAt, since))
+        )
+        .orderBy(desc(trackedCallouts.closedAt)),
+      () => []
+    );
     return rows.map(toTrackedPosition);
   }
 
@@ -1318,124 +1340,51 @@ class DrizzleTraderDb implements TraderDb {
 
   async ensureAlpacaPaperAccount(
     userId: string,
-    settingsFromAccountId: string,
-    ids: { readonly externalAccountId: string; readonly accountNumber: string }
+    ids: { readonly externalAccountId: string; readonly accountNumber: string },
+    keys?: AlpacaStoredCredentials
   ): Promise<AccountRow> {
-    return this.db.transaction(async (tx) => {
-      const [template] = await tx
-        .select()
-        .from(accounts)
-        .where(and(eq(accounts.id, settingsFromAccountId), eq(accounts.userId, userId)));
-      if (!template) {
-        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
-      }
-      const {
-        id: _id,
-        credentials: _credentials,
-        credentialsKeyVersion: _credentialsKeyVersion,
-        disconnectedAt: _disconnectedAt,
-        createdAt: _createdAt,
-        updatedAt: _updatedAt,
-        ...settings
-      } = template;
-
-      const label =
-        ids.accountNumber === '' ? 'Alpaca Paper' : `Alpaca Paper · ${ids.accountNumber}`;
-      const [written] = await tx
-        .insert(accounts)
-        .values({
-          ...settings,
-          userId,
-          adapter: ALPACA_ADAPTER,
-          institution: 'alpaca-paper',
-          externalAccountId: ids.externalAccountId,
-          label,
-          isPaper: true,
-          needsReconnect: false,
-          adapterData: {},
-          executionMode: settings.executionMode,
-          credentials: null,
-          disconnectedAt: null,
-        })
-        .onConflictDoUpdate({
-          target: [accounts.userId, accounts.adapter, accounts.externalAccountId],
-          set: {
-            institution: 'alpaca-paper',
-            label,
-            isPaper: true,
-            needsReconnect: false,
-            adapterData: {},
-            disconnectedAt: null,
-          },
-        })
-        .returning(accountColumns);
-      if (!written) throw new Error('Alpaca paper account upsert returned no row');
-      return toAccount(written);
+    return this.upsertAlpacaAccount(userId, ids.externalAccountId, {
+      institution: 'alpaca-paper',
+      label: labelWithNumber('Alpaca Paper', ids.accountNumber),
+      isPaper: true,
+      adapterData: {},
+      ...(keys && sealed(serializeAlpacaCredentials(keys))),
     });
   }
 
   async ensureFuturesTradingAccount(
     userId: string,
-    settingsFromAccountId: string,
     ids: { readonly externalAccountId: string; readonly accountNumber: string; readonly isPaper: boolean }
   ): Promise<AccountRow> {
-    return this.db.transaction(async (tx) => {
-      const [template] = await tx
-        .select()
-        .from(accounts)
-        .where(and(eq(accounts.id, settingsFromAccountId), eq(accounts.userId, userId)));
-      if (!template) {
-        throw new Error(`account ${settingsFromAccountId} is not one of user ${userId}'s accounts`);
-      }
-      const {
-        id: _id,
-        credentials: _credentials,
-        credentialsKeyVersion: _credentialsKeyVersion,
-        disconnectedAt: _disconnectedAt,
-        createdAt: _createdAt,
-        updatedAt: _updatedAt,
-        ...settings
-      } = template;
-
-      const logicalExternalId = `${ids.externalAccountId}:futures`;
-      const institution = ids.isPaper ? 'alpaca-futures-paper' : 'alpaca-futures';
-      const labelBase = ids.isPaper ? 'Futures Paper' : 'Futures';
-      const label =
-        ids.accountNumber === '' ? labelBase : `${labelBase} · ${ids.accountNumber}`;
-
-      const [written] = await tx
-        .insert(accounts)
-        .values({
-          ...settings,
-          userId,
-          adapter: ALPACA_ADAPTER,
-          expansion: 'futures',
-          institution,
-          externalAccountId: logicalExternalId,
-          label,
-          isPaper: ids.isPaper,
-          needsReconnect: false,
-          adapterData: { brokerageAccountId: ids.externalAccountId },
-          executionMode: settings.executionMode,
-          credentials: null,
-          disconnectedAt: null,
-        })
-        .onConflictDoUpdate({
-          target: [accounts.userId, accounts.adapter, accounts.externalAccountId],
-          set: {
-            expansion: 'futures',
-            institution,
-            label,
-            isPaper: ids.isPaper,
-            needsReconnect: false,
-            adapterData: { brokerageAccountId: ids.externalAccountId },
-            disconnectedAt: null,
-          },
-        })
-        .returning(accountColumns);
-      if (!written) throw new Error('futures account upsert returned no row');
-      return toAccount(written);
+    return this.upsertAlpacaAccount(userId, `${ids.externalAccountId}:futures`, {
+      expansion: 'futures',
+      institution: ids.isPaper ? 'alpaca-futures-paper' : 'alpaca-futures',
+      label: labelWithNumber(ids.isPaper ? 'Futures Paper' : 'Futures', ids.accountNumber),
+      isPaper: ids.isPaper,
+      adapterData: { brokerageAccountId: ids.externalAccountId },
     });
+  }
+
+  /** Writes how the account is reached and nothing else, so every setting is the default or as saved. */
+  private async upsertAlpacaAccount(
+    userId: string,
+    externalAccountId: string,
+    connection: Pick<
+      typeof accounts.$inferInsert,
+      'expansion' | 'institution' | 'label' | 'isPaper' | 'adapterData' | 'credentials' | 'credentialsKeyVersion'
+    >
+  ): Promise<AccountRow> {
+    const connected = { ...connection, needsReconnect: false, disconnectedAt: null };
+    const [written] = await this.db
+      .insert(accounts)
+      .values({ userId, adapter: ALPACA_ADAPTER, externalAccountId, ...connected })
+      .onConflictDoUpdate({
+        target: [accounts.userId, accounts.adapter, accounts.externalAccountId],
+        set: connected,
+      })
+      .returning(accountColumns);
+    if (!written) throw new Error('Alpaca account upsert returned no row');
+    return toAccount(written);
   }
 
   async findPassword(email: string): Promise<StoredPassword | null> {
@@ -1467,12 +1416,11 @@ class DrizzleTraderDb implements TraderDb {
     await this.db
       .delete(sessions)
       .where(and(eq(sessions.userId, userId), lt(sessions.expiresAt, new Date())));
-    await this.db.insert(sessions).values({
-      tokenHash: hashSessionToken(token),
-      userId,
-      passwordId: password.id,
-      expiresAt,
-    });
+    await this.db
+      .insert(sessions)
+      .values({ tokenHash: hashSessionToken(token), userId, passwordId: password.id, expiresAt })
+      // Only this same insert, tried again after its answer was lost.
+      .onConflictDoNothing({ target: sessions.tokenHash });
   }
 
   async deleteSession(token: string): Promise<void> {
@@ -1515,6 +1463,83 @@ class DrizzleTraderDb implements TraderDb {
 // Row mapping — Drizzle rows are already camelCase and typed; what remains is
 // Date -> ISO string conversion and trimming table rows to their public shapes.
 // =============================================================================
+
+/** What feedVersion answers where the Discord tables are missing: the feed is empty and stays so. */
+const EMPTY_FEED_VERSION = 'no-feed';
+
+type Transaction = Parameters<Parameters<PostgresJsDatabase['transaction']>[0]>[0];
+
+const ONE_PER_MESSAGE = { target: [trades.accountId, trades.messageId] };
+
+/** user_id is the account's owner, read in the same statement. */
+const tradeValues = (accountId: string, decision: Decision) => ({
+  userId: sql`(select ${accounts.userId} from ${accounts} where ${accounts.id} = ${accountId})`,
+  accountId,
+  messageId: decision.messageId,
+  kind: decision.kind,
+  code: decision.code,
+  reason: decision.reason,
+  ticker: decision.ticker,
+  action: decision.action,
+  orderPayload: decision.order,
+  timestamp: new Date(decision.at),
+});
+
+/** The moved trade's id, or null when it was not in the state named by `from`. */
+async function moveApproval(
+  db: PostgresJsDatabase | Transaction,
+  accountId: string,
+  messageId: string,
+  from: SQL,
+  outcome: ApprovalOutcome
+): Promise<string | null> {
+  const [moved] = await db
+    .update(trades)
+    .set({
+      kind: outcome.kind,
+      code: outcome.code,
+      reason: outcome.reason,
+      orderPayload: outcome.order,
+      approvedAt: new Date(outcome.approvedAt),
+    })
+    .where(and(eq(trades.accountId, accountId), eq(trades.messageId, messageId), from))
+    .returning({ id: trades.id });
+  return moved?.id ?? null;
+}
+
+/** The purchases a sale names, as rows the database checks. The order keeps its own copy until its readers move over. */
+async function linkPurchases(tx: Transaction, saleId: string, order: SubmittedOrder | null): Promise<void> {
+  if (order?.side !== 'sell' || !order.lots?.length) return;
+  // In id order everywhere, or two sales of the same purchases deadlock.
+  const links = [...order.lots]
+    .sort((a, b) => a.lotId.localeCompare(b.lotId))
+    .map((lot) => ({
+      exitTradeId: saleId,
+      entryTradeId: lot.lotId,
+      quantity: lot.quantity,
+      gainPcts: lot.gainPct === undefined ? null : [String(lot.gainPct)],
+    }));
+  await tx.insert(exitLots).values(links);
+}
+
+/** The query, or `otherwise` on a database without one of its (Discord) tables. */
+async function whereTableExists<Rows>(query: PromiseLike<Rows>, otherwise: () => Rows | Promise<Rows>): Promise<Rows> {
+  try {
+    return await query;
+  } catch (err) {
+    if (!isMissingTable(err)) throw err;
+    return otherwise();
+  }
+}
+
+/** A broker login as it is stored: the ciphertext, and which key made it. */
+const sealed = (login: string) => ({
+  credentials: encryptTokens(login, config.rhTokensVaultKey).toString('base64'),
+  credentialsKeyVersion: CREDENTIALS_KEY_VERSION,
+});
+
+const labelWithNumber = (label: string, accountNumber: string): string =>
+  accountNumber === '' ? label : `${label} · ${accountNumber}`;
 
 /** The direct Robinhood account every user gets at first sign-in. */
 const DIRECT_ROBINHOOD_ACCOUNT = {
@@ -1625,13 +1650,8 @@ function toAccount(row: AccountIdentityRecord): AccountRow {
 function toSettings(row: AccountRecord): ResolvedTradeSettings {
   return {
     executionMode: row.executionMode,
-    equitySmallPct: row.equitySmallPct,
-    equityMediumPct: row.equityMediumPct,
-    equityFullPct: row.equityFullPct,
-    optionsSmallPct: row.optionsSmallPct,
-    optionsMediumPct: row.optionsMediumPct,
-    optionsFullPct: row.optionsFullPct,
-    optionsLottoPct: row.optionsLottoPct,
+    tradingEnabled: row.tradingEnabled,
+    entryPct: row.entryPct,
     maxSingleContractPct: row.maxSingleContractPct,
     maxTradesPerDay: row.maxTradesPerDay,
     cooldownSeconds: row.cooldownSeconds,
@@ -1639,7 +1659,9 @@ function toSettings(row: AccountRecord): ResolvedTradeSettings {
     blockedTickers: row.blockedTickers,
     minConfidence: row.minConfidence,
     regularHoursOnly: row.regularHoursOnly,
-    allowLottoTrades: row.allowLottoTrades,
+    allowRiskyTrades: row.allowRiskyTrades,
+    riskyMaxPct: row.riskyMaxPct,
+    riskyMaxUsd: row.riskyMaxUsd,
     buyUnpricedCallouts: row.buyUnpricedCallouts,
     slippagePct: row.slippagePct,
     followedCallerIds: row.followedCallerIds,
@@ -1648,6 +1670,7 @@ function toSettings(row: AccountRecord): ResolvedTradeSettings {
     maxDailyLossPct: row.maxDailyLossPct,
     maxDailyLossUsd: row.maxDailyLossUsd,
     exitMode: row.exitMode,
+    closeOrTrimPct: row.closeOrTrimPct,
     trimLevels: row.trimLevels,
   };
 }

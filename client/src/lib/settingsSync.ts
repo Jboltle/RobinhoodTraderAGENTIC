@@ -1,6 +1,6 @@
 /**
  * Settings write path, isolated on purpose. Save goes to the trader's
- * PUT /api/settings, which upserts the caller's single settings row and is
+ * PUT /api/settings, which writes the account's settings and is
  * picked up by the next callout. The form initializes from GET /api/settings
  * (fully resolved values), so every save writes a complete snapshot, except
  * for whom the account follows: that is also edited on the Callers page, so it
@@ -12,63 +12,38 @@ import type { QueryClient } from '@tanstack/react-query'
 
 import { ACCOUNTS_QUERY_KEY } from './accounts'
 import {
-  TRADER_URL,
-  authHeadersFor,
   fetchSettings,
-  reportUnauthorized,
+  putFollowing,
+  putSettings,
   type AccountsResponse,
   type TradeSettings,
   type TradeSettingsInput,
 } from './api'
 import { applyFollowingEdit, type FollowingEdit } from './following'
 
-export interface FollowingChange {
-  edit: FollowingEdit
-  rosterIds: readonly string[]
-}
-
 export async function saveSettings(
   settings: Omit<TradeSettingsInput, 'followedCallerIds'>,
   accountId: string,
-  following?: FollowingChange,
+  following?: FollowingEdit,
 ): Promise<TradeSettings> {
   const body: TradeSettingsInput = following
     ? { ...settings, followedCallerIds: await followedAfter(following) }
     : settings
-  return putSettings('/api/settings', body, accountId)
+  return putSettings(body, accountId)
 }
 
 /** Save only whom the account follows; the server leaves every other setting alone. */
 export async function saveFollowing(
-  following: FollowingChange,
+  following: FollowingEdit,
   accountId: string,
 ): Promise<TradeSettings> {
-  const followedCallerIds = await followedAfter(following)
-  return putSettings('/api/settings/following', { followedCallerIds }, accountId)
+  return putFollowing(await followedAfter(following), accountId)
 }
 
 /** Read again rather than taken from a cache that may predate a change made in another tab. */
-async function followedAfter({ edit, rosterIds }: FollowingChange): Promise<string[] | null> {
+async function followedAfter(edit: FollowingEdit): Promise<string[]> {
   const { followedCallerIds } = await fetchSettings()
-  return applyFollowingEdit(followedCallerIds, edit, rosterIds)
-}
-
-async function putSettings(
-  path: string,
-  body: TradeSettingsInput,
-  accountId: string,
-): Promise<TradeSettings> {
-  const res = await fetch(`${TRADER_URL}${path}`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json', ...authHeadersFor(accountId) },
-    body: JSON.stringify(body),
-  })
-  if (!res.ok) {
-    if (res.status === 401) reportUnauthorized()
-    throw new Error(`PUT ${path} failed: ${res.status} ${await res.text()}`)
-  }
-  const { settings: saved } = (await res.json()) as { settings: TradeSettings }
-  return saved
+  return applyFollowingEdit(followedCallerIds, edit)
 }
 
 /**

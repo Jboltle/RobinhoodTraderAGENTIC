@@ -10,6 +10,7 @@ import { createLogger } from '../../shared/logger.js';
 import type { TradeExecutionMode } from '../../shared/types.js';
 import type { TraderDb } from '../db.js';
 import { BrokerAuthRefusedError, BrokerUnavailableError } from './errors.js';
+import { withOrderSafety, type OrderSafetyOptions } from './orderSafety.js';
 import { executionModeFor, type AccountExecutionMode } from './paperAccount.js';
 import type { AccountRow, Broker, BrokerAdapter, UserBroker } from './types.js';
 import { guardWrites } from './writeGuard.js';
@@ -32,7 +33,8 @@ export type MarkNeedsReconnect = (account: AccountRow) => Promise<void>;
 export function createMcpRegistry(
   adapters: readonly BrokerAdapter[],
   executionMode: TradeExecutionMode,
-  markNeedsReconnect?: MarkNeedsReconnect
+  markNeedsReconnect?: MarkNeedsReconnect,
+  orderSafety?: OrderSafetyOptions
 ): McpRegistry {
   // ponytail: unbounded — one entry per account that has ever traded this
   // process lifetime, each holding an open MCP transport. Fine at invite-only
@@ -58,9 +60,8 @@ export function createMcpRegistry(
         // it: everything downstream holds the guarded Broker, and its identity
         // stays stable per session.
         const opened = adapter.open(account);
-        const watched = markNeedsReconnect
-          ? flagRefusedLogin(opened.broker, account, markNeedsReconnect)
-          : opened.broker;
+        const safe = withOrderSafety(opened.broker, orderSafety);
+        const watched = markNeedsReconnect ? flagRefusedLogin(safe, account, markNeedsReconnect) : safe;
         broker = {
           session: opened.session,
           broker: guardWrites(watched, mode),
@@ -107,6 +108,7 @@ function flagRefusedLogin(broker: Broker, account: AccountRow, mark: MarkNeedsRe
     confirmInstrument: (instrument) => watch(() => broker.confirmInstrument(instrument)),
     getPositions: (kind) => watch(() => broker.getPositions(kind)),
     getOrders: (orderId) => watch(() => broker.getOrders(orderId)),
+    findOrder: (clientOrderId) => watch(() => broker.findOrder(clientOrderId)),
     placeOrder: (order) => watch(() => broker.placeOrder(order)),
     cancelOrder: (orderId) => watch(() => broker.cancelOrder(orderId)),
   };

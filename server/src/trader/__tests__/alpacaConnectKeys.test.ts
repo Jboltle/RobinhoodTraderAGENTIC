@@ -42,7 +42,7 @@ describe('POST /api/alpaca/connect', () => {
     const harness = makeHarness({ executionMode: 'approval' });
     harness.db.addUser(USER, TOKEN, ROBINHOOD.id);
     const leak = 'alpaca-secret-must-not-appear-in-response';
-    vi.spyOn(harness.db, 'saveAlpacaCredentials').mockRejectedValueOnce(new Error(`simulated save failed: ${leak}`));
+    vi.spyOn(harness.db, 'ensureAlpacaPaperAccount').mockRejectedValueOnce(new Error(`simulated save failed: ${leak}`));
     const response = await harness.as(TOKEN, {
       method: 'POST',
       url: '/api/alpaca/connect',
@@ -51,7 +51,7 @@ describe('POST /api/alpaca/connect', () => {
     });
     expect(response.statusCode).toBe(500);
     expect(response.body).not.toContain(leak);
-    expect(response.json()).toEqual({ error: 'Something went wrong. Try again.' });
+    expect(response.json()).toEqual({ error: 'That did not work. Reload the page to see what was saved, then try again.' });
   });
 
   it('stores paper keys and adds a connected Alpaca account without deployment keys', async () => {

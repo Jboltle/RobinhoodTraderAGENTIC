@@ -19,7 +19,8 @@ import { z } from 'zod';
 import { createLogger } from '../shared/logger.js';
 import { MAX_PASSWORD_LENGTH, newSessionToken, verifyPassword } from './credentials.js';
 import type { AccountRow } from './broker/types.js';
-import { databaseErrorReason, type AuthUser, type TraderDb } from './db.js';
+import type { AuthUser, TraderDb } from './db.js';
+import { databaseErrorReason } from './db/errors.js';
 import { createSignInLimiter } from './signInLimiter.js';
 
 const log = createLogger('trader:auth');
@@ -139,10 +140,9 @@ export function registerAuth(fastify: FastifyInstance, db: TraderDb): void {
       return reply.status(401).send({ error: 'missing bearer token' });
     }
 
-    const session = await db.verifyAccessToken(token).catch((err: unknown) => {
-      log.warn('token verification failed', { error: (err as Error).message });
-      return null;
-    });
+    // A database that did not answer says nothing about the session. It must
+    // not become a 401: the page would sign the user out.
+    const session = await db.verifyAccessToken(token);
     if (!session) {
       return reply.status(401).send({ error: 'invalid or expired token' });
     }

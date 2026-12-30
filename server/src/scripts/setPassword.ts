@@ -15,7 +15,8 @@ import { Writable } from 'node:stream';
 import { z } from 'zod';
 
 import { hashPassword, passwordProblem } from '../trader/credentials.js';
-import { createTraderDb, databaseErrorReason } from '../trader/db.js';
+import { createTraderDb } from '../trader/db.js';
+import { databaseErrorReason } from '../trader/db/errors.js';
 
 const USAGE = 'usage: npm run password:set -- <email>   (the password is asked for, never passed here)';
 

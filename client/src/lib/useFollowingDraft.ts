@@ -8,16 +8,16 @@ import {
   isSameFollowing,
   selectAllEdit,
   toggleInEdit,
+  type FollowingEdit,
 } from './following'
-import type { FollowingChange } from './settingsSync'
 
 export interface FollowingDraft {
   /** The saved list with the unsaved edit applied: what the page shows. */
-  followed: string[] | null
+  followed: string[]
   hasChanges: boolean
   /** What to hand to a save. */
-  change: FollowingChange
-  toggle: (authorId: string) => void
+  change: FollowingEdit
+  toggle: (callerId: string) => void
   selectAll: () => void
   clearAll: () => void
   discard: () => void
@@ -25,20 +25,20 @@ export interface FollowingDraft {
 
 /** An edit to Following that stays unsaved until the page saves it. */
 export function useFollowingDraft(
-  saved: string[] | null,
+  saved: readonly string[],
   roster: readonly Caller[] | undefined,
 ): FollowingDraft {
   const [edit, setEdit] = useState(NO_FOLLOWING_EDIT)
-  const rosterIds = useMemo(() => (roster ?? []).map((caller) => caller.authorId), [roster])
-  const followed = useMemo(() => applyFollowingEdit(saved, edit, rosterIds), [saved, edit, rosterIds])
+  const rosterIds = useMemo(() => (roster ?? []).map((caller) => caller.id), [roster])
+  const followed = useMemo(() => applyFollowingEdit(saved, edit), [saved, edit])
 
   return {
     followed,
     hasChanges: !isSameFollowing(followed, saved),
-    change: { edit, rosterIds },
+    change: edit,
     toggle: useCallback(
-      (authorId) => setEdit((current) => toggleInEdit(current, saved, rosterIds, authorId)),
-      [saved, rosterIds],
+      (callerId) => setEdit((current) => toggleInEdit(current, saved, callerId)),
+      [saved],
     ),
     selectAll: () => setEdit(selectAllEdit(rosterIds)),
     clearAll: () => setEdit(CLEAR_ALL_EDIT),
