@@ -34,13 +34,15 @@ export async function runIngest({ worker, triggers }: IngestDeps, signal: AbortS
   }
 }
 
+const loginRecoveryHint = (message: string): string =>
+  message.includes('API_KEY_INVALID') || message.includes('PROJECT_NUMBER_MISMATCH')
+    ? 'INGEST STOPPED: Google rejected the RelayDesk login. Set RELAYDESK_FIREBASE_API_KEY and RELAYDESK_FIREBASE_REFRESH_TOKEN from the same RelayDesk browser session (IndexedDB), then restart.'
+    : 'INGEST STOPPED: Google rejected the RelayDesk login. Set a new RELAYDESK_FIREBASE_REFRESH_TOKEN (and the matching API key from that session if needed), then restart.';
+
 /** The pause also keeps the process alive: nothing else does once ingest has stopped. */
 async function waitForNewCredentials(rejection: RelayDeskAuthError, signal: AbortSignal): Promise<void> {
   while (!signal.aborted) {
-    log.error(
-      'INGEST STOPPED: Google rejected the RelayDesk login. Set a new RELAYDESK_FIREBASE_REFRESH_TOKEN and restart.',
-      { error: rejection.message }
-    );
+    log.error(loginRecoveryHint(rejection.message), { error: rejection.message });
     await pause(LOGIN_REMINDER_INTERVAL_MS, signal);
   }
 }
