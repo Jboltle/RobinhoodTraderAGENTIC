@@ -375,6 +375,7 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
       side: 'sell',
       quantity: OPEN_LOT_CONTRACTS,
       type: 'market',
+      clientOrderId: 'ours-1',
     };
 
     it('placeOrder and cancelOrder: refused for the other account, passed on for the paper one', async () => {
@@ -459,6 +460,7 @@ describe('paper_only: the registry follows the account row', () => {
     side: 'sell',
     quantity: OPEN_LOT_CONTRACTS,
     type: 'market',
+    clientOrderId: 'ours-1',
   };
 
   it('a session opened for a paper account refuses writes once its row no longer reads as paper', async () => {

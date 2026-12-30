@@ -128,7 +128,8 @@ describe('/api/trades/:messageId/approve|reject', () => {
         instrument: { kind: 'equity', symbol: 'AAPL' },
         side: 'buy',
         quantity: 4,
-      })
+      }),
+      expect.any(Function)
     );
     expect((await harness.db.listDecisions(ACCOUNT_ID, 10))[0]!.kind).toBe('submitted');
   });
@@ -183,7 +184,8 @@ describe('/api/trades/:messageId/approve|reject', () => {
     const broker = harness.fakeBroker(ACCOUNT_ID);
     expect(broker.cancelOrder.mock.calls).toEqual([['stop-1']]);
     expect(broker.placeOrder).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ side: 'sell', quantity: 1, type: 'market' })
+      expect.objectContaining({ side: 'sell', quantity: 1, type: 'market' }),
+      expect.any(Function)
     );
     expect(broker.cancelOrder.mock.invocationCallOrder[0]!).toBeLessThan(
       broker.placeOrder.mock.invocationCallOrder[0]!
@@ -323,7 +325,8 @@ describe('/api/trades/:messageId/approve|reject', () => {
     expect(response.statusCode).toBe(200);
     expect((response.json() as { decision: Decision }).decision.kind).toBe('submitted');
     expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ instrument: { kind: 'option', symbol: 'QQQ', ...option }, side: 'sell', quantity: 1, limitPrice: 1.5 })
+      expect.objectContaining({ instrument: { kind: 'option', symbol: 'QQQ', ...option }, side: 'sell', quantity: 1, limitPrice: 1.5 }),
+      expect.any(Function)
     );
     expect(harness.fakeBroker(ACCOUNT_ID).cancelOrder).toHaveBeenCalledExactlyOnceWith('stop-1');
     const rows = await harness.db.listDecisions(ACCOUNT_ID, 10);
@@ -407,7 +410,8 @@ describe('/api/trades/:messageId/approve|reject', () => {
         order: { quantity: 1, lots: [{ lotId: 'buy-lot', quantity: 1 }] },
       });
       expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ side: 'sell', quantity: 1 })
+        expect.objectContaining({ side: 'sell', quantity: 1 }),
+        expect.any(Function)
       );
     });
 
@@ -455,7 +459,8 @@ describe('/api/trades/:messageId/approve|reject', () => {
 
       expect((await approve()).json()).toMatchObject({ decision: { kind: 'submitted', order: { quantity: sold } } });
       expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ side: 'sell', quantity: sold })
+        expect.objectContaining({ side: 'sell', quantity: sold }),
+        expect.any(Function)
       );
     });
 
@@ -533,7 +538,8 @@ describe('/api/trades/:messageId/approve|reject', () => {
     expect(response.statusCode).toBe(200);
     expect((response.json() as { decision: Decision }).decision.kind).toBe('submitted');
     expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ instrument: { kind: 'option', symbol: 'QQQ', ...option }, side: 'sell', quantity: 1, limitPrice: 1.5 })
+      expect.objectContaining({ instrument: { kind: 'option', symbol: 'QQQ', ...option }, side: 'sell', quantity: 1, limitPrice: 1.5 }),
+      expect.any(Function)
     );
     expect(cancelOrder).not.toHaveBeenCalled();
     expect(getOrders).not.toHaveBeenCalled();

@@ -214,7 +214,7 @@ const broker: UserBroker = {
       orderId: `dev-${instrument.kind === 'equity' ? 'eq' : 'opt'}-${Date.now()}`,
       status: 'queued',
     }),
-    findOrder: async () => null,
+    findOrder: async () => ({ kind: 'not_found' }),
     cancelOrder: async () => {},
   },
 };

@@ -15,7 +15,8 @@ import type { AlpacaHttpClient } from '../alpaca/client.js';
 import { adoptDeploymentKeys } from '../alpaca/deploymentKeys.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { OrderUnconfirmedError } from '../broker/errors.js';
-import type { PlacedOrder } from '../broker/types.js';
+import { BROKER_CALL_TIMEOUT_MS } from '../broker/orderSafety.js';
+import type { OrderLookup, OrderRequest, PlacedOrder } from '../broker/types.js';
 import type { TraderDb } from '../db.js';
 import { DatabaseError, guardDatabase } from '../db/errors.js';
 import { TraderEvents } from '../events.js';
@@ -43,6 +44,7 @@ const SECOND = 'account-2';
 const AUTHOR = 'caller-a';
 const NOW = new Date('2026-09-08T14:30:00.000Z');
 const PLACED: PlacedOrder = { orderId: 'order-1', status: 'filled' };
+const FOUND: OrderLookup = { kind: 'found', order: PLACED };
 const ENCRYPTED_LOGIN = 'v1:encrypted-broker-login';
 
 const CONNECTION_LOST = new DrizzleQueryError(
@@ -175,7 +177,7 @@ describe('2. an order whose answer is lost', () => {
 
   it('is finished from what the broker says about our id', async () => {
     const placeOrder = answerLost();
-    const findOrder = vi.fn(async () => PLACED);
+    const findOrder = vi.fn(async () => FOUND);
     const broker = makeFakeBroker({ equityMark: 20, overrides: { placeOrder, findOrder } });
     const { fake, processor } = world({ [ACCOUNT]: broker });
 
@@ -183,7 +185,7 @@ describe('2. an order whose answer is lost', () => {
 
     expect(await decisionsOf(fake, ACCOUNT)).toMatchObject([{ kind: 'submitted', order: PLACED }]);
     expect(placeOrder).toHaveBeenCalledOnce();
-    expect(findOrder).toHaveBeenCalledWith(broker.placeOrder.mock.calls[0]![0].clientOrderId);
+    expect(findOrder).toHaveBeenCalledWith(broker.placeOrder.mock.calls[0]![0].clientOrderId, { kind: 'equity', symbol: 'XYZ' });
   });
 
   it('nobody can find is recorded as unknown, never as a failure that may be tried again', async () => {
@@ -199,12 +201,12 @@ describe('2. an order whose answer is lost', () => {
   });
 
   it('is found by the next Max Loss sweep, which then sells nothing', async () => {
-    const findOrder = vi.fn(async (): Promise<PlacedOrder | null> => null);
+    const findOrder = vi.fn(async (): Promise<OrderLookup> => ({ kind: 'not_found' }));
     const broker = losing({ placeOrder: answerLost(), findOrder });
     const { fake, sweep } = world({ [ACCOUNT]: broker });
 
     await sweep();
-    findOrder.mockResolvedValue(PLACED);
+    findOrder.mockResolvedValue(FOUND);
     await sweep(1);
 
     expect(broker.placeOrder).toHaveBeenCalledOnce();
@@ -222,6 +224,40 @@ describe('2. an order whose answer is lost', () => {
     const ids = broker.placeOrder.mock.calls.map(([order]) => order.clientOrderId);
     expect(ids).toEqual([ids[0], ids[0]]);
   });
+});
+
+it('a Max Loss sale given up while its broker was connecting is sent by the next sweep, once', async () => {
+  vi.useFakeTimers();
+  try {
+    const posted: string[] = [];
+    let connected = new Promise<void>(() => undefined);
+    let finishConnecting = (): void => undefined;
+    const broker = losing({
+      placeOrder: vi.fn(async (order: OrderRequest, beforeSend?: () => void) => {
+        await connected;
+        beforeSend?.();
+        posted.push(order.clientOrderId);
+        return PLACED;
+      }),
+    });
+    const { fake, sweep } = world({ [ACCOUNT]: broker });
+    connected = new Promise((resolve) => {
+      finishConnecting = resolve;
+    });
+
+    const first = sweep();
+    await vi.advanceTimersByTimeAsync(BROKER_CALL_TIMEOUT_MS);
+    await first;
+    finishConnecting();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(posted).toEqual([]);
+
+    await sweep(1);
+    expect(posted).toHaveLength(1);
+    expect(await decisionsOf(fake, ACCOUNT)).toContainEqual(expect.objectContaining({ kind: 'max_loss_exit' }));
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 describe('3. a failure reaches the page as a plain message', () => {

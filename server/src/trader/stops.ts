@@ -3,6 +3,8 @@
  * Any other sell cancels it first: a resting stop holds the contracts, and
  * selling past the free quantity is rejected as a sell-to-open.
  */
+import { randomUUID } from 'node:crypto';
+
 import { createLogger } from '../shared/logger.js';
 import { optionLabel, type Decision, type OptionContract, type TradeExecutionMode } from '../shared/types.js';
 import { isoDateEt } from './book/ladder.js';
@@ -187,6 +189,7 @@ export async function restMissingStops(args: {
         type: 'stop',
         stopPrice: roundPremiumToTick(stopTrigger(lot.entryPrice, settings.maxLossPct), 'sell', null),
         timeInForce: 'gtc',
+        clientOrderId: randomUUID(),
       });
       if (!placed.orderId) continue;
       await args.db.updateOrder(args.accountId, lot.messageId, { ...lot.buyOrder, stopOrderId: placed.orderId });

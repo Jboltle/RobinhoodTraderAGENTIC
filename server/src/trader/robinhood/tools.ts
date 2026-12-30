@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto';
-
 import { createLogger } from '../../shared/logger.js';
 import type { OptionContract, OptionType, OrderSide } from '../../shared/types.js';
 import { BrokerUnavailableError, OrderUnconfirmedError, SymbolNotFoundError } from '../broker/errors.js';
@@ -199,7 +197,7 @@ export class RobinhoodTools {
     );
   }
 
-  async placeOrder(args: PlaceOrderArgs): Promise<PlaceOrderResult> {
+  async placeOrder(args: PlaceOrderArgs, beforeSend?: () => void): Promise<PlaceOrderResult> {
     await this.requireTokenForTrade();
     if (args.orderType === 'limit' && typeof args.limitPrice !== 'number') {
       throw new Error('limitPrice required for limit orders');
@@ -216,15 +214,16 @@ export class RobinhoodTools {
         // validation with -32602.
         quantity: String(args.quantity),
         time_in_force: toRhTimeInForce(args.timeInForce),
-        ref_id: args.clientOrderId ?? randomUUID(),
+        ref_id: args.clientOrderId,
         ...(args.orderType === 'limit' && args.limitPrice !== undefined
           ? { limit_price: String(args.limitPrice) }
           : {}),
-      }
+      },
+      beforeSend
     );
   }
 
-  async placeOptionsOrder(args: PlaceOptionsOrderArgs): Promise<PlaceOrderResult> {
+  async placeOptionsOrder(args: PlaceOptionsOrderArgs, beforeSend?: () => void): Promise<PlaceOrderResult> {
     await this.requireTokenForTrade();
     if (args.orderType === 'limit' && typeof args.limitPremium !== 'number') {
       throw new Error('limitPremium (per-contract price) required for limit options orders');
@@ -275,7 +274,7 @@ export class RobinhoodTools {
         quantity: String(args.contracts),
         // A market order must be gfd. A stop rests until it triggers, so it is gtc.
         time_in_force: args.orderType === 'stop_market' ? 'gtc' : toRhTimeInForce(args.timeInForce),
-        ref_id: args.clientOrderId ?? randomUUID(),
+        ref_id: args.clientOrderId,
         // price is required for limit and must be OMITTED for market and stop orders.
         ...(args.orderType === 'limit' && limitPremium !== undefined
           ? { price: String(limitPremium) }
@@ -283,7 +282,8 @@ export class RobinhoodTools {
         ...(args.orderType === 'stop_market' && args.stopPrice !== undefined
           ? { stop_price: String(roundPremiumToTick(args.stopPrice, 'sell', instrument.minTicks)) }
           : {}),
-      }
+      },
+      beforeSend
     );
   }
 
@@ -373,11 +373,16 @@ export class RobinhoodTools {
    * second send after a lost answer is refused with 409 although the first one
    * was placed (docs/reports/2026-10-13-trading-forensics.md, R6).
    */
-  private async placeOnce(name: string, args: Record<string, unknown>): Promise<PlaceOrderResult> {
+  private async placeOnce(
+    name: string,
+    args: Record<string, unknown>,
+    beforeSend: () => void = () => undefined
+  ): Promise<PlaceOrderResult> {
     await this.requireAdvertised(name);
+    beforeSend();
     let answer: CallToolResult;
     try {
-      answer = await this.mcp.callTool(name, args);
+      answer = await this.mcp.callTool(name, args, { once: true });
     } catch (err) {
       if (err instanceof BrokerUnavailableError) throw err;
       if (err instanceof McpToolError && !MAY_HAVE_ARRIVED.test(err.message)) throw err;
@@ -646,6 +651,7 @@ function parseOptionOrders(result: CallToolResult): OptionOrdersResult {
     extractList(data);
 
   const orders: OptionOrder[] = [];
+  let hasUnreadableRows = false;
   for (const item of rows) {
     const symbol = deepFindString(item, ['chain_symbol', 'symbol', 'underlying_symbol', 'ticker']);
     const optionType = normalizeOptionType(deepFindString(item, ['option_type', 'optionType']));
@@ -656,7 +662,10 @@ function parseOptionOrders(result: CallToolResult): OptionOrdersResult {
     const side =
       normalizeOrderSide(deepFindString(item, ['side'])) ??
       normalizeOrderSide(deepFindString(item, ['direction']));
-    if (!symbol || !optionType || strike === null || !expiration || !side) continue;
+    if (!symbol || !optionType || strike === null || !expiration || !side) {
+      hasUnreadableRows = true;
+      continue;
+    }
 
     orders.push({
       orderId: deepFindString(item, ['id', 'order_id']),
@@ -674,7 +683,7 @@ function parseOptionOrders(result: CallToolResult): OptionOrdersResult {
       raw: item,
     });
   }
-  return { orders, raw: data ?? result };
+  return { orders, hasUnreadableRows, raw: data ?? result };
 }
 
 /** A position row that only references its contract by option_id. */
@@ -787,8 +796,9 @@ function parseMinTicks(value: unknown): OptionMinTicks | null {
 
 function parsePlaceOrder(result: CallToolResult): PlaceOrderResult {
   const data = structuredOrJson(result);
-  const orderId = deepFindString(data, ['order_id', 'id', 'client_order_id']);
-  const status = deepFindString(data, ['status', 'state']) ?? (orderId ? 'submitted' : null);
+  const orderId = deepFindString(data, ['order_id', 'id']);
+  if (orderId === null) throw new OrderUnconfirmedError('Robinhood answered an order without an order id');
+  const status = deepFindString(data, ['status', 'state']) ?? 'submitted';
   return { orderId, status, raw: data ?? result };
 }
 

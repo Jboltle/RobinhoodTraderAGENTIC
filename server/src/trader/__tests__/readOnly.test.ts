@@ -44,11 +44,11 @@ const SESSION = { ensureReady: async () => undefined } as unknown as RobinhoodMc
 
 /** Every kind of write the trader makes: entries, exits, the Max Loss close, a resting stop. */
 const WRITES: readonly OrderRequest[] = [
-  { instrument: AAPL, side: 'buy', quantity: 4, type: 'market' },
-  { instrument: AAPL, side: 'sell', quantity: 4, type: 'limit', limitPrice: 150 },
-  { instrument: QQQ_CALL, side: 'buy', quantity: 2, type: 'limit', limitPrice: 0.97 },
-  { instrument: QQQ_CALL, side: 'sell', quantity: 2, type: 'market' },
-  { instrument: QQQ_CALL, side: 'sell', quantity: 2, type: 'stop', stopPrice: 0.5, timeInForce: 'gtc' },
+  { instrument: AAPL, side: 'buy', quantity: 4, type: 'market', clientOrderId: 'ours-1' },
+  { instrument: AAPL, side: 'sell', quantity: 4, type: 'limit', limitPrice: 150, clientOrderId: 'ours-1' },
+  { instrument: QQQ_CALL, side: 'buy', quantity: 2, type: 'limit', limitPrice: 0.97, clientOrderId: 'ours-1' },
+  { instrument: QQQ_CALL, side: 'sell', quantity: 2, type: 'market', clientOrderId: 'ours-1' },
+  { instrument: QQQ_CALL, side: 'sell', quantity: 2, type: 'stop', stopPrice: 0.5, timeInForce: 'gtc', clientOrderId: 'ours-1' },
 ];
 
 interface AdapterUnderTest {

@@ -496,9 +496,9 @@ async function closeOnce(
   // Past the retry window the earlier close is dead, and so may its id be.
   const pending = earlier && nowMs - earlier.sentAtMs < FLATTEN_RETRY_MS ? earlier : null;
   const close = pending ?? { clientOrderId: randomUUID(), sentAtMs: nowMs };
-  const arrived = pending ? await broker.findOrder(pending.clientOrderId) : null;
+  const earlierClose = pending ? await broker.findOrder(pending.clientOrderId, instrumentOf(order)) : null;
   try {
-    const placed = arrived ?? (await submitOrder(order, broker, close.clientOrderId));
+    const placed = earlierClose?.kind === 'found' ? earlierClose.order : await submitOrder(order, broker, close.clientOrderId);
     unconfirmed.delete(inflight);
     return placed;
   } catch (err) {

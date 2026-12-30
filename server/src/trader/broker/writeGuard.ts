@@ -25,7 +25,7 @@ export function guardWrites(broker: Broker, mode: AccountExecutionMode): Broker 
     confirmInstrument: (instrument) => broker.confirmInstrument(instrument),
     getPositions: (kind) => broker.getPositions(kind),
     getOrders: (orderId) => broker.getOrders(orderId),
-    findOrder: (clientOrderId) => broker.findOrder(clientOrderId),
+    findOrder: (clientOrderId, instrument) => broker.findOrder(clientOrderId, instrument),
     placeOrder: async (order) => {
       throw new BrokerWritesDisabledError(`placed ${describeOrder(order)}`);
     },
