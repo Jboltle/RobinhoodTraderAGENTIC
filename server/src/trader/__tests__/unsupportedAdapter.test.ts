@@ -139,7 +139,7 @@ describe('a callout, with a connected account whose adapter is not deployed', ()
   interface CalloutOutcome {
     readonly world: World;
     readonly decisions: Array<Omit<Decision, 'at'>>;
-    readonly orders: OrderRequest[];
+    readonly orders: Omit<OrderRequest, 'clientOrderId'>[];
     readonly stages: Array<StageEvent['stage']>;
     readonly heardByUnsupported: string[];
   }

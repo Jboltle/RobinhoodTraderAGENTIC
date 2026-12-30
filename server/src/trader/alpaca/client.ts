@@ -3,14 +3,13 @@
  * trader/index.ts; tests inject a fake.
  */
 import { createLogger } from '../../shared/logger.js';
+import { BROKER_REQUEST_TIMEOUT_MS } from '../broker/orderSafety.js';
 
 const log = createLogger('trader:alpaca');
 
 const PAPER_TRADING_BASE = 'https://paper-api.alpaca.markets';
 const LIVE_TRADING_BASE = 'https://api.alpaca.markets';
 const DATA_BASE = 'https://data.alpaca.markets';
-/** Inside BROKER_CALL_TIMEOUT_MS, so the request is really over when the call is given up. */
-const REQUEST_TIMEOUT_MS = 15_000;
 
 export interface AlpacaAccount {
   readonly id: string;
@@ -57,7 +56,7 @@ function createAlpacaHttpClient(options: {
   });
 
   const request = async <T>(base: string, path: string, init: RequestInit): Promise<T> => {
-    const res = await fetch(`${base}${path}`, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    const res = await fetch(`${base}${path}`, { ...init, signal: AbortSignal.timeout(BROKER_REQUEST_TIMEOUT_MS) });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       const detail = refusalText(text).slice(0, 300);

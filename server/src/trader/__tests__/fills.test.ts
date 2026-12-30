@@ -299,7 +299,7 @@ describe('sweepFills — resting Max Loss stops', () => {
     expect(place).not.toHaveBeenCalled();
 
     expect(await sweepFills(deps)).toEqual({ open: 0, updated: 0 });
-    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(STOP));
+    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(STOP), expect.any(Function));
     expect((await db.listOpenOptionLots(USER))[0]?.stopOrderId).toBe('stop-1');
   });
 

@@ -7,7 +7,8 @@ import type { OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
 
 import { config } from '../../shared/config.js';
 import { createLogger } from '../../shared/logger.js';
-import { BrokerAuthRefusedError, BrokerUnavailableError } from '../broker/errors.js';
+import { BrokerAuthRefusedError, BrokerUnavailableError, OrderNotSentError } from '../broker/errors.js';
+import { BROKER_REQUEST_TIMEOUT_MS } from '../broker/orderSafety.js';
 import { awaitAuthorizationCode } from './oauthCallback.js';
 import type { LoginSaver } from './loginSaver.js';
 import { SupabaseOAuthProvider } from './oauthProvider.js';
@@ -16,6 +17,9 @@ import type { BrokerTokenStore, CallToolResult, TokenStatus, ToolInputSchema } f
 export type { CallToolResult } from './types.js';
 
 const log = createLogger('trader:rh:mcp');
+
+/** The SDK's own limit is 60 seconds, longer than a whole broker call may take. */
+const REQUEST_OPTIONS = { timeout: BROKER_REQUEST_TIMEOUT_MS };
 
 const CLIENT_INFO = { name: 'rh-discord-trader', version: '0.1.0' };
 
@@ -205,7 +209,7 @@ export class RobinhoodMcpClient {
     let client = new Client(CLIENT_INFO);
 
     try {
-      await client.connect(transport);
+      await client.connect(transport, REQUEST_OPTIONS);
     } catch (err) {
       // Status already advertised pendingAuthUrl (paste box is up). A wrapped
       // or non-UnauthorizedError after that must not kill the waiter — that's
@@ -252,7 +256,7 @@ export class RobinhoodMcpClient {
         authProvider: provider,
       });
       client = new Client(CLIENT_INFO);
-      await client.connect(transport);
+      await client.connect(transport, REQUEST_OPTIONS);
     }
 
     // Introspect BEFORE exposing the client: isConnected()/getToolNames() must
@@ -296,7 +300,7 @@ export class RobinhoodMcpClient {
   }
 
   private async introspect(client: Client): Promise<void> {
-    const list = await client.listTools();
+    const list = await client.listTools(undefined, REQUEST_OPTIONS);
     this.toolNames = list.tools.map((t) => t.name);
     this.toolSchemas = new Map(
       list.tools.map((t) => [t.name, t.inputSchema as ToolInputSchema])
@@ -329,13 +333,18 @@ export class RobinhoodMcpClient {
     return this.client !== undefined;
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
+  /** `once`: never sent a second time, not even after a refused login. For orders. */
+  async callTool(
+    name: string,
+    args: Record<string, unknown>,
+    { once = false }: { readonly once?: boolean } = {}
+  ): Promise<CallToolResult> {
     if (!this.client) {
       throw new Error('MCP client not connected; call ensureConnected() first');
     }
     let result: CallToolResult;
     try {
-      result = (await this.client.callTool({ name, arguments: args })) as CallToolResult;
+      result = (await this.client.callTool({ name, arguments: args }, undefined, REQUEST_OPTIONS)) as CallToolResult;
     } catch (err) {
       if (!(err instanceof UnauthorizedError)) throw err;
 
@@ -348,7 +357,8 @@ export class RobinhoodMcpClient {
       // Bounded: a refresh that fails lands in the OAuth fallback, which only
       // a human can finish — a trade call must fail fast instead of hanging.
       await this.ensureReady();
-      result = (await this.client!.callTool({ name, arguments: args })) as CallToolResult;
+      if (once) throw new OrderNotSentError('Robinhood had ended the session, so this order was not sent.');
+      result = (await this.client!.callTool({ name, arguments: args }, undefined, REQUEST_OPTIONS)) as CallToolResult;
     }
     if (result.isError) {
       const text = (result.content ?? [])

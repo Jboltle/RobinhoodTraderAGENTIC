@@ -36,6 +36,14 @@ export class BrokerTimeoutError extends BrokerUnavailableError {
 }
 
 /**
+ * The order never left: the broker could not be reached in time, and this
+ * attempt can no longer send it. Placing it again cannot buy or sell twice.
+ */
+export class OrderNotSentError extends BrokerUnavailableError {
+  override readonly name = 'OrderNotSentError';
+}
+
+/**
  * An order was sent and nothing says whether the broker took it: the answer
  * was lost, late or unreadable. Never read this as "no order": sending it
  * again under another id could buy or sell twice.

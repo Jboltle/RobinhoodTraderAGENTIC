@@ -401,7 +401,8 @@ describe('own-target ladder over a stop that had already filled', () => {
 
     expect(await sweepLadders(deps)).toBe(1);
     expect(place).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ side: 'sell', quantity: 3, type: 'limit', limitPrice: 1.5 })
+      expect.objectContaining({ side: 'sell', quantity: 3, type: 'limit', limitPrice: 1.5 }),
+      expect.any(Function)
     );
     expect((await db.listDecisions(USER, 10)).find((row) => row.messageId.startsWith('ladder:lot-new:50:'))?.order?.lots).toEqual([
       { lotId: 'lot-new', quantity: 3, gainPct: 50 },
