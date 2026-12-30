@@ -238,7 +238,7 @@ Max Loss or a Close button can sell contracts before we know whose they are. Thi
 - **Leave out a sale whose order the broker created before the buy's first fill.** It was sized before the account held any of these contracts, so it can't be selling them, even if it fills later. Compare the sale's `createdAt` with the buy's [`firstFilledAt`](#the-times-of-an-order). Without `firstFilledAt`, use the buy's own `createdAt`, never `filledAt`. If a time is still missing, link the sale. Also leave out a Max Loss sale whose key names another purchase.
 - **If the broker later shows that a linked sale is one of those, remove its link.** A sale without an answer is linked first, and its order can then turn out to be older than the buy's first fill. Do it in the transaction that saves the answer, after locking the account and then the purchase, and link the other sales without a link again in the same step. Otherwise contracts the user still holds show as sold. The database checks the links only at commit, so delete and insert them in any order.
 - **Also leave out a sale that already counted this buy.** Every sale [of contracts without a recorded purchase](#contracts-without-a-recorded-purchase), Max Loss and `manual:` alike, saves `countedPurchaseIds` in its `order_payload`: the buys whose fill had been read when it was sized, and those that Max Loss subtracted whole. It sold other contracts than theirs. This also goes for the part without a link of a `manual:` sale that has some. The condition is `not coalesce(order_payload -> 'countedPurchaseIds' ? $purchase::text, false)`; without the `coalesce` it also leaves out every sale without the key, and those are linked by the rules above. Keep the key when a broker answer is saved, when the sale is sent again, and when Max Loss takes it over.
-- **Leave out a sale with the code `never_sent`** as well. No order exists for it, so it has sold nothing. **Once a `never_sent` sale goes out, it counts as saved at its `sent_at`**, not at its row's own time, so a buy saved in between can be linked to it.
+- **Leave out a sale with the code `never_sent`** as well. No order exists for it, so it has sold nothing. **Once a `never_sent` sale goes out, it counts as saved at its `sent_at`**, not at its row's own time, so a buy saved in between can be linked to it. Such a sale has `wasNeverSent: true` in its `order_payload`; every other sale goes by its row's time. If its `sent_at` is still empty, the trader stopped around the send, and it counts as saved after the buy. The condition is `case when order_payload ? 'wasNeverSent' then coalesce(sent_at, 'infinity') else "timestamp" end > $purchase_timestamp`. Keep this key too whenever the row is saved again.
 
 ### The times of an order
 
@@ -450,6 +450,7 @@ At the next check, if Max Loss is still due, do steps 1 and 2 again. If somethin
 update trades
    set kind = 'sending', code = null,
        order_payload = order_payload || $quantity_and_counted_purchase_ids
+                    || '{"wasNeverSent": true}'
  where id = $sale and account_id = $account
    and kind = 'execution_failed' and code = 'never_sent'
    and $quantity <= order_number(order_payload, 'quantity')
@@ -457,6 +458,7 @@ update trades
 returning client_order_id;
 ```
 
+- **`wasNeverSent` stays on the row**, because the code is cleared here. [Linking](#linking-sales-to-a-buy) looks for it.
 - **Only the trader that gets a row back sends it.** The quantity can go down, never up. Nothing else in the database checks this, so keep the whole `where`.
 - **Then do step 6 again before sending**, as for any sale just saved. It can end as `never_sent` once more.
 - **Set `sent_at` when it goes out, not `resent_at`.** This is its first send. With `resent_at` set, a clear refusal could never be saved, and Max Loss could not go on to its next number.
