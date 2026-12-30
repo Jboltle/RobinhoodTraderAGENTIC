@@ -324,8 +324,9 @@ payload's fields in
     recovers.
   - Closing exits leave each other's limit sale above that buy alone.
   - All of this ends at the market close. The next session checks the exit
-    again and sells only if it is still due. If Close was blocked until then, a
-    notice stays that the contracts are still held.
+    again and sells only if it is still due. If Close, or a Sell the
+    user approved, was blocked until then, a notice stays that the contracts are
+    still held.
 
   Both of these rules are our defaults, not the owner's decisions. He was told
   on Dec 29, 2026 and can still change them.
