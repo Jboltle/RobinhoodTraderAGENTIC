@@ -145,8 +145,18 @@ The query is `select captured_at from ingest_events order by captured_at desc li
 | `ingest-freshness` reported a failure | `worker-contact` first. If that is healthy, compare RelayDesk's Activity page with our newest rows. New items there and none here means the worker is dropping them. Nothing new there means a quiet room. |
 | `ingest-freshness` stopped pinging | Whether the trader is running, and its log for `health ping not delivered`, which gives the cause. |
 | `worker-notices`: `INGEST GAP` | RelayDesk's Activity page for the period named, for calls and exits we never read. Then set `acknowledged_at` on its `ingest_gaps` row, or the next start repeats it. |
-| `worker-notices`: `EVENT REFUSED` | The Caller's recent messages in RelayDesk. We stored the event without its content, so nothing trades on it. If it is an exit, check who holds that trade. Then look up the error code in the PostgreSQL docs: a refusal repeats for every event with the same problem. |
+| `worker-notices`: `EVENT REFUSED` | The Caller's recent messages in RelayDesk. We stored the event without its content, so nothing trades on it. If it is an exit, check who holds that trade. Then look up the error code in the PostgreSQL docs: a refusal repeats for every event with the same problem. Last, [clear it](#clearing-a-refused-event). |
 | `worker-notices`: `FEED ADDED`, `FEED RENAMED`, `UNKNOWN FEED` | [RelayDesk feeds](relaydesk-feeds.md#when-an-alert-names-a-feed) |
 | `trader-notices`: `Still stale` | As for `ingest-freshness`. The outage or quiet spell has not ended. |
 
 While ingest is down, new callouts and exits do not arrive. Check open positions by hand.
+
+### Clearing a refused event
+
+It may have been an entry in any ticker. Until it is cleared, every exit of that Caller that names only a ticker is flagged instead of copied, and the 90-day cleanup keeps the event. Clear it once no later exit can mean it, because it was no trade or that trade is closed:
+
+```sql
+update ingest_verdicts set acknowledged_at = now()
+where code = 'refused_by_database'
+  and ingest_event_id = (select id from ingest_events where external_id = 'the-event-id');
+```
