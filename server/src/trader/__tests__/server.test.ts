@@ -619,6 +619,38 @@ describe('/api/settings', () => {
     expect(settings.slippagePct).toBe(3);
   });
 
+  describe('the trading switch', () => {
+    const switchTrading = (enabled: unknown) => send('POST', '/api/settings/trading', { enabled });
+
+    it('says what is missing instead of turning on', async () => {
+      const response = await switchTrading(true);
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toEqual({ error: expect.stringMatching(/entry amount/) });
+      expect((await harness.db.getSettings(ACCOUNT_ID)).tradingEnabled).toBe(false);
+    });
+
+    it('turns on once the amounts are set, and off without touching them', async () => {
+      const amounts = { entryPct: 2, closeOrTrimPct: 25, maxLossPct: 20 };
+      await send('PUT', '/api/settings', amounts);
+
+      expect((await switchTrading(true)).json()).toMatchObject({ settings: { ...amounts, tradingEnabled: true } });
+      expect((await switchTrading(false)).json()).toMatchObject({ settings: { ...amounts, tradingEnabled: false } });
+    });
+
+    it('is not moved by a settings save, which may not even name it', async () => {
+      harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, closeOrTrimPct: 25, maxLossPct: 20 });
+
+      expect((await send('PUT', '/api/settings', { tradingEnabled: false })).statusCode).toBe(400);
+      const saved = await send('PUT', '/api/settings', { entryPct: 3, closeOrTrimPct: 25, maxLossPct: 20 });
+      expect(saved.json()).toMatchObject({ settings: { tradingEnabled: true, entryPct: 3 } });
+    });
+
+    it('takes only a yes or a no', async () => {
+      expect((await switchTrading('on')).statusCode).toBe(400);
+    });
+  });
+
   it('PUT rejects unknown keys instead of silently stripping them', async () => {
     const response = await send('PUT', '/api/settings', { maxTradesperDay: 2 }); // typo'd casing
     expect(response.statusCode).toBe(400);
