@@ -413,6 +413,5 @@ Do not use the tooling on PR #16 for this:
 3. Do names keep grouping `signalId`s correctly? They did for the whole capture, but no field confirms it, and a rename would break it.
 4. What does `nextCursor` hold at the end of the list, and how long does a cursor stay valid?
 5. Does every entry that reaches a running bot get a socket frame? The live run had one example.
-6. What does `/api/signals/{id}/history` return? The path itself is inferred, and no body has been recorded.
 
 Commit only fixtures with invented ids, names, prices and message text. For what RelayDesk permits, see the Terms of Service section of the feasibility note in [PR #25](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/25).

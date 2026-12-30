@@ -33,7 +33,7 @@ let browser;
 let server;
 let skipReason;
 let requests = [];
-let answerBots;
+let answerActivity;
 
 const answerJson = (res, body) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
 const answerText = (res, body) => res.writeHead(400, { "content-type": "text/plain" }).end(body);
@@ -42,7 +42,7 @@ function serve(req, res) {
   if (req.url === "/page") return res.writeHead(200, { "content-type": "text/html" }).end("<title>stand-in</title>");
   if (!/^\/(?:api|elsewhere)/.test(req.url)) return res.writeHead(404).end();
   requests.push({ url: `https://${req.headers.host}${req.url}`, authorization: req.headers.authorization });
-  if (req.url === "/api/bots") return answerBots(res);
+  if (req.url === "/api/activity") return answerActivity(res);
   return answerJson(res, req.url === "/api/broker-connections" ? { account: BROKER_BODY } : { ok: true });
 }
 
@@ -100,9 +100,9 @@ async function plantFirebaseLogin({ accessToken, refreshToken, hasStore }) {
 /** DevTools takes `copy` away once the pasted line has run as far as its first `await`. */
 const PASTED = `(() => { const running = ${SCRIPT} delete window.copy; return running; })()`;
 
-async function pasteScript({ origin = RELAYDESK_ORIGIN, hasStore = true, bots = (res) => answerJson(res, []) } = {}) {
+async function pasteScript({ origin = RELAYDESK_ORIGIN, hasStore = true, activity = (res) => answerJson(res, []) } = {}) {
   requests = [];
-  answerBots = bots;
+  answerActivity = activity;
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   try {
     const page = await context.newPage();
@@ -139,24 +139,23 @@ function assertNoTokenPiece(output) {
 const browserTest = (name, run) => test(name, async (t) => (skipReason ? t.skip(skipReason) : run(t)));
 
 browserTest("reads only the allowed paths, signed in, and hides the token", async () => {
-  const { result, copied, output } = await pasteScript({ bots: (res) => answerJson(res, [{ name: "Invented Bot" }]) });
-  assert.equal(requests.length, 5);
+  const { result, copied, output } = await pasteScript({ activity: (res) => answerJson(res, [{ title: "Invented alert" }]) });
+  assert.equal(requests.length, 1);
   for (const { url, authorization } of requests) {
     assert.doesNotThrow(() => resolveAllowedUrl(url));
     assert.equal(authorization, `Bearer ${TOKEN}`);
   }
-  assert.deepEqual(result.endpoints["/api/bots"], { status: 200, body: [{ name: "Invented Bot" }] });
+  assert.deepEqual(result.endpoints["/api/activity"], { status: 200, body: [{ title: "Invented alert" }] });
   assert.deepEqual(copied.map((text) => JSON.parse(text)), [result]);
   assertNoTokenPiece(output);
 });
 
 browserTest("does not follow redirects, on the same site or to another one", async () => {
   for (const location of ["/api/broker-connections", "https://help.relaydesk.io/elsewhere", "https://example.test/elsewhere"]) {
-    const { result, output } = await pasteScript({ bots: (res) => res.writeHead(302, { location }).end() });
-    assert.equal(requests.length, 5, `followed a redirect to ${location}`);
+    const { result, output } = await pasteScript({ activity: (res) => res.writeHead(302, { location }).end() });
+    assert.equal(requests.length, 1, `followed a redirect to ${location}`);
     assert.ok(!output.includes(BROKER_BODY));
-    assert.match(result.endpoints["/api/bots"].error, /redirect/i);
-    assert.equal(result.endpoints["/api/profile"].status, 200);
+    assert.match(result.endpoints["/api/activity"].error, /redirect/i);
   }
 });
 
@@ -174,8 +173,8 @@ browserTest("hides a token the server repeats, whole, cut or encoded", async () 
     "wrapped over lines": (res) => answerJson(res, { message: TOKEN.match(/.{1,76}/g).join("\n") }),
     "without its header": (res) => answerJson(res, { payload, signature }),
   };
-  for (const [name, bots] of Object.entries(replies)) {
-    const { error, output } = await pasteScript({ bots });
+  for (const [name, activity] of Object.entries(replies)) {
+    const { error, output } = await pasteScript({ activity });
     assert.equal(error, undefined, name);
     assert.doesNotThrow(() => assertNoTokenPiece(output), name);
   }

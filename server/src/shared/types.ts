@@ -113,6 +113,9 @@ export const ExitPortionSchema = z.discriminatedUnion('kind', [
 
 export type ExitPortion = z.infer<typeof ExitPortionSchema>;
 
+export const RISK_LABELS = ['High Risk', 'Speculative'] as const;
+export type RiskLabel = (typeof RISK_LABELS)[number];
+
 export const CalloutSchema = z
   .object({
     isCallout: z.boolean(),
@@ -139,6 +142,12 @@ export const CalloutSchema = z
      * per-user `allowLottoTrades` setting decides whether to take it.
      */
     isLotto: z.boolean().optional(),
+    /** The feed is labelled High Risk or Speculative. */
+    isRisky: z.boolean().optional(),
+    /** The label behind `isRisky`, null when it is not risky. */
+    riskLabel: z.enum(RISK_LABELS).nullable().optional(),
+    /** The Caller stated no price. Whoever sizes the buy must set its limit from a quote; it is never a market order. */
+    unpriced: z.literal(true).optional(),
     /** For options this is the per-contract premium, NOT the strike. */
     limitPrice: z.number().positive().nullable(),
     /**
@@ -174,7 +183,10 @@ export const CalloutSchema = z
         (c.option !== null || c.tickerOnlyExit === true || (c.engine === 'jev' && c.action === 'sell'))) ||
       (c.assetType === 'equity' && c.option === null),
     { error: 'option fields must be present iff assetType=option' }
-  );
+  )
+  .refine((c) => !c.unpriced || (c.action === 'buy' && c.orderType === 'limit' && c.limitPrice === null), {
+    error: 'only a limit buy without a price can be unpriced',
+  });
 
 export type Callout = z.infer<typeof CalloutSchema>;
 

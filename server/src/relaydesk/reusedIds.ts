@@ -5,9 +5,8 @@
  */
 import { createHash } from 'node:crypto';
 
-import type { IngestEvent } from './types.js';
+import { isEntry, type IngestEvent } from './types.js';
 
-const ENTRY_EVENT_TYPE = 'entry';
 const VARIANT_HASH_LENGTH = 16;
 
 /** A change to one of these is worth a look. Others, such as bot counts, change as RelayDesk works on it. */
@@ -21,8 +20,6 @@ export interface ReusedId {
   /** Where the later version is stored, or null when only logged. */
   readonly storedAs: string | null;
 }
-
-const isEntry = ({ eventType }: EventIdentity): boolean => eventType === ENTRY_EVENT_TYPE;
 
 /** An entry's reason code can follow our own bots' results, so it does not count for entries. */
 const fingerprint = (identity: EventIdentity): string =>

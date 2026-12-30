@@ -20,7 +20,7 @@ function brokerWith(account: Partial<AlpacaAccount>): AlpacaBroker {
     tradingDelete: vi.fn(),
     dataGet: vi.fn(),
   };
-  return new AlpacaBroker(client);
+  return new AlpacaBroker(async () => client);
 }
 
 describe('AlpacaBroker.getAccount', () => {
@@ -42,9 +42,17 @@ describe('AlpacaBroker.getAccount', () => {
 
 describe('AlpacaBroker login failures', () => {
   const failingWith = (status: number): AlpacaBroker => {
-    const broker = brokerWith({});
-    vi.mocked(broker['client'].getAccount).mockRejectedValue(new AlpacaHttpError(status, 'denied'));
-    return broker;
+    const client: AlpacaHttpClient = {
+      paper: true,
+      getAccount: vi.fn(async () => {
+        throw new AlpacaHttpError(status, 'denied');
+      }),
+      tradingGet: vi.fn(),
+      tradingPost: vi.fn(),
+      tradingDelete: vi.fn(),
+      dataGet: vi.fn(),
+    };
+    return new AlpacaBroker(async () => client);
   };
 
   it('reads a 401 as the key being refused', async () => {

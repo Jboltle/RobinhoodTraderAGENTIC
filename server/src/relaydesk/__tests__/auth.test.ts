@@ -12,6 +12,7 @@ import {
   REFRESH_INTERVAL_MIN_MS,
   RelayDeskAuth,
   REQUEST_TIMEOUT_MS,
+  RETRY_AFTER_MAX_MS,
   RETRY_MAX_MS,
   RETRY_MIN_MS,
   SECURE_TOKEN_URL,
@@ -295,7 +296,8 @@ describe('background refresh', () => {
     expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
-  it('never waits longer than the retry cap', async () => {
+  it('backs off to the retry cap, short enough to catch an entry after an outage', async () => {
+    expect(RETRY_MAX_MS).toBeLessThanOrEqual(30_000);
     fetchMock.mockRejectedValue(new TypeError('fetch failed'));
     auth.start();
     await vi.advanceTimersByTimeAsync(HOUR_MS);
@@ -329,7 +331,8 @@ describe('background refresh', () => {
   it.each([
     ['seconds', () => '60', 60_000],
     ['a date', () => new Date(Date.now() + 60_000).toUTCString(), 60_000],
-    ['longer than the retry cap', () => '86400', RETRY_MAX_MS],
+    ['longer than our own backoff', () => '600', 600_000],
+    ['longer than its cap', () => '86400', RETRY_AFTER_MAX_MS],
   ])('waits as long as Retry-After asks: %s', async (_label, retryAfter, waitMs) => {
     vi.setSystemTime(new Date('2026-12-29T15:00:00.000Z'));
     fetchMock

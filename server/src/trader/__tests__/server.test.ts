@@ -1680,6 +1680,35 @@ describe('GET /api/stream', () => {
     }
   }, 10_000);
 
+  it('ends once its session does, so a password reset closes the tabs already open', async () => {
+    await harness.app.listen({ port: 0, host: '127.0.0.1' });
+    const { port } = harness.app.server.address() as { port: number };
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const abort = new AbortController();
+    const SESSION_CHECK_MS = 60_000;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/stream`, {
+        signal: abort.signal,
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      const received = response.text();
+
+      // A check that could not be made is not a session that ended.
+      vi.spyOn(harness.db, 'verifyAccessToken').mockRejectedValueOnce(new Error('db down'));
+      await vi.advanceTimersByTimeAsync(SESSION_CHECK_MS);
+      await harness.db.deleteSession(TOKEN);
+      harness.events.emitStage(ACCOUNT_ID, { messageId: 'still-open', ticker: 'AAPL', stage: 'executing' });
+
+      await vi.advanceTimersByTimeAsync(SESSION_CHECK_MS);
+      expect(await received).toContain('still-open');
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(0));
+    } finally {
+      abort.abort();
+      vi.useRealTimers();
+      await harness.app.close();
+    }
+  }, 10_000);
+
   describe('performance ticks', () => {
     // setInterval is faked once the server listens, so each test fires the
     // 10s performance timer and the 60s connection check by hand.

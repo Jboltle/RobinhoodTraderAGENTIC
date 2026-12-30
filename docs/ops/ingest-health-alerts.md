@@ -6,7 +6,7 @@ Ingest can stop without anything looking broken: the dashboard loads, `/health` 
 | --- | --- | --- | --- |
 | `worker-contact` | Is the ingest worker alive, reading its upstream and storing? | The ingest worker | No completed fetch for 5 minutes, at any hour, or the worker stops reporting |
 | `ingest-freshness` | Are rows landing in our database? | The trader | No new row for 60 minutes of market hours, or the trader stops reporting |
-| `worker-notices` | Is ingest missing a period? | The ingest worker | Each time a gap is found, and at every start until it is acknowledged. Also when a catch-up makes no progress for 10 minutes |
+| `worker-notices` | Is ingest missing a period, could it not store an event, or does a RelayDesk feed need a look? | The ingest worker | Each time a gap is found, and at every start until it is acknowledged. Also when a catch-up makes no progress for 10 minutes, for each event the database refuses, and for a [new, renamed or unknown feed](relaydesk-feeds.md) |
 | `trader-notices` | Is an outage still going on? | The trader | Each time ingest is still stale after another 60 market minutes |
 
 **Where they run.** Only in `callout-trader`, the Railway environment for the RelayDesk version, which deploys the `relaydesk` branch. Never set them on `production`: the live trader no longer gets callouts, so its alerts would fire constantly.
@@ -146,6 +146,18 @@ The query is `select captured_at from ingest_events order by captured_at desc li
 | `ingest-freshness` stopped pinging | Whether the trader is running, and its log for `health ping not delivered`, which gives the cause. |
 | `worker-notices`: `CATCH-UP STALLED` | RelayDesk's Activity page since the time named, for exits. Then the worker's log: 429s, failed fetches, or `an event breaks a database rule`. The worker keeps trying. |
 | `worker-notices`: `INGEST GAP` | RelayDesk's Activity page for the period named, for calls and exits we never read. Then set `acknowledged_at` on its `ingest_gaps` row, or the next start repeats it. |
+| `worker-notices`: `EVENT REFUSED` | After the first alert, later refusals come together every 5 minutes. The Caller's recent messages in RelayDesk. We stored the event without its content, so nothing trades on it. If it is an exit, check who holds that trade. Then look up the error code in the PostgreSQL docs: a refusal repeats for every event with the same problem. Last, [clear it](#clearing-a-refused-event). |
+| `worker-notices`: `FEED ADDED`, `FEED RENAMED`, `UNKNOWN FEED` | [RelayDesk feeds](relaydesk-feeds.md#when-an-alert-names-a-feed) |
 | `trader-notices`: `Still stale` | As for `ingest-freshness`. The outage or quiet spell has not ended. |
 
 While ingest is down, new callouts and exits do not arrive. Check open positions by hand.
+
+### Clearing a refused event
+
+It may have been an entry in any ticker. Until it is cleared, every exit of that Caller that names only a ticker is flagged instead of copied, and the 90-day cleanup keeps the event. Clear it once no later exit can mean it, because it was no trade or that trade is closed:
+
+```sql
+update ingest_verdicts set acknowledged_at = now()
+where code = 'refused_by_database'
+  and ingest_event_id = (select id from ingest_events where external_id = 'the-event-id');
+```

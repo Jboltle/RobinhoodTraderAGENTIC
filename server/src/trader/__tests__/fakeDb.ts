@@ -39,6 +39,7 @@ import type {
   MessageDisposition,
   PendingMessage,
   StoredCallout,
+  StoredPassword,
   StoredRecap,
   StoredRecapInsight,
   TraderDb,
@@ -176,6 +177,7 @@ export function createFakeDb(): FakeDb {
   const settings = new Map<string, ResolvedTradeSettings>();
   const trades: Array<{ accountId: string; decision: Decision; approvedAt?: string }> = [];
   const brokerTokens = new Map<string, PersistedState>();
+  const alpacaCredentials = new Map<string, import('../alpaca/credentials.js').AlpacaStoredCredentials>();
   /** Accounts with disconnected_at set: disconnected here, or found gone by a sync. */
   const disconnected = new Set<string>();
   const messages = new Map<string, FakeMessageRow>();
@@ -199,6 +201,8 @@ export function createFakeDb(): FakeDb {
   const allowedEmails = new Set<string>();
   /** Bearer token -> session; a null expiry never ends (addUser's tokens). */
   const sessions = new Map<string, { user: AuthUser; expiresAt: Date | null }>();
+  /** User id -> password. */
+  const passwords = new Map<string, StoredPassword>();
 
   const moveApproval = (
     accountId: string,
@@ -446,8 +450,17 @@ export function createFakeDb(): FakeDb {
     },
     async deleteBrokerTokens(accountId) {
       brokerTokens.delete(accountId);
+      alpacaCredentials.delete(accountId);
       disconnected.add(accountId);
       record('deleteBrokerTokens', accountId, undefined);
+    },
+    async getAlpacaCredentials(accountId) {
+      return record('getAlpacaCredentials', accountId, alpacaCredentials.get(accountId) ?? null);
+    },
+    async saveAlpacaCredentials(accountId, creds) {
+      alpacaCredentials.set(accountId, creds);
+      disconnected.delete(accountId);
+      record('saveAlpacaCredentials', accountId, undefined);
     },
 
     // ---- Shared --------------------------------------------------------------
@@ -763,10 +776,20 @@ export function createFakeDb(): FakeDb {
       selectedAccounts.set(userId, accountId);
       return true;
     },
-    async createSession(userId, token, expiresAt) {
+    async findPassword(email) {
+      const user = usersByEmail.get(email.trim().toLowerCase());
+      return (user && passwords.get(user.id)) ?? null;
+    },
+    async setPassword(userId, passwordHash) {
       const user = [...usersByEmail.values()].find((candidate) => candidate.id === userId);
       if (!user) throw new Error(`no user ${userId}`);
-      sessions.set(token, { user, expiresAt });
+      passwords.set(userId, { id: randomUUID(), hash: passwordHash, user });
+      for (const [token, session] of sessions) if (session.user.id === userId) sessions.delete(token);
+    },
+    async createSession(password, token, expiresAt) {
+      // The real insert fails on its foreign key.
+      if (passwords.get(password.user.id)?.id !== password.id) throw new Error('the password was replaced');
+      sessions.set(token, { user: password.user, expiresAt });
     },
     async deleteSession(token) {
       sessions.delete(token);

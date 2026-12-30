@@ -28,8 +28,12 @@ for (const environment of ["RelayDesk", "Callout-Trader", "staging", "Production
   });
 }
 
-test("callout-trader starts with only a database and the website", async () => {
-  assert.deepEqual(await resourceNames("callout-trader"), ["Postgres", "RobinhoodTraderWebsite"]);
+test("callout-trader includes enabled callout-trader services", async () => {
+  assert.deepEqual(await resourceNames("callout-trader"), [
+    "RobinhoodTradingServer",
+    "Postgres",
+    "RobinhoodTraderWebsite",
+  ]);
 });
 
 test("callout-trader's database has no public address", async () => {
@@ -42,4 +46,14 @@ test("Staging trades on paper only", async () => {
   const { resources = [] } = await evaluate("Staging", "plan");
   const trader = resources.flat().find((resource) => resource.name === "RobinhoodTradingServer");
   assert.deepEqual((trader as { variables?: Record<string, unknown> }).variables?.TRADE_EXECUTION_MODE, PAPER_ONLY);
+});
+
+const APPROVAL = { type: "literal", value: "approval" };
+
+test("callout-trader allows Robinhood connect and Alpaca paper", async () => {
+  const { resources = [] } = await evaluate("callout-trader", "plan");
+  const trader = resources.flat().find((resource) => resource.name === "RobinhoodTradingServer");
+  const variables = (trader as { variables?: Record<string, unknown> }).variables ?? {};
+  assert.deepEqual(variables.TRADE_EXECUTION_MODE, APPROVAL);
+  assert.deepEqual(variables.ALPACA_API_KEY, { type: "preserve" });
 });

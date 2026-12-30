@@ -16,8 +16,10 @@ import { connectPostgres } from '../shared/postgres.js';
 import { ActivityClient } from './activityClient.js';
 import { ActivityReader } from './activityReader.js';
 import { createRelayDeskAuth } from './auth.js';
+import { reportFeedChanges } from './feedAlerts.js';
 import { FetchRequests } from './fetchRequests.js';
 import { runIngest } from './ingest.js';
+import { createRefusalAlerts } from './refusedAlerts.js';
 import { regularCheck, toCheckIntervalMs } from './regularCheck.js';
 import { SignalFetches } from './signalFetches.js';
 import { SignalSocket } from './signalSocket.js';
@@ -50,8 +52,12 @@ function reportGaps(gaps: readonly IngestGap[], alerts: OneOffAlerts): void {
   void alerts.send(`INGEST GAP: RelayDesk events were never read ${listed}. Check RelayDesk for calls and exits.`);
 }
 
-async function openPostgresStore(): Promise<PostgresIngestStore> {
-  const store = new PostgresIngestStore(() => connectPostgres({ max: 1, connection: { options: CONNECTION_OPTIONS } }));
+async function openPostgresStore(alerts: OneOffAlerts): Promise<PostgresIngestStore> {
+  const store = new PostgresIngestStore(
+    () => connectPostgres({ max: 1, connection: { options: CONNECTION_OPTIONS } }),
+    (changes) => reportFeedChanges(changes, alerts),
+    createRefusalAlerts(alerts)
+  );
   await store.assertReady();
   return store;
 }
@@ -77,10 +83,10 @@ async function main(): Promise<void> {
   const shutdown = new AbortController();
   stopOnSignal(shutdown);
 
-  const postgresStore = isDryRun ? null : await openPostgresStore();
+  const alerts = createOneOffAlerts(isDryRun ? null : noticePingUrl());
+  const postgresStore = isDryRun ? null : await openPostgresStore(alerts);
   const health = startWorkerHealth(isDryRun ? null : workerPingUrl());
   try {
-    const alerts = createOneOffAlerts(isDryRun ? null : noticePingUrl());
     const reader = new ActivityReader({
       source: new ActivityClient({ auth }),
       store: postgresStore ?? new MemoryIngestStore(),
