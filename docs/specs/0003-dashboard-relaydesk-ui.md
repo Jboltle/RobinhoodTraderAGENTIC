@@ -1421,7 +1421,7 @@ Two buys of one contract can follow different rules, for example after [Copy set
 | The buys | What a trim does | Example |
 | --- | --- | --- |
 | One copies the Caller's exits, the other uses own exits | Only the buys that copy count toward the %, and only they are sold. The contract that stays is one of theirs | 4 and 4 at 25%: sells 1 of 4 |
-| Both copy, with a different trim % | **The newest buy sets the %** for the whole position: the newest one the trim reaches, that copies exits and still has contracts or may still fill | 4 saved at 25% and a newer 4 at 50%: sells 4 of 8, all from the older buy |
+| Both copy, with a different trim % | **The newest buy sets the %** for the whole position: the newest one the trim reaches, that copies exits and still has contracts or may still fill. A buy marked ["not found"](#a-buy-that-shows-up-late) sets nothing until it is found | 4 saved at 25% and a newer 4 at 50%: sells 4 of 8, all from the older buy |
 
 - **Only the trim % is shared.** Targets, stops and Max Loss follow each buy's own rules, and a "fully out" closes every buy that copies exits.
 - **So a new buy can change how an older one is trimmed**, although the older one keeps its earlier rules. The [open position](#dashboard-open-position) and the [copy review](#positions-already-open-on-the-destination) both say so.
