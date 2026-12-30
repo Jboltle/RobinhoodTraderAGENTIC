@@ -204,7 +204,6 @@ Portfolio value, open positions, and P/L in $ and % for each position also stay.
 | Still needed by | What it uses | What to do |
 | --- | --- | --- |
 | Broker stops (`stops.ts`), to leave out expired contracts | `isoDateEt` from `book/ladder.ts` | Move it to a shared date file |
-| Own targets, for a broker with no option prices; the check of a new entry against the market | The shared prices in `broker/quotes.ts`, read with any user's login | Replace with the [account's own broker](#whose-prices-are-used). Nothing else needs the shared prices once the book is gone |
 | Trailing and breakeven stops | The highest price since the user's fill | `trades.peak_price`, written by the check of own exits. The book's peak starts at the Caller's entry, so it is the wrong number |
 | Matching an exit to a Caller's [one open trade](#exits-from-messages) | The Caller's entries and closes | Read the stored events. The book has a similar lookup (`findTrackedOpen`); don't build on it |
 | Approve, reject | `decisionsByMessageId` in `db.ts` | Keep. The book's route used it too |
@@ -366,12 +365,17 @@ For each purchase that a sale touched: **(sale price − purchase price) × cont
 
 ### Whose prices are used
 
-**Open profit, My positions, Max Loss, own targets and close settings use only the user's own connected broker**, the one that holds the position. The check of a new entry uses the broker that would buy it. Another user's login is never asked, and no price is shared between users. This is our default, not the owner's decision.
+**Only the account's own broker counts.** Open profit, My positions, Max Loss, own targets and close settings use the broker that holds the position. The check of a new entry uses the broker that would buy it. Another user's login is never asked, and the user's own second broker doesn't fill in either. This is our default, not the owner's decision. [Caller results](#keeping-one-users-prices-from-another) have their own rule, because nothing is traded on them.
 
 - Users connect Alpaca or Robinhood, and both price options, so borrowing a price isn't needed. As we read both brokers' terms, it isn't allowed either.
 - **If that broker gives no price, the page says so:** "no price" beside the position, and "1 position not counted" beside open profit.
 - **Max Loss then can't judge the position, and tells the user** under [Needs attention](#activity-rules). It never uses another user's price, the Caller's price or an old one.
-- An entry that can't be checked is handled as today when no price can be read.
+- **A new entry without a price from that broker:**
+
+| The Caller's price | What happens |
+| --- | --- |
+| Stated | The buy goes out with the Caller's price as its limit, as always. The trade says "Not checked: your broker gave no price." On an account that asks first, it says so before the click |
+| None either | No order, also with buying at the live price on. The code is `no_quote`, or `no_stated_price` where the account skips callouts with no price. One that is already waiting can't be approved until there is a live price |
 
 ### How each case counts
 
@@ -454,7 +458,7 @@ Layout only. Colors and spacing come from the tokens in [`client/src/styles.css`
 |              |                                                                                                         |
 |              | Time   Caller      Side  Contract             Caller $  State           What happened                   |
 |              | -----------------------------------------------------------------------------------------------         |
-| +----------+ | 10:42  (o) Avery   BUY   NVDA $150 call 1/15  $2.40     needs approval  Buy 2, limit $2.45, $490        |
+| +----------+ | 10:42  (o) Avery   BUY   NVDA $150 call 1/15  $2.45     needs approval  Buy 2, limit $2.45, $490        |
 | | Alpaca   | | 10:31  (o) Jordan  SELL  SPY $600 put 12/30   -         filled          Sold 3 @ $1.10                  |
 | | PAPER on | | 10:12  (o) Riley   BUY   TSLA $480 call 1/8   no price  skipped         [No price] Riley gave no price. |
 | | $25,310  | | 10:05  (o) Avery   -     -                    -         check this      You hold AMD $140 call: an exit?|
@@ -488,7 +492,7 @@ Layout only. Colors and spacing come from the tokens in [`client/src/styles.css`
 | The message                                                |
 | +--------------------------------------------------------+ |
 | | (o) Avery   #alerts                              10:42 | |
-| | "NVDA 1/15 150C 2.40"                                  | |
+| | "NVDA 1/15 150C 2.45"                                  | |
 | +--------------------------------------------------------+ |
 |                                                            |
 | Avery's settings > *                                       |
@@ -955,7 +959,7 @@ When buys from one Caller that copy exits have a different trim %, the position 
 ```text
 | Caller      | Contract            | Side | Qty | Ours   | Theirs       | Live   | Time  | Outcome          |
 |-------------|---------------------|------|-----|--------|--------------|--------|-------|------------------|
-| (o) Avery   | NVDA $150 call 1/15 | BUY  | 2   | $2.45  | $2.40        | -      | 10:42 | Reject / Approve |
+| (o) Avery   | NVDA $150 call 1/15 | BUY  | 2   | $2.45  | $2.45        | -      | 10:42 | Reject / Approve |
 | (o) Jordan  | SPY $600 put 12/30  | SELL | 3   | $1.10  | -            | -      | 10:31 | filled @ $1.10   |
 | (o) Avery   | AMD $140 call 1/8   | BUY  | 1   | $1.90  | $1.88  +1.1% | +12.4% | 09:51 | filled @ $1.90   |
 ```
@@ -974,7 +978,7 @@ When buys from one Caller that copy exits have a different trim %, the position 
 | | Time   Caller     Side  Co…> | |   |                                  |
 | | 10:42  (o) Avery  BUY   NVD… | |   | The message                      |
 | | 10:31  (o) Jordan SELL  SPY… | |   | (o) Avery                  10:42 |
-| | 10:12  (o) Riley  BUY   TSL… | |   | "NVDA 1/15 150C 2.40"            |
+| | 10:12  (o) Riley  BUY   TSL… | |   | "NVDA 1/15 150C 2.45"            |
 | +------------------------------+ |   |                                  |
 +----------------------------------+   +----------------------------------+
 ```
@@ -1093,11 +1097,13 @@ The first seven rows win over the rest, and a buy that is or was not found wins 
 - **Sizes shown are always this account's own.** A count such as "100 shares" appears only inside the original message. It is not in the table, the order box or the API.
 - **An order to check stays until the trader finds out what happened to it.** It can't be dismissed, because the order may exist and still holds its contracts. An exit that waits for that order is shown with it.
 - **Sending a sale again is the same sale**, under the same order id, as in PR #18. Its contracts stay taken while it waits. Reject says before the click: "This sends nothing, but the first order may still arrive. Until we know, only max loss can sell these contracts from here."
-- **Needs attention also lists what has no alert of its own**: a notice opened by a [gap](#exits-to-check), a sale by the user's own rules that needs checking, a sale that makes up for a Caller's Sell after [a late buy](#a-buy-that-shows-up-late), and a Max Loss that is blocked by the user's own buy at the broker or has no price to go by. Activity has no row for these.
+- **Needs attention also lists what has no alert of its own**: a notice opened by a [gap](#exits-to-check), a sale by the user's own rules that needs checking, a sale that makes up for a Caller's Sell after [a late buy](#a-buy-that-shows-up-late), and a Max Loss that is blocked by the user's own buy at the broker or has no price to go by, and a broker that needs a new login. Activity has no row for these.
 - **A blocked Max Loss says what to do:** "Your max loss couldn't sell NVDA $150 call 1/15. A buy you placed at Robinhood yourself is in the way, and we never cancel those. Cancel it in the Robinhood app, or sell there." It leaves the list once Max Loss has sold or nothing is held any more. The operator is alerted too.
-- **A Max Loss without a price is listed too**, after 2 minutes without one while the market is open: "Your max loss can't watch NVDA $150 call 1/15: Robinhood gives no price for it. Sell it yourself if you want out." It comes once, with Close beside it, and goes when a price is back or nothing is held any more.
+- **A Max Loss without a price is listed too**, after 2 minutes without one in market hours: "Your max loss can't watch NVDA $150 call 1/15: Robinhood gives no price for it. Sell it yourself if you want out." There is one item per contract, with Close beside each position in it: "Avery, 2 held" and "Jordan, 1 held". It goes when a price is back or nothing is held any more. No text message is sent.
+- **If the broker needs a new login, the list shows that instead**, as one item: "Robinhood needs you to sign in again. Trading is stopped." with Reconnect. The items for missing prices stay hidden until the login works.
 - A call that two followed Callers post has a row for each, and each is bought.
 - A risky callout that was bought says so in the order box: "Risky: 1 instead of 2, to stay under $253."
+- A buy that could not be checked says so in the order box, while it waits and afterwards: "Not checked: your broker gave no price."
 - An order cancelled after a partial fill stays in Trades and shows the filled quantity.
 - **The row of an update says how things stood when it came**, and doesn't change when more fills. What is still waiting is on the buy's own row, which follows the order. Its State stays "partly filled" after an update.
 - "You don't follow" is judged against Following *now*. Following is not stored per alert, so the row must not claim to know what it was at the time.
@@ -1638,11 +1644,11 @@ Needed for the decisions above:
 27. **A sale's fill is saved with its real price and time.** `filledAt` is set today only when an order filled completely, and to the time we noticed. A sale that filled in part needs it too, with the broker's time where it gives one. Every adapter gives only a real fill price, or none. The Robinhood reader takes the order's `price` when there is none, which must stop.
 28. **A buy that was found late stays recognizable.** `not_found_at` is cleared once it is found, so the trader also saves `foundLateAt` in `order_payload`: the time on our clock when we found it, not when it filled. Without it, "This buy went through after all" can't be shown after a reload. The orders that could be a buy are kept in memory from the trader's last check, about 15 seconds apart, and pushed to the account when they change.
 29. **Exits deal with buys that are still open**, by the [rules above](#exits-while-a-buy-is-still-open): what each exit cancels, and a limit sale beside a buy that stays open. The trader never cancels an order it didn't place.
-30. **A buy that an exit cancelled keeps the reason**, as `cancelledFor` in its `order_payload`: `max_loss`, `button`, `stop`, `time`, `end_of_day`, `caller_sell` or `caller_trim`. Without it the row can only say "Order cancelled". A Max Loss sale blocked by the user's own buy needs a mark too, and so does a position that Max Loss has no price for, so that Needs attention can list and count them.
+30. **A buy that an exit cancelled keeps the reason**, as `cancelledFor` in its `order_payload`: `max_loss`, `button`, `stop`, `time`, `end_of_day`, `caller_sell` or `caller_trim`. Without it the row can only say "Order cancelled". A Max Loss sale blocked by the user's own buy needs a mark too, so that Needs attention can list and count it.
 31. **Callouts and their steps are saved** for [Caller results](#caller-results), in the same transaction as the verdict, unclear exits included. They must never delay or decide a trade. The mapper also has to return the prices it skips today: the price of each sale, the average of everything sold, the entry on a "sold all" card, and a new average. A price it can't read leaves that field empty and never changes the verdict.
 32. **Closing prices are read per user**, every evening and once after a broker is connected. Prices of open callouts are read with the viewer's own login only.
 33. **The saved capture fills in the past**, into the callout tables only, never into the trader's queue: an old exit there could sell something a user holds. It goes straight into the private database, never into this repository.
-34. **Prices come from the account's own broker only**, by [Whose prices are used](#whose-prices-are-used). Today the check of a new entry asks the first connected login that answers, whoever it belongs to, and uses that answer for everyone. Own targets would do the same on a broker that doesn't price options. Both change together with connecting your own Alpaca or Robinhood.
+34. **Prices come from the account's own broker only**, by [Whose prices are used](#whose-prices-are-used). Today the check of a new entry asks the first connected login that answers, whoever it belongs to, and uses that answer for everyone. Own targets would do the same on a broker that doesn't price options. A buy that could not be checked keeps a mark, `isUnchecked` in its `order_payload` (our proposal), or the row can't say so after a reload. A contract that Max Loss has no price for is saved in `missing_prices`. All of this changes together with connecting your own Alpaca or Robinhood.
 
 ## Rules per broker
 
@@ -1989,8 +1995,18 @@ interface AttentionList {
   buysToMatch: { trade: TradeItem; orders: PossibleOrder[] }[]
   /** Max Loss sales that a buy the user placed at the broker is blocking. */
   blockedMaxLoss: TradeItem[]
-  /** Positions Max Loss can't watch, because their broker gives no price. */
-  unpricedMaxLoss: { accountId: string; ticker: string; option: OptionContract | null; quantity: number; since: string }[]
+  /** Contracts Max Loss can't watch, because the broker gives no price. Empty while needsSignIn is true. */
+  missingPrices: MissingPrice[]
+  /** The broker needs a new login. Counts as one. */
+  needsSignIn: boolean
+}
+
+interface MissingPrice {
+  ticker: string
+  option: OptionContract | null
+  since: string
+  /** Each position in this contract, for Close. The Caller is null when no purchase is recorded. */
+  held: { tradeId: string | null; caller: Alert['caller'] | null; quantity: number }[]
 }
 
 interface PossibleOrder {
@@ -2273,7 +2289,7 @@ The existing stream ([`client/src/lib/stream.ts`](../../client/src/lib/stream.ts
 - The client opens the stream first, then loads the first page, so nothing falls in between. After that it loads a page only for "Load older", a change of "Whose activity", or a reconnect.
 - **Everyone** reads 100 rows from an index on `(listed_at, id)`. **Following** and one Caller read at most 100 rows per Caller in scope from an index on `(caller_id, listed_at, id)`, then keep the newest 100. Neither depends on how much history there is. `listed_at` is a stored column.
 - The account's outcomes for those 100 alerts come from one lookup on the unique key `(account_id, ingest_event_id)`.
-- **Only Needs attention is counted on the server**, from three partial indexes: approvals waiting, open notices, and orders still `sending`, of which it counts those that need checking. A Max Loss that is blocked or has no price counts too, once it has [its mark](#what-must-change). The other tabs count the rows the browser holds.
+- **Only Needs attention is counted on the server**, from three partial indexes: approvals waiting, open notices, and orders still `sending`, of which it counts those that need checking. A blocked Max Loss counts too, once it has [its mark](#what-must-change). So does each row of `missing_prices` with `told_at` set, or, while the broker needs a new login, that login as one in their place. The other tabs count the rows the browser holds.
 - After a lost connection the client waits a random 1 to 10 s, doubling up to 60 s. Otherwise a deploy would bring every dashboard back in the same second. No data for 45 s, two missed heartbeats, counts as lost.
 - While the stream is down the client polls the first page every 60 s, give or take 20%. While it is up, it does not poll. `@fastify/etag` keeps answering 304 when nothing changed. `feedVersion`, which hashes 100 rows on each poll, goes away with `/api/callouts`.
 
@@ -2378,7 +2394,7 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 
 ### What the schema needs
 
-The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `120db88`, except `held_before` on `caller_trims` and the three tables for [Caller results](#caller-results). It has no tables for the simulated book or for recaps, and needs none.
+The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `120db88`, except `held_before` on `caller_trims`, the three tables for [Caller results](#caller-results), and `missing_prices`. It has no tables for the simulated book or for recaps, and needs none.
 
 | Addition | For |
 | --- | --- |
@@ -2427,6 +2443,7 @@ Names and columns, the same as PR #23's at that commit:
 | `callouts`, not in PR #23 yet | Shared by all users: Caller, risk label, contract, opened and closed times, state, the reason it isn't counted, entry, posted exit and return, what the posted sales add to the exit, and the share never sold. No broker's price, and no result made with one |
 | `callout_steps`, not in PR #23 yet | Shared: one row per message and callout, with its kind, amounts and stated prices. It has to outlive the event it came from |
 | `viewer_closing_prices`, not in PR #23 yet | Private: `user_id`, `account_id`, `symbol`, `kind` (`stock`, `index`), `trading_day`, `price`, `basis` (`official_close`, `last_regular_trade`, `index_value`), `source_id`, `read_at`. One row per user, symbol and day, and the account must belong to that user |
+| `missing_prices`, not in PR #23 yet | One row per account and contract that Max Loss has no price for: `account_id`, `symbol`, `option`, `since`, `told_at`. `told_at` is set after 2 minutes without a price in market hours. Only rows that have it are listed and counted. The row goes when a price is back or nothing is held |
 | `broker_connect_attempts` | `id`, `user_id`, `session_hash`, `account_id` (null for a new one until it is connected), `broker`, `environment`, `state_hash`, `secrets` (encrypted: the PKCE verifier and client details), `status`, `error_code`, `created_at`, `expires_at`, `used_at` |
 | `missed_exit_notices` | `id`, `account_id`, `caller_id`, `latest_event_id`, `ingest_gap_id`, `message_count`, `opened_at`, `closed_at`; an open one has an event, a gap or both; unique on `(account_id, caller_id)` while `closed_at` is null |
 | `trades`, buys only | adds `open_quantity numeric`, `peak_price numeric` (the highest price seen since the fill), and `exit_rules jsonb`, null by default, holding a complete `ExitRules` with off written as 0 |
@@ -2562,8 +2579,10 @@ A table check sees one row, so the five checks above cover the account's own set
 124. After a disconnect, past results stay as they were. After connecting a first broker, past closing prices are filled in once, and "At least" goes when none is missing.
 125. A contract that expired today says "Expired, result tonight" until its closing price is saved. The current price is never used for it.
 126. A Caller posts "sold 10 of 10" twice, and "Close or trim" updates in between: one callout, one result, and the updates change nothing.
-127. Two users hold the same contract, and only one user's broker gives a price. The other's position says "no price", its open profit says "1 position not counted", and their Max Loss sells nothing. After 2 minutes that user, and nobody else, sees it under Needs attention. No request goes out with the first user's login.
+127. Two users hold the same contract, and only one user's broker gives a price. The other's position says "no price", its open profit says "1 position not counted", and their Max Loss sells nothing. After 2 minutes in market hours that user, and nobody else, sees it under Needs attention, and gets no text message. No request goes out with the first user's login. The same holds for one user with two brokers: the second doesn't fill in for the first.
 128. A new entry is checked separately for each account, with its own broker. No text that one user sees holds a price read with another user's login.
+129. The broker gives no price and the Caller stated $2.45: the buy goes out with a limit of $2.45, and the trade says "Not checked: your broker gave no price.", also after a reload. With no price from the Caller either, nothing is sent and the code is `no_quote`, with buying at the live price on. One that was already waiting can't be approved until there is a live price.
+130. Two Callers' positions in one contract without a price make one item, with a Close for each. It goes when a price is back or both are closed. While the broker needs a new login, only the sign-in item shows and counts.
 
 ## Testing Decisions
 
@@ -2632,7 +2651,9 @@ The owner did not decide these. Each can be changed without redoing other work.
 | With own exits, does the Caller's sell cancel a buy that has not filled? | Yes. It sells nothing that has filled |
 | Does an exit that closes a purchase cancel what it is still waiting to buy? | Yes, first, the Close button included. Otherwise the user could buy more just after getting out |
 | Which buys does Max Loss cancel? | Every open one our trader placed in that contract, from any Caller. Never one the user placed at the broker |
-| Whose prices do open profit and Max Loss use? | Only the user's own connected broker's. Without a price the page says so, and Max Loss alerts the user |
+| Whose prices do open profit, exits and the check of a new entry use? | Only the account's own broker's, never another user's or the user's other broker's |
+| Is an entry bought when that broker gives no price? | Yes, with the Caller's price as the limit, and marked "Not checked". Without a price from either, no |
+| What does Max Loss do without a price? | It tells the user under Needs attention after 2 minutes in market hours, without a text message |
 | When do a Caller's average and P&L appear? | Once the viewer has a closing price for 90% of the unsold callouts in the period |
 | Which Callers does the P&L from callouts list? | All of them, the followed ones first |
 | Which day does a callout belong to? | The New York day it closed or expired |
