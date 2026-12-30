@@ -100,6 +100,18 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual((found["unsold valued at expiration"]["win"], found["unsold valued at expiration"]["loss"]), (2, 2))
         self.assertEqual(self.report["expiry"]["closing prices needed (stock and day)"], 2)
 
+    def test_index_callouts_are_counted_per_caller(self):
+        sys.path.insert(0, HERE)
+        from check_results import expiry_counts
+        from check_management import seconds
+        def expired(ticker, date):
+            return {"price": 1.0, "closed": None, "sold": None, "trims": 0, "trade": {"ticker": ticker}, "expires": seconds(f"{date}T23:59:59Z")}
+        found = expiry_counts([expired("SPXW", "2026-12-08"), expired("SPX", "2026-12-18"), expired("TSLA", "2026-12-08"), expired("TSLA", "2026-12-08")], seconds("2026-12-29T00:00:00Z"))
+        self.assertEqual((found["expired callouts"], found["closing prices needed (stock and day)"], found["on an index"]), (4, 3, 2))
+        self.assertEqual(found["on an index, monthly date, could settle on the opening value"], 1)
+        self.assertEqual(self.report["expiry_by_caller"]["Caller 1"], self.report["expiry"])
+        self.assertEqual(self.report["expiry_by_caller"]["Caller 2"]["expired callouts"], 0)
+
     def test_the_value_at_expiration(self):
         sys.path.insert(0, HERE)
         from check_results import value_at_expiration

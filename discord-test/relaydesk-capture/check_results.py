@@ -182,6 +182,19 @@ def methods(trades, end, closes):
             "unsold valued at expiration": spread([v for v in valued if v is not None]) if closes else "needs --closes", "not counted": dict(missed)}
 
 
+def closes_needed(trades, end):
+    unsold = [t for t in trades if outcome(t, end).startswith("expired")]
+    return unsold, sorted({(t["trade"]["ticker"], expiry_date(t).isoformat()) for t in unsold})
+
+
+def expiry_counts(trades, end):
+    unsold, needed = closes_needed(trades, end)
+    index = [t for t in unsold if t["trade"]["ticker"] in INDEXES]
+    return {"expired callouts": len(unsold), "closing prices needed (stock and day)": len(needed), "different stocks": len({t for t, _ in needed}),
+            "days": len({d for _, d in needed}), "on an index": len(index),
+            "on an index, monthly date, could settle on the opening value": sum(t["trade"]["ticker"] in MORNING_INDEXES and is_third_friday(expiry_date(t)) for t in index)}
+
+
 def result_kind(trade):
     change = trade["exit"] - trade["cost"]
     return "win" if change > 0.0001 else "loss" if change < -0.0001 else "break-even"
@@ -365,15 +378,10 @@ def main():
             ours = (trade["exit"] / trade["cost"] - 1) * 100
             recap["counted callout: recap % " + ("equals the result" if abs(shown - ours) <= 2.5 else "is above the result" if shown > ours else "is below the result")] += 1
 
-    unsold = [t for t in trades if outcome(t, end).startswith("expired")]
-    needed = sorted({(t["trade"]["ticker"], expiry_date(t).isoformat()) for t in unsold})
+    unsold, needed = closes_needed(trades, end)
     if options.write_needed:
         with open(options.write_needed, "w", newline="", encoding="utf-8") as file:
             csv.writer(file).writerows(needed)
-    index = [t for t in unsold if t["trade"]["ticker"] in INDEXES]
-    expiry = {"expired callouts": len(unsold), "closing prices needed (stock and day)": len(needed), "different stocks": len({t for t, _ in needed}),
-              "days": len({d for _, d in needed}), "on an index": len(index),
-              "on an index, monthly date, could settle on the opening value": sum(t["trade"]["ticker"] in MORNING_INDEXES and is_third_friday(expiry_date(t)) for t in index)}
 
     groups = sorted({t["group"] for t in trades} | {g for g in by_caller if g}, key=lambda g: (-sum(t["group"] == g for t in trades), g))
     alias = {g: f"Caller {n}" for n, g in enumerate(groups, 1)}
@@ -392,7 +400,7 @@ def main():
         "expiration_recaps": dict(recap),
         "recaps_by_caller": {alias.get(g, "feed without entries"): n for g, n in recaps_by.most_common()},
         "expired_callouts_named_in_a_recap": dict(C(alias[t["group"]] for t in unsold if id(t) in recap_of)),
-        "expiry": expiry, "methods": {"everyone": methods(trades, end, closes), **{alias[g]: methods([t for t in trades if t["group"] == g], end, closes) for g in groups}},
+        "expiry": expiry_counts(trades, end), "expiry_by_caller": {alias[g]: expiry_counts([t for t in trades if t["group"] == g], end) for g in groups}, "methods": {"everyone": methods(trades, end, closes), **{alias[g]: methods([t for t in trades if t["group"] == g], end, closes) for g in groups}},
     }, indent=1))
 
 
