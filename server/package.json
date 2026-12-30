@@ -19,7 +19,7 @@
     "connect": "tsx src/scripts/rhConnect.ts",
     "password:set": "tsx src/scripts/setPassword.ts",
     "auth:reset": "tsx src/scripts/rhResetAuth.ts",
-    "postinstall": "patch-package",
+    "postinstall": "patch-package --error-on-fail",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:parse-callout": "tsx src/scripts/parseCalloutPlayground.ts",
