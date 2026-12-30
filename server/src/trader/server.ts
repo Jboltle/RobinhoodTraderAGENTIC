@@ -10,7 +10,7 @@
  */
 import fastifyCors from '@fastify/cors';
 import fastifyEtag from '@fastify/etag';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 
 import { createLogger } from '../shared/logger.js';
@@ -34,7 +34,14 @@ import {
   viewOf,
   type BookPeriod,
 } from './book/ladder.js';
-import type { ApprovalOutcome, AuthUser, StoredCallout, TraderDb, UnusableAccount } from './db.js';
+import {
+  databaseErrorReason,
+  type ApprovalOutcome,
+  type AuthUser,
+  type StoredCallout,
+  type TraderDb,
+  type UnusableAccount,
+} from './db.js';
 import type { TraderEvents } from './events.js';
 import { stillHeld, type OpenOptionLot } from './lots.js';
 import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
@@ -188,6 +195,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (request.method === 'GET' && request.url.startsWith('/api/') && !reply.getHeader('cache-control')) {
       reply.header('cache-control', 'private, no-cache');
     }
+  });
+
+  // Fastify would answer with the error's own message, and a failed query's repeats its values.
+  fastify.setErrorHandler((err: FastifyError, request, reply) => {
+    if (err.statusCode !== undefined && err.statusCode < 500) return reply.send(err);
+    log.error('request failed', { route: request.routeOptions.url, error: databaseErrorReason(err) });
+    return reply.status(500).send({ error: 'Something went wrong. Try again.' });
   });
 
   registerAuth(fastify, deps.db);

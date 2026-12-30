@@ -55,8 +55,13 @@ export function createAlpacaAdapter(options: {
           if (own === null) throw new BrokerUnavailableError('stored Alpaca keys could not be used');
           return own;
         }
-        if (options.deploymentClient) return options.deploymentClient;
-        throw new BrokerUnavailableError('no Alpaca keys for this account');
+        // The deployment's keys serve only the account they belong to: a row whose
+        // own keys are missing or unreadable must never trade as someone else.
+        const shared = options.deploymentClient;
+        if (shared?.paper === account.isPaper && (await shared.getAccount()).id === account.externalAccountId) {
+          return shared;
+        }
+        throw new BrokerUnavailableError('no usable Alpaca keys for this account: connect it again');
       };
       return {
         session: new AlpacaSession(),
