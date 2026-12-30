@@ -61,7 +61,7 @@ $expand$`,
   },
   {
     name: '20260924120000_message_claims',
-    sql: `alter table if exists public.messages
+    sql: `alter table public.messages
   add column if not exists claimed_at timestamptz,
   add column if not exists claimed_by text`,
   },
