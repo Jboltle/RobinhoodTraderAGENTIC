@@ -1619,6 +1619,246 @@ select pg_temp.assert_refused(
     values (pg_temp.id('a2'), 'session-3', 'robinhood', 'live', 'state-1')$$, 'broker_connect_attempts_state_hash_key');
 update public.broker_connect_attempts set status = 'connected', account_id = pg_temp.id('b5'), secrets = null;
 
+-- Caller results ----------------------------------------------------------------
+-- cf1 posts on two signals, cf2 on one. All prices are invented.
+
+insert into public.callers (id, name_key, display_name) values
+  (pg_temp.id('cf1'), 'results', 'Results'), (pg_temp.id('cf2'), 'quiet', 'Quiet');
+insert into public.caller_signals (signal_id, signal_name, risk_label, caller_id, last_seen_at) values
+  ('signal-cf1', 'Results', null, pg_temp.id('cf1'), now()),
+  ('signal-cf1-risky', 'Results - High Risk', 'High Risk', pg_temp.id('cf1'), now()),
+  ('signal-cf2', 'Quiet', null, pg_temp.id('cf2'), now());
+
+-- README, "Saving a step": opens a callout, or joins the open one.
+create function pg_temp.open_callout(signal text, strike numeric, expires date default '2026-12-04',
+                                     underlying text default 'SPY', kind text default 'stock') returns uuid
+  language sql as $$
+  insert into public.callouts (caller_id, signal_id, symbol, option_type, strike, expiration,
+                               underlying, underlying_kind, opened_at)
+  select caller_id, signal, 'SPY', 'call', strike, expires, underlying, kind, '2026-12-01 15:00Z'
+    from public.caller_signals where signal_id = signal
+  on conflict (signal_id, symbol, option_type, strike, expiration) where finished_at is null
+  do update set updated_at = now()
+  returning id
+$$;
+
+create temporary table results as
+  select pg_temp.open_callout('signal-cf1', 500) as sold, pg_temp.open_callout('signal-cf1', 510) as part_sold,
+         pg_temp.open_callout('signal-cf1', 520) as never_sold;
+select pg_temp.assert(
+  pg_temp.open_callout('signal-cf1', 500) = (select sold from results), 'an entry in an open contract joins its callout');
+
+insert into public.callout_steps (callout_id, external_id, kind, stated_at, price)
+  select sold, 'results-entry', 'entry', '2026-12-01 15:00Z', 1 from results;
+select pg_temp.assert_refused(
+  $$insert into public.callout_steps (callout_id, external_id, kind, stated_at, price)
+    select never_sold, 'results-entry', 'entry', now(), 1 from results$$, 'callout_steps_one_entry_uidx');
+insert into public.callout_steps (callout_id, external_id, kind, stated_at, sold_total, position_size, average_of_all_sold, closes_position)
+  select sold, 'results-sale', 'sale', '2026-12-03 02:00Z', 12, 10, 1.45, true from results;
+select pg_temp.assert_refused(
+  $$insert into public.callout_steps (callout_id, external_id, kind, stated_at, closes_position)
+    select sold, 'results-sale', 'sale', now(), true from results$$, 'callout_steps_pkey');
+insert into public.callout_steps (callout_id, external_id, kind, stated_at)
+  select unnest(array[part_sold, never_sold]), 'results-unclear', 'unclear_exit', '2026-12-02 15:00Z' from results;
+insert into public.callout_steps (callout_id, external_id, kind, stated_at, new_average)
+  select part_sold, 'results-average', 'average', '2026-12-02 15:00Z', 1.5 from results;
+insert into public.callout_steps (callout_id, external_id, kind, stated_at, gain_pct, closes_position)
+  select never_sold, 'results-percent', 'sale', '2026-12-02 15:00Z', -20, true from results;
+select pg_temp.assert_refused(
+  format($$insert into public.callout_steps (callout_id, external_id, stated_at, kind, %s)
+           select sold, 'results-bad', now(), %s from results$$, columns, given), refused_by)
+  from (values
+    ('price', $$'entry', 'NaN'$$, 'callout_steps_price_check'),
+    ('price', $$'average', 1$$, 'callout_steps_values_fit_kind'),
+    ('price', $$'unclear_exit', 1$$, 'callout_steps_values_fit_kind'),
+    ('new_average, closes_position', $$'sale', 1, true$$, 'callout_steps_values_fit_kind'),
+    ('stated_entry', $$'entry', 1$$, 'callout_steps_values_fit_kind'),
+    ('price', $$'sale', 1$$, 'callout_steps_only_sales_close'),
+    ('closes_position', $$'entry', false$$, 'callout_steps_only_sales_close'),
+    ('sold_total, closes_position', $$'sale', 1, false$$, 'callout_steps_counts_together'),
+    ('gain_pct, closes_position', $$'sale', 50, false$$, 'callout_steps_gain_closes'),
+    ('gain_pct, closes_position', $$'sale', -101, true$$, 'callout_steps_gain_pct_check')
+  ) bad (columns, given, refused_by);
+
+-- What each state needs. Posted late in New York's evening, so the UTC day is the next one.
+update public.callouts
+   set state = 'posted', finished_at = '2026-12-03 02:00Z', sale_posted = true, entry = 1, posted_exit = 1.45
+ where id = (select sold from results);
+select pg_temp.assert(
+  (select posted_return_pct = 45 and finished_on = '2026-12-02' from public.callouts where id = (select sold from results)),
+  'a posted result has its return, and counts for the New York day it closed');
+-- 1 of 5 sold at 1.25.
+update public.callouts
+   set state = 'expired_unsold', finished_at = '2026-12-04 16:00 America/New_York', sale_posted = true,
+       entry = 1, posted_exit_part = 0.25, unsold_share = 0.8
+ where id = (select part_sold from results);
+update public.callouts
+   set state = 'expired_unsold', finished_at = '2026-12-04 16:00 America/New_York',
+       entry = 1, posted_exit_part = 0, unsold_share = 1
+ where id = (select never_sold from results);
+select pg_temp.assert_refused(
+  format('update public.callouts set %s where id = (select %I from results)', change, callout), refused_by)
+  from (values
+    ('sold', 'posted_exit = null', 'callouts_state_has_its_values'),
+    ('sold', 'entry = null', 'callouts_state_has_its_values'),
+    ('sold', 'finished_at = null', 'callouts_state_has_its_values'),
+    ('sold', $$not_counted_reason = 'exit_unclear'$$, 'callouts_state_has_its_values'),
+    ('sold', 'unsold_share = 0.5', 'callouts_state_has_its_values'),
+    ('sold', $$state = 'open'$$, 'callouts_state_has_its_values'),
+    ('sold', $$state = 'not_counted', posted_exit = null$$, 'callouts_state_has_its_values'),
+    ('sold', 'sale_posted = false', 'callouts_unsold_share_fits_sales'),
+    ('sold', $$posted_exit = 'NaN'$$, 'callouts_posted_exit_check'),
+    ('part_sold', 'unsold_share = null', 'callouts_state_has_its_values'),
+    ('part_sold', 'posted_exit = 1', 'callouts_state_has_its_values'),
+    ('part_sold', 'unsold_share = 0', 'callouts_unsold_share_check'),
+    ('part_sold', 'sale_posted = false', 'callouts_unsold_share_fits_sales'),
+    ('part_sold', $$finished_at = '2026-12-05 16:00Z'$$, 'callouts_expired_on_its_expiration'),
+    ('never_sold', 'posted_exit_part = 0.1', 'callouts_unsold_share_fits_sales')
+  ) bad (callout, change, refused_by);
+
+-- The same contract again after a close is a new callout. An unclear exit can stop
+-- one that is still open from being counted, and a later card can settle it.
+create temporary table reopened as select pg_temp.open_callout('signal-cf1', 500) as id;
+select pg_temp.assert((select id from reopened) <> (select sold from results), 'a contract called again after a close is a new callout');
+update public.callouts set state = 'not_counted', not_counted_reason = 'exit_unclear' where id = (select id from reopened);
+select pg_temp.assert(
+  pg_temp.open_callout('signal-cf1', 500) = (select id from reopened), 'an unclear exit does not end a callout');
+update public.callouts
+   set state = 'posted', not_counted_reason = null, finished_at = now(), sale_posted = true, entry = 1, posted_exit = 2
+ where id = (select id from reopened);
+
+-- Closing prices of two users for one stock and day. a1 has two brokers.
+insert into public.accounts (id, user_id, adapter, institution, external_account_id, label, credentials, credentials_key_version) values
+  (pg_temp.id('cf8'), pg_temp.id('a1'), 'alpaca', 'alpaca', 'results-account', 'Alpaca', 'ciphertext', 1);
+create function pg_temp.save_close(viewer text, account text, price numeric, basis text) returns void
+  language sql as $$
+  insert into public.viewer_closing_prices (user_id, account_id, symbol, kind, trading_day, price, basis, source_id)
+  values (pg_temp.id(viewer), pg_temp.id(account), 'SPY', 'stock', '2026-12-04', price, basis, 'test')
+  on conflict (user_id, kind, symbol, trading_day) do update
+     set account_id = excluded.account_id, price = excluded.price, basis = excluded.basis,
+         source_id = excluded.source_id, read_at = excluded.read_at
+   where viewer_closing_prices.basis = 'last_regular_trade' and excluded.basis = 'official_close'
+$$;
+-- README, "Closing prices".
+create function pg_temp.exit_for(viewer uuid, callout uuid) returns numeric
+  language sql as $$
+  select case when c.state = 'posted' then c.posted_exit
+              when p.price is not null then
+                c.posted_exit_part + c.unsold_share * greatest(0,
+                  case c.option_type when 'call' then p.price - c.strike else c.strike - p.price end)
+         end
+    from public.callouts c
+    left join public.viewer_closing_prices p
+           on p.user_id = viewer and c.state = 'expired_unsold'
+          and p.kind = c.underlying_kind and p.symbol = c.underlying and p.trading_day = c.expiration
+   where c.id = callout
+$$;
+create function pg_temp.close_of(viewer text) returns numeric
+  language sql as $$ select price from public.viewer_closing_prices where user_id = pg_temp.id(viewer) $$;
+
+select pg_temp.save_close('a1', 'b1', 511.4, 'last_regular_trade');
+select pg_temp.assert(
+  pg_temp.exit_for(pg_temp.id('a1'), (select part_sold from results)) = 1.37
+  and pg_temp.exit_for(pg_temp.id('a2'), (select part_sold from results)) is null
+  and pg_temp.exit_for(null, (select part_sold from results)) is null
+  and pg_temp.exit_for(pg_temp.id('a2'), (select sold from results)) = 1.45,
+  'one user''s closing price gives nobody else a result, and a posted result needs none');
+select pg_temp.save_close('a1', 'b1', 512, 'last_regular_trade');
+select pg_temp.assert(pg_temp.close_of('a1') = 511.4, 'a saved price stays');
+select pg_temp.save_close('a1', 'cf8', 511.5, 'official_close');
+select pg_temp.save_close('a1', 'b1', 512, 'last_regular_trade');
+select pg_temp.save_close('a1', 'b1', 512, 'official_close');
+select pg_temp.assert(
+  pg_temp.close_of('a1') = 511.5
+  and pg_temp.exit_for(pg_temp.id('a1'), (select part_sold from results)) = 1.45
+  and pg_temp.exit_for(pg_temp.id('a1'), (select never_sold from results)) = 0,
+  'only an official close replaces a last trade, and a contract is never worth less than nothing');
+select pg_temp.save_close('a2', 'b3', 509, 'official_close');
+select pg_temp.assert(
+  pg_temp.exit_for(pg_temp.id('a2'), (select part_sold from results)) = 0.25 and pg_temp.close_of('a1') = 511.5,
+  'two users keep their own price for one stock and day');
+select pg_temp.assert_refused(
+  format('update public.viewer_closing_prices set %s', change), refused_by)
+  from (values
+    ($$price = 'NaN'$$, 'viewer_closing_prices_price_check'),
+    ($$basis = 'index_value'$$, 'viewer_closing_prices_index_value_is_index'),
+    ($$read_at = '2026-12-04 15:59 America/New_York'$$, 'viewer_closing_prices_read_after_close'),
+    ($$account_id = pg_temp.id('b3') where user_id = pg_temp.id('a1')$$, 'viewer_closing_prices_account_owner_fkey')
+  ) bad (change, refused_by);
+update public.accounts set disconnected_at = now(), credentials = null, credentials_key_version = null
+ where id = pg_temp.id('cf8');
+select pg_temp.assert(pg_temp.close_of('a1') = 511.5, 'a disconnect keeps the saved prices');
+delete from public.accounts where id = pg_temp.id('cf8');
+select pg_temp.assert(pg_temp.close_of('a1') is null, 'deleting an account deletes the prices read with it');
+select pg_temp.save_close('a1', 'b1', 511.5, 'official_close');
+
+-- No shared table has room for a broker's price.
+select pg_temp.assert(
+  not exists (select from pg_attribute
+               where attrelid in ('public.callouts'::regclass, 'public.callout_steps'::regclass)
+                 and attnum > 0 and attname ~ '(user|account|source|basis|closing|viewer)'),
+  'callouts and their steps name no user, account or price source');
+
+-- README, "Who gets a win rate".
+create function pg_temp.no_rate_reason(caller text) returns text
+  language sql as $$
+  select case when finished < 10 then 'too_few_callouts'
+              when with_sale_posted * 2 < finished then 'rarely_posts_sales'
+              when counted * 2 < finished then 'not_enough_detail'
+              when counted < 10 then 'too_few_callouts'
+              else 'rated' end
+    from (select count(*) as finished,
+                 count(*) filter (where sale_posted) as with_sale_posted,
+                 count(*) filter (where state in ('posted', 'expired_unsold')) as counted
+            from public.callouts
+           where caller_id = pg_temp.id(caller) and finished_at is not null
+             and not_counted_reason is distinct from 'no_entry_price') totals
+$$;
+select pg_temp.open_callout('signal-cf2', strike) from generate_series(1, 20) strike;
+update public.callouts
+   set state = 'expired_unsold', finished_at = '2026-12-04 16:00 America/New_York', entry = 1, posted_exit_part = 0, unsold_share = 1
+ where signal_id = 'signal-cf2' and strike <= 9;
+select pg_temp.assert(pg_temp.no_rate_reason('cf2') = 'too_few_callouts', 'nine finished callouts are too few');
+update public.callouts
+   set state = 'expired_unsold', finished_at = '2026-12-04 16:00 America/New_York', entry = 1, posted_exit_part = 0, unsold_share = 1
+ where signal_id = 'signal-cf2' and strike = 10;
+select pg_temp.assert(pg_temp.no_rate_reason('cf2') = 'rarely_posts_sales', 'a Caller who posts no sales gets no rate');
+update public.callouts set sale_posted = true, posted_exit_part = 0.1, unsold_share = 0.5
+ where signal_id = 'signal-cf2' and strike <= 5;
+select pg_temp.assert(pg_temp.no_rate_reason('cf2') = 'rated', 'half with a sale posted is enough');
+update public.callouts set state = 'not_counted', not_counted_reason = 'trim_amount_unknown', sale_posted = true,
+       finished_at = '2026-12-04 16:00 America/New_York'
+ where signal_id = 'signal-cf2' and strike > 10;
+select pg_temp.assert(pg_temp.no_rate_reason('cf2') = 'rated', 'half counted is enough');
+update public.callouts set state = 'not_counted', not_counted_reason = 'exit_unclear', posted_exit_part = null, unsold_share = null
+ where signal_id = 'signal-cf2' and strike = 1;
+select pg_temp.assert(pg_temp.no_rate_reason('cf2') = 'not_enough_detail', 'under half counted is not');
+update public.callouts set not_counted_reason = 'no_entry_price' where signal_id = 'signal-cf2' and strike > 10;
+select pg_temp.assert(pg_temp.no_rate_reason('cf2') = 'too_few_callouts', 'nine counted ones are too few');
+
+-- Steps outlive their event, and an event waits for steps that could not be saved.
+insert into public.ingest_events (id, external_id, occurred_at, signal_id, raw) values
+  (pg_temp.id('ef1'), 'results-entry', '2026-12-01 15:00Z', 'signal-cf1', '{}');
+update public.ingest_verdicts set results_failed_at = now() where ingest_event_id = pg_temp.id('ef1');
+delete from public.ingest_events where id = pg_temp.id('ef1');
+select pg_temp.assert(
+  (select price = 1 from public.callout_steps where external_id = 'results-entry'), 'deleting an event keeps its steps');
+
+-- Moving a signal takes its callouts along, also when both Callers have the same
+-- contract open. One that loses its Caller leaves them.
+create temporary table moved as
+  select pg_temp.open_callout('signal-cf1-risky', 600) as risky, pg_temp.open_callout('signal-cf2', 600) as same_contract;
+update public.caller_signals set caller_id = pg_temp.id('cf2') where signal_id = 'signal-cf1-risky';
+select pg_temp.assert(
+  (select count(*) = 2 from public.callouts, moved
+    where id in (risky, same_contract) and caller_id = pg_temp.id('cf2') and finished_at is null)
+  and (select caller_id = pg_temp.id('cf1') from public.callouts where id = (select sold from results)),
+  'moving a signal takes its callouts along, and no others');
+update public.caller_signals set is_test = true, caller_id = null where signal_id = 'signal-cf1-risky';
+select pg_temp.assert(
+  (select caller_id = pg_temp.id('cf2') from public.callouts where id = (select risky from moved)),
+  'a signal that loses its Caller leaves its callouts with them');
+
 -- Deletes ---------------------------------------------------------------------
 
 select pg_temp.assert_refused(
@@ -1657,8 +1897,9 @@ select pg_temp.assert(
   and not exists (select from public.caller_trims) and not exists (select from public.caller_positions)
   and not exists (select from public.broker_connect_attempts)
   and not exists (select from public.user_passwords) and not exists (select from public.sessions)
-  and not exists (select from public.missing_prices),
-  'deleting a user removes their accounts, trades and exit lots, and no one else''s');
+  and not exists (select from public.missing_prices)
+  and pg_temp.close_of('a1') is null and pg_temp.close_of('a2') = 509 and exists (select from public.callouts),
+  'deleting a user removes their accounts, trades, exit lots and closing prices, and no one else''s');
 set constraints all immediate;
 set constraints all deferred;
 
@@ -1684,7 +1925,9 @@ select pg_temp.assert(
   and not exists (select from public.caller_positions)
   and not exists (select from public.caller_trims) and not exists (select from public.broker_connect_attempts)
   and not exists (select from public.allowed_emails) and not exists (select from public.user_passwords)
-  and not exists (select from public.sessions) and not exists (select from public.missing_prices),
+  and not exists (select from public.sessions) and not exists (select from public.missing_prices)
+  and not exists (select from public.callouts) and not exists (select from public.callout_steps)
+  and not exists (select from public.viewer_closing_prices),
   'a role that is not the owner reads no rows');
 reset role;
 
