@@ -19,6 +19,7 @@ import {
   jsonb,
   numeric,
   pgTable,
+  smallint,
   text,
   timestamp,
   uuid,
@@ -73,6 +74,8 @@ export const accounts = pgTable('accounts', {
   disconnectedAt: isoTimestamp('disconnected_at'),
   /** Ciphertext only (AES-256-GCM under RH_TOKENS_VAULT_KEY); null when not connected. */
   credentials: text('credentials'),
+  /** Set with credentials on DBs that enforce accounts_credentials_have_key_version. */
+  credentialsKeyVersion: smallint('credentials_key_version'),
   /** Shape depends on `adapter`; validated on read (toAccount in db.ts). */
   adapterData: jsonb('adapter_data').$type<Record<string, unknown>>().notNull().default({}),
   executionMode: text('execution_mode').$type<ExecutionMode>().notNull().default('approval'),

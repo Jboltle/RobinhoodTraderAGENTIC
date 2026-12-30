@@ -791,7 +791,12 @@ class DrizzleTraderDb implements TraderDb {
     const blob = encryptTokens(JSON.stringify(state), config.rhTokensVaultKey);
     const saved = await this.db
       .update(accounts)
-      .set({ credentials: blob.toString('base64'), disconnectedAt: null, needsReconnect: false })
+      .set({
+        credentials: blob.toString('base64'),
+        credentialsKeyVersion: CREDENTIALS_KEY_VERSION,
+        disconnectedAt: null,
+        needsReconnect: false,
+      })
       .where(eq(accounts.id, accountId))
       .returning({ id: accounts.id });
     // A refreshed token that reaches no row is lost, and Robinhood has already
@@ -802,7 +807,7 @@ class DrizzleTraderDb implements TraderDb {
   async deleteBrokerTokens(accountId: string): Promise<void> {
     await this.db
       .update(accounts)
-      .set({ credentials: null, disconnectedAt: new Date() })
+      .set({ credentials: null, credentialsKeyVersion: null, disconnectedAt: new Date() })
       .where(eq(accounts.id, accountId));
   }
 
@@ -828,7 +833,12 @@ class DrizzleTraderDb implements TraderDb {
     const blob = encryptTokens(serializeAlpacaCredentials(creds), config.rhTokensVaultKey);
     const saved = await this.db
       .update(accounts)
-      .set({ credentials: blob.toString('base64'), disconnectedAt: null, needsReconnect: false })
+      .set({
+        credentials: blob.toString('base64'),
+        credentialsKeyVersion: CREDENTIALS_KEY_VERSION,
+        disconnectedAt: null,
+        needsReconnect: false,
+      })
       .where(eq(accounts.id, accountId))
       .returning({ id: accounts.id });
     if (saved.length === 0) throw new Error(`no account ${accountId} to store Alpaca credentials on`);
@@ -1490,6 +1500,9 @@ const ADAPTERS_WITHOUT_STORED_CREDENTIALS: AccountRecord['adapter'][] = [ALPACA_
  * disconnected, not refused by its broker (needs reconnect), and holding
  * credentials unless its adapter stores none.
  */
+/** Key version for ciphertext written under RH_TOKENS_VAULT_KEY (accounts.credentials_key_version). */
+const CREDENTIALS_KEY_VERSION = 1;
+
 const CONNECTED = sql<boolean>`(${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} and (${accounts.credentials} is not null or ${inArray(accounts.adapter, ADAPTERS_WITHOUT_STORED_CREDENTIALS)}))`;
 
 /**

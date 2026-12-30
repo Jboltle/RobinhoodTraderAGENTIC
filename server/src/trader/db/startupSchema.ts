@@ -60,6 +60,12 @@ $expand$`,
     check (slippage_pct >= 0 and slippage_pct <= 10)`,
   },
   {
+    name: '20260924120000_message_claims',
+    sql: `alter table public.messages
+  add column if not exists claimed_at timestamptz,
+  add column if not exists claimed_by text`,
+  },
+  {
     name: '20261229220000_password_sign_in',
     sql: `do $password$
 begin
