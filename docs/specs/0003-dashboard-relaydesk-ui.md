@@ -2398,7 +2398,7 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 
 ### What the schema needs
 
-The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `120db88`, except `held_before` on `caller_trims`, the three tables for [Caller results](#caller-results), and `missing_prices`. It has no tables for the simulated book or for recaps, and needs none.
+The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `120db88`, except `held_before` on `caller_trims`, the three tables for [Caller results](#caller-results), `missing_prices`, and one change to a check on `trades`. It has no tables for the simulated book or for recaps, and needs none.
 
 | Addition | For |
 | --- | --- |
@@ -2448,6 +2448,7 @@ Names and columns, the same as PR #23's at that commit:
 | `callout_steps`, not in PR #23 yet | Shared: one row per message and callout, with its kind, amounts and stated prices. It has to outlive the event it came from |
 | `viewer_closing_prices`, not in PR #23 yet | Private: `user_id`, `account_id`, `symbol`, `kind` (`stock`, `index`), `trading_day`, `price`, `basis` (`official_close`, `last_regular_trade`, `index_value`), `source_id`, `read_at`. One row per user, symbol and day, and the account must belong to that user |
 | `missing_prices`, not in PR #23 yet | One row per account and contract that Max Loss has no price for: `account_id`, `symbol`, `option`, `since`, `told_at`. `told_at` is set after 2 minutes without a price in market hours. Only rows that have it are listed and counted, and none while the broker needs a new login; they are kept meanwhile. The row goes when a price is back or nothing is held |
+| `trades`, copied buys, check, not in PR #23 yet | `trades_copied_buy_has_limit` refuses every copied buy without a limit, a waiting one included. It has to allow a null `limitPrice` for `pending_approval` when `limitFromQuote` is true, or [a buy that waits for a live price](#callouts-with-no-price) can't be saved. `sending` and `submitted` still need a limit |
 | `broker_connect_attempts` | `id`, `user_id`, `session_hash`, `account_id` (null for a new one until it is connected), `broker`, `environment`, `state_hash`, `secrets` (encrypted: the PKCE verifier and client details), `status`, `error_code`, `created_at`, `expires_at`, `used_at` |
 | `missed_exit_notices` | `id`, `account_id`, `caller_id`, `latest_event_id`, `ingest_gap_id`, `message_count`, `opened_at`, `closed_at`; an open one has an event, a gap or both; unique on `(account_id, caller_id)` while `closed_at` is null |
 | `trades`, buys only | adds `open_quantity numeric`, `peak_price numeric` (the highest price seen since the fill), and `exit_rules jsonb`, null by default, holding a complete `ExitRules` with off written as 0 |
