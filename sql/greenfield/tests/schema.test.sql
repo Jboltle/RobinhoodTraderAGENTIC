@@ -978,6 +978,16 @@ select pg_temp.assert(pg_temp.open_quantity('d9') = 0, 'sales can be unlinked an
 delete from public.exit_lots where exit_trade_id = pg_temp.id('db');
 select pg_temp.check_now();
 select pg_temp.assert(pg_temp.open_quantity('d9') = 1, 'a sale that is no longer linked frees its contracts');
+-- README, "Linking sales to a buy": a sale that subtracted this buy when it was sized is
+-- left out, also once the broker's answer is saved.
+create function pg_temp.may_be_linked(counted jsonb) returns boolean language sql as $$
+  select not coalesce(order_payload -> 'countedPurchaseIds' ? pg_temp.id('d9')::text, false)
+    from (select '{"quantity":2}'::jsonb || counted || '{"status":"filled","filledQuantity":2}') sale (order_payload);
+$$;
+select pg_temp.assert(pg_temp.may_be_linked(counted) = expected, 'a sale is left out only if it lists the buy: ' || counted::text)
+  from (values (jsonb_build_object('countedPurchaseIds', jsonb_build_array(pg_temp.id('d1'), pg_temp.id('d9'))), false),
+               (jsonb_build_object('countedPurchaseIds', jsonb_build_array(pg_temp.id('d1'))), true),
+               ('{"countedPurchaseIds":[]}'::jsonb, true), ('{}'::jsonb, true)) sales (counted, expected);
 -- What is left for a Sell in between waits for approval, once.
 insert into public.trades (user_id, account_id, system_key, kind, reason, action, order_payload, id)
 values (pg_temp.id('a1'), pg_temp.id('b1'), 'exit-rest:e:d9', 'pending_approval', 'late buy', 'sell', '{"quantity":1}', pg_temp.id('dd'));

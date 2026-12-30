@@ -65,7 +65,8 @@ create table public.trades (
   -- the broker created the order and firstFilledAt when it first filled, both
   -- only ever the broker's times. filledAt is when it last filled, also when it
   -- filled only in part (README, "The times of an order"). cancelledFor, on a
-  -- buy, is why we cancelled it (README, "Who trades").
+  -- buy, is why we cancelled it (README, "Who trades"). countedPurchaseIds, on a
+  -- sale, are purchases it took no contracts from (README, "Linking sales to a buy").
   order_payload jsonb,
   -- OUR id for the order, given to the broker when sending. Known before the
   -- order exists, so a send with no answer can be looked up. Max Loss supplies
@@ -282,10 +283,11 @@ create table public.caller_trims (
   -- close_or_trim_pct as it was then, a percentage of what was left.
   share_pct numeric not null check (share_pct > 0 and share_pct <= 100),
   -- What the position held when this trim was worked out: open in all purchases
-  -- it reaches, less what the trims before it take. An unfilled rest does not
-  -- count, so 0 means nothing was held and 1 that only the last contract was
-  -- left. A waiting trim has it too, and it may only go down: worked out again,
-  -- the trim must not count contracts that filled after it.
+  -- it reaches and, if this trim waits for approval, less what the waiting trims
+  -- before it ask for. One that sells at once leaves those out of it: its share
+  -- is of everything open. An unfilled rest does not count, so 0 means nothing
+  -- was held and 1 that only the last contract was left. It may only go down:
+  -- worked out again, a waiting trim must not count contracts that filled after it.
   held_before numeric not null check (held_before >= 0 and held_before < 'Infinity'),
   -- Its part of the sale; 0 when it was too small, or when at most one contract
   -- was held.
