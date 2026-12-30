@@ -40,14 +40,15 @@ test('Select all keeps a followed Caller the roster does not list; Clear all kee
   expect(applyFollowingEdit(['1', '2'], oneAfterClear)).toEqual(['1'])
 })
 
-test('a followed Caller is matched to messages by author; one without a Discord id matches none', () => {
+test('a followed Caller is matched to messages by author id, or by roster id when RelayDesk has no Discord id', () => {
   const roster = [
     { id: 'caller-1', authorId: '111' },
     { id: 'caller-2', authorId: '222' },
     { id: 'caller-3', authorId: null },
   ]
-  expect(followedAuthorIds(['caller-2', 'caller-3', 'unlisted'], roster)).toEqual(['222'])
+  expect(followedAuthorIds(['caller-2', 'caller-3', 'unlisted'], roster)).toEqual(['222', 'caller-3'])
   expect(isShownToFollower('222', ['222'])).toBe(true)
+  expect(isShownToFollower('caller-3', ['caller-3'])).toBe(true)
   expect(isShownToFollower('111', ['222'])).toBe(false)
   expect(isShownToFollower(null, ['222'])).toBe(true)
 })
