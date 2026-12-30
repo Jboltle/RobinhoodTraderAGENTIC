@@ -76,8 +76,8 @@ const SALE_FORMS: readonly SaleForm[] = [
   form('trim', 'present', String.raw`(?<sold>.+) runners? only`),
   form('trim', 'present', String.raw`runners? only (?:on|for|in) (?<sold>.+)`),
   form('full_exit', 'past', String.raw`sold all exit \d+% (?<sold>.+)`),
-  // "Closed XYZ at 50%" may mean half of it. Beside a full contract, 50% is the gain.
-  form('full_exit', 'past', String.raw`${SPEAKER}closed(?: my last)? (?<sold>.+) at \d+(?:\.\d+)?%`, 'contract'),
+  // "Closed XYZ 100C 1/16 at 50%" may mean half of it. "My last" says that nothing is left.
+  form('full_exit', 'past', String.raw`${SPEAKER}closed my last (?<sold>.+) at \d+(?:\.\d+)?%`, 'contract'),
   form('full_exit', 'past', String.raw`${SPEAKER}stopped out of these (?<sold>.+)`, 'contract'),
   form('full_exit', 'past', String.raw`${SPEAKER}(?:sold|closed|exited|out of) ${EVERYTHING} (?<sold>.+)`),
   form('full_exit', 'past', String.raw`${SPEAKER}stopped out (?:of|on) (?<sold>.+)`),

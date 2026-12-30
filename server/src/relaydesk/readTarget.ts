@@ -77,6 +77,8 @@ export function readNamedTrade(text: string, occurredAt: Date): TargetReading {
 
   const reading = readTarget(text, occurredAt);
   if ('problem' in reading) return reading;
+  const leadingTicker = (ticker[1] ?? ticker[2])?.toUpperCase();
+  if (leadingTicker !== reading.target.ticker) return { problem: 'does not say plainly what was sold' };
 
   const { rest } = extractDates(text, newYorkDate(occurredAt));
   const unread = rest

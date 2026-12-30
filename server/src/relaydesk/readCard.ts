@@ -47,7 +47,7 @@ const PAIR_NOTE = new RegExp(
 const TRIMMING_NOTES = /^\W*Notes:[\s\S]*/m;
 /** A note that is about the sale, or that may take it back. */
 const NOTE_ON_SALE =
-  /\b(?:trim\w*|sell\w*|sold|sale|exit\w*|clos(?:e|ed|ing)|fill(?:ed|s)?|out|plan\w*|wait(?:ing)?|yet)\b|\b(?:do|doing|did|take|taking)\s+(?:it|this|that)\b|^(?:\W*Notes:)?\W*(?:if|when|once|unless)\b/i;
+  /\b(?:trim\w*|sell\w*|sold|sale|exit\w*|clos(?:e|ed|ing)|fill(?:ed|s)?|out|plan\w*|wait(?:ing)?|yet|never|did(?:n't| not)|should|yesterday|bought back|re-?enter\w*)\b|\b(?:do|doing|did|take|taking)\s+(?:it|this|that)\b|^(?:\W*Notes:)?\W*(?:if|when|once|unless)\b/i;
 const TAKEN_BACK =
   /\b(?:ignore|disregard|typo|wrong|correction|cancel\w*|mistake|scratch|instead|meant|nvm|never\s?mind|hold off|oops|my bad|delete|(?:an?|just|only) (?:plan|idea)|no(?:t my)? trade|actually an? (?:put|call))\b/i;
 
