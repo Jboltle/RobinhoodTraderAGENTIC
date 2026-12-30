@@ -133,3 +133,8 @@ export const RelayDeskAlertSchema = z
   });
 
 export type RelayDeskAlert = z.output<typeof RelayDeskAlertSchema>;
+
+/** The contract an item names, or null when it can't be read. */
+export function readContractText(contract: unknown): RelayDeskAlert['contract'] | null {
+  return ContractTextSchema.safeParse(contract).data ?? null;
+}
