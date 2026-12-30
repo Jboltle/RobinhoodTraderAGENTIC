@@ -19,6 +19,7 @@ import {
   jsonb,
   numeric,
   pgTable,
+  smallint,
   text,
   timestamp,
   uuid,
@@ -37,8 +38,8 @@ const numericAsNumber = (name: string) => numeric(name, { mode: 'number' });
 // ---- Per-user and per-account ---------------------------------------------------
 
 /**
- * Identity, one row per person who can sign in. Created at an invited email's
- * first sign-in. The trade settings live on the user's accounts.
+ * Identity, one row per person. Created when an invited email's password is
+ * first set. The trade settings live on the user's accounts.
  */
 export const users = pgTable('users', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -50,7 +51,7 @@ export const users = pgTable('users', {
 
 /**
  * One real brokerage account with its resolved trade settings. Every user has
- * a direct Robinhood row from their first sign-in; connecting Alpaca paper adds
+ * a direct Robinhood row from the start; connecting Alpaca paper adds
  * one more. Setting defaults mirror TradeSettingsSchema
  * (shared/types.ts).
  */
@@ -73,6 +74,8 @@ export const accounts = pgTable('accounts', {
   disconnectedAt: isoTimestamp('disconnected_at'),
   /** Ciphertext only (AES-256-GCM under RH_TOKENS_VAULT_KEY); null when not connected. */
   credentials: text('credentials'),
+  /** Set with credentials on DBs that enforce accounts_credentials_have_key_version. */
+  credentialsKeyVersion: smallint('credentials_key_version'),
   /** Shape depends on `adapter`; validated on read (toAccount in db.ts). */
   adapterData: jsonb('adapter_data').$type<Record<string, unknown>>().notNull().default({}),
   executionMode: text('execution_mode').$type<ExecutionMode>().notNull().default('approval'),
@@ -130,12 +133,26 @@ export const trades = pgTable('trades', {
   timestamp: isoTimestamp('timestamp').notNull().defaultNow(),
 });
 
+/** A user's password hash. Replacing it writes a new id, which ends the old one's sessions. */
+export const userPasswords = pgTable('user_passwords', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: uuid('user_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  passwordHash: text('password_hash').notNull(),
+  setAt: isoTimestamp('set_at').notNull().defaultNow(),
+});
+
 /** One signed-in browser, keyed by the SHA-256 of its bearer token. */
 export const sessions = pgTable('sessions', {
   tokenHash: text('token_hash').primaryKey(),
   userId: uuid('user_id')
     .notNull()
     .references(() => users.id, { onDelete: 'cascade' }),
+  /** The password the session was started with. */
+  passwordId: uuid('password_id')
+    .notNull()
+    .references(() => userPasswords.id, { onDelete: 'cascade' }),
   createdAt: isoTimestamp('created_at').notNull().defaultNow(),
   expiresAt: isoTimestamp('expires_at').notNull(),
 });
@@ -230,7 +247,7 @@ export const recapInsights = pgTable('recap_insights', {
   content: text('content').notNull(),
 });
 
-/** The invite list: an email here gets its users row at its first sign-in. */
+/** The invite list: an email here gets its users row when its password is first set. */
 export const allowedEmails = pgTable('allowed_emails', {
   email: text('email').primaryKey(),
   addedAt: isoTimestamp('added_at').notNull().defaultNow(),

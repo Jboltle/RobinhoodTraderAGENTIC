@@ -44,6 +44,11 @@ export function setUnauthorizedHandler(handler: () => void): void {
   onUnauthorized = handler
 }
 
+/** For the requests that do not go through `request` below: the stream and a settings save. */
+export function reportUnauthorized(): void {
+  onUnauthorized()
+}
+
 /**
  * Mirrors VIEWED_ACCOUNT_HEADER, ACCOUNT_CHANGED_CODE and
  * ACCOUNT_NOT_NAMED_CODE in server/src/trader/auth.ts.
@@ -639,6 +644,13 @@ export const submitBrokerRedirect = (redirectUrl: string): Promise<void> =>
 export const fetchAlpacaPaper = (accountId: string): Promise<AlpacaAccountSummary> =>
   postJson<{ account: AlpacaAccountSummary }>('/api/alpaca/paper', {}, accountId).then((r) => r.account)
 
+/** Connect Alpaca paper with this user's own API keys (encrypted on the account row). */
+export const connectAlpacaPaperKeys = (
+  accountId: string,
+  keys: { apiKey: string; apiSecret: string }
+): Promise<AlpacaAccountSummary> =>
+  postJson<{ account: AlpacaAccountSummary }>('/api/alpaca/connect', keys, accountId).then((r) => r.account)
+
 /** What POST /api/auth/login issues, and what lib/auth.tsx keeps. */
 export interface Session {
   token: string
@@ -646,14 +658,14 @@ export interface Session {
 }
 
 /**
- * Exchange an invited email for a session token. Unauthenticated on purpose:
+ * Exchange an email and its password for a session token. Unauthenticated on purpose:
  * this is where the session comes from.
  */
-export async function login(email: string): Promise<Session> {
+export async function login(email: string, password: string): Promise<Session> {
   const res = await fetch(`${TRADER_URL}/api/auth/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email }),
+    body: JSON.stringify({ email, password }),
   })
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as { error?: string } | null

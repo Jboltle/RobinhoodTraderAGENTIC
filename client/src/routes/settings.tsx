@@ -185,7 +185,7 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
 
       <ConnectDialog
         open={dialogOpen}
-        force
+        force={connected}
         onClose={() => setDialogOpen(false)}
       />
     </FormSection>

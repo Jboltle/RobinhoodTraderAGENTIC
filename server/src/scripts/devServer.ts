@@ -7,11 +7,12 @@
  *
  * That means no database, no Docker and no broker credentials are needed to
  * click through the UI, and no order can ever reach a real account. Sign in
- * with the email logged at startup. Never import this from the deployed
+ * with the email and password logged at startup. Never import this from the deployed
  * entrypoints — it is dev-only.
  */
 import { createLogger } from '../shared/logger.js';
 import type { Decision, SubmittedOrder } from '../shared/types.js';
+import { hashPassword } from '../trader/credentials.js';
 import { createFakeDb, fakeTokens } from '../trader/__tests__/fakeDb.js';
 import { TraderEvents } from '../trader/events.js';
 import { STOCK_MIN_TICKS } from '../trader/broker/instrument.js';
@@ -25,6 +26,7 @@ const log = createLogger('dev-server');
 
 const PORT = 3000;
 const USER = { id: 'dev-user', email: 'dev@example.com' };
+const DEV_PASSWORD = 'dev-password';
 const ACCOUNT_ID = 'dev-account';
 const BUYING_POWER_USD = 25_000;
 const PORTFOLIO_VALUE_USD = 31_480;
@@ -37,6 +39,7 @@ const db = createFakeDb();
 
 // The account the seeded decisions below belong to; sign in with its email.
 db.addUser(USER, 'dev-token', ACCOUNT_ID);
+await db.setPassword(USER.id, await hashPassword(DEV_PASSWORD));
 // Broker data now serves only with a stored connection of record; without
 // this the sandbox portfolio/performance would answer 409 "not connected".
 db.seedBrokerTokens(ACCOUNT_ID, fakeTokens('dev-access-token', 'dev-refresh-token'));
@@ -230,4 +233,5 @@ await fastify.listen({ port: PORT, host: '127.0.0.1' });
 log.info('dev trader listening', {
   url: `http://127.0.0.1:${PORT}`,
   signIn: USER.email,
+  password: DEV_PASSWORD,
 });

@@ -159,9 +159,10 @@ afterEach(() => {
 test('a sign-in that cannot connect other brokers sees the Robinhood card as it always was', async () => {
   const disconnected = await renderSettings({ canConnectAlpacaPaper: false })
   expect(disconnected.card.textContent).toContain('Not connected')
-  expect(disconnected.controls()).toEqual(['Connect'])
-  fireEvent.click(disconnected.getByRole('button', { name: 'Connect' }))
-  await waitFor(() => expect(api.connectBroker).toHaveBeenCalledWith({ force: true }, expect.anything()))
+  expect(disconnected.controls()).toEqual(['Connect a broker'])
+  fireEvent.click(disconnected.getByRole('button', { name: 'Connect a broker' }))
+  fireEvent.click(await disconnected.findByRole('button', { name: /Robinhood/ }))
+  await waitFor(() => expect(api.connectBroker).toHaveBeenCalledWith({ force: false }, expect.anything()))
   cleanup()
 
   const connected = await renderSettings(

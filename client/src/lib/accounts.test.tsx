@@ -88,10 +88,10 @@ describe('reading the account list', () => {
     // A sign-in that may connect other brokers: the choice from any account.
     expect(connectControl(owner(robinhood.id))).toBe('chooser')
     expect(connectControl(owner(paper.id, { connected: false }))).toBe('chooser')
-    // Everyone else: the Robinhood login for Robinhood, nothing for another broker.
-    expect(connectControl(accounts(robinhood.id))).toBe('robinhood')
+    // Without deployment Alpaca keys: still chooser from Robinhood; nothing from Alpaca alone.
+    expect(connectControl(accounts(robinhood.id))).toBe('chooser')
     expect(connectControl(accounts(paper.id))).toBeNull()
-    expect(connectControl(undefined)).toBe('robinhood')
+    expect(connectControl(undefined)).toBe('chooser')
   })
 
   test('the account list says whether an Alpaca account is connected; the status poll says it for Robinhood', () => {

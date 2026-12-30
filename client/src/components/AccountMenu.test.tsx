@@ -253,6 +253,7 @@ test('Connect account closes the menu and opens the Robinhood dialog, never forc
 
   await waitFor(() => expect(dialog.open).toBe(true))
   expect(hidePopover).toHaveBeenCalledTimes(1)
+  fireEvent.click(within(dialog).getByRole('button', { name: /Robinhood/ }))
   await waitFor(() =>
     expect(api.connectBroker).toHaveBeenCalledWith({ force: false }, expect.anything()),
   )

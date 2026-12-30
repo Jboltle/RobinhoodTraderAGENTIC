@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
+import { CONNECT_A_BROKER_LABEL } from '../lib/accounts'
 import { ConnectBanner } from './ConnectBanner'
 import { ConnectDialog } from './ConnectDialog'
 import type {
@@ -105,8 +106,10 @@ function stubDialog() {
 async function openConnectDialog(
   utils: ReturnType<typeof renderBanner>,
 ): Promise<void> {
-  fireEvent.click(await utils.findByRole('button', { name: 'Connect Robinhood' }))
-  await utils.findByRole('dialog')
+  fireEvent.click(await utils.findByRole('button', { name: CONNECT_A_BROKER_LABEL }))
+  const dialog = await utils.findByRole('dialog')
+  const robinhood = within(dialog).queryByRole('button', { name: /Robinhood/ })
+  if (robinhood) fireEvent.click(robinhood)
 }
 
 beforeEach(() => {
@@ -136,9 +139,11 @@ test('slim banner hides the warnings until the dialog opens', async () => {
   expect(dialog).not.toBeNull()
   expect(dialog!.open).toBe(false)
 
-  fireEvent.click(await findByRole('button', { name: 'Connect Robinhood' }))
+  fireEvent.click(await findByRole('button', { name: CONNECT_A_BROKER_LABEL }))
   await waitFor(() => expect(dialog!.open).toBe(true))
-  expect(dialog!.textContent).toContain('can’t reach this page')
+  const robinhood = within(dialog as HTMLElement).getByRole('button', { name: /Robinhood/ })
+  fireEvent.click(robinhood)
+  await waitFor(() => expect(dialog!.textContent).toContain('can’t reach this page'))
   expect(dialog!.textContent).toContain('127.0.0.1')
   expect(dialog!.textContent).toContain('Claude Code')
 })
@@ -337,6 +342,7 @@ test('the dialog follows the Robinhood account while another account is viewed',
   fetchBrokerStatus.mockResolvedValue(disconnected)
   fetchAccounts.mockResolvedValue(viewingPaper(false))
   const utils = renderOpenDialog()
+  fireEvent.click(await within(utils.container).findByRole('button', { name: /Robinhood/ }))
   await waitFor(() =>
     expect(utils.container.querySelector(`a[href="${AUTH_URL}"]`)).not.toBeNull(),
   )
@@ -354,6 +360,7 @@ test('a connected viewed account is not mistaken for a connected Robinhood', asy
   fetchAccounts.mockResolvedValue(viewingPaper(false))
   const utils = renderOpenDialog()
 
+  fireEvent.click(await within(utils.container).findByRole('button', { name: /Robinhood/ }))
   await waitFor(() =>
     expect(utils.container.querySelector(`a[href="${AUTH_URL}"]`)).not.toBeNull(),
   )

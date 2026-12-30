@@ -3,7 +3,7 @@
  *
  * The session is the bearer token POST /api/auth/login returned, kept in
  * localStorage so a reload stays signed in. The API layer (api.ts) reads the
- * live token on every request, and any 401 signs this browser out: it means
+ * live token on every request, and any 401 signs this tab out: it means
  * the server ended the session (sign-out elsewhere, password reset, expiry).
  */
 import { useSyncExternalStore } from 'react'
@@ -29,7 +29,7 @@ let current: Session | null = readStoredSession()
 const listeners = new Set<() => void>()
 
 setAccessTokenSource(() => current?.token ?? null)
-setUnauthorizedHandler(() => setSession(null))
+setUnauthorizedHandler(forgetRefusedSession)
 
 function readStoredSession(): Session | null {
   if (typeof window === 'undefined') return null
@@ -48,6 +48,17 @@ function setSession(next: Session | null): void {
   for (const listener of listeners) listener()
 }
 
+/**
+ * A tab left open can hold an older session than the stored one, which another
+ * tab has since signed in with: only the refused one is forgotten.
+ */
+function forgetRefusedSession(): void {
+  const stored = readStoredSession()
+  const hasNewerSession = stored !== null && stored.token !== current?.token
+  setSession(null)
+  if (hasNewerSession) window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stored))
+}
+
 function subscribe(listener: () => void): () => void {
   listeners.add(listener)
   return () => listeners.delete(listener)
@@ -63,8 +74,8 @@ export function useAuth(): AuthState {
   }
 }
 
-export async function signIn(email: string): Promise<void> {
-  setSession(await login(email))
+export async function signIn(email: string, password: string): Promise<void> {
+  setSession(await login(email, password))
 }
 
 export async function signOut(): Promise<void> {

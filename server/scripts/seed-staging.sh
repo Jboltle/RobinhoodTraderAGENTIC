@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build a staging database from production: clone production's schema into
 # TARGET, then copy the shared archive and the per-user history across,
-# never the broker logins or sessions.
+# never the broker logins, sessions or passwords.
 #
 #   SOURCE_DB_URL=postgresql://... TARGET_DB_URL=postgresql://... server/scripts/seed-staging.sh
 #
@@ -25,8 +25,9 @@
 # cannot be shared. They live in accounts.credentials, and before the accounts
 # migration in broker_connections: accounts is copied without that column and
 # broker_connections is not copied at all. sessions are excluded so a
-# production browser token never works against staging. Should either reach
-# TARGET all the same, the closing check removes it there and the script fails.
+# production browser token never works against staging, and user_passwords so
+# staging keeps its own. Should any of them reach TARGET all the same, the
+# closing check removes it there and the script fails.
 set -euo pipefail
 
 : "${SOURCE_DB_URL:?SOURCE_DB_URL is required (production, read-only)}"
@@ -69,11 +70,12 @@ assert_target_has_no_broker_logins() {
 assert_target_has_no_broker_logins "refusing, this is production"
 
 # Shared archive first (no foreign keys), then users, then the rows that
-# reference users. allowed_emails + users let the same people sign in to
-# staging; trades give the dashboard its history and tracked_callouts is the
-# caller book. Every production table is listed except accounts (copied below
-# without its credentials), broker_connections and sessions; a new table has to
-# be added here, and is left out until someone has looked.
+# reference users. allowed_emails + users let the same people be given a
+# password for staging; trades give the dashboard its history and
+# tracked_callouts is the caller book. Every production table is listed except
+# accounts (copied below without its credentials), broker_connections, sessions
+# and user_passwords; a new table has to be added here, and is left out until
+# someone has looked.
 TABLES=(messages callers tracked_callouts recaps recap_insights allowed_emails users trades)
 
 echo "== cloning production schema"
@@ -111,10 +113,11 @@ if [[ -n "$account_columns" ]]; then
     | target_sql -c "copy public.accounts ($account_columns) from stdin"
 fi
 
-# The closing check. A broker login or a session on TARGET here means the copy
-# went wrong. It is removed before the script fails, in a statement that
-# commits (a raise would undo the removal), so a production ciphertext or
-# browser token never stays on staging. Nested ifs as above.
+# The closing check. A broker login, a session or a password on TARGET here
+# means the copy went wrong. It is removed before the script fails, in a
+# statement that commits (a raise would undo the removal), so a production
+# ciphertext, browser token or password hash never stays on staging. Nested ifs
+# as above.
 leaked=$(target_sql -At -c "
   create temp table leaked (what text);
   do \$\$ begin
@@ -131,6 +134,10 @@ leaked=$(target_sql -At -c "
       with removed as (delete from public.sessions returning 1)
       insert into leaked select 'sessions' from removed;
     end if;
+    if to_regclass('public.user_passwords') is not null then
+      with removed as (delete from public.user_passwords returning 1)
+      insert into leaked select 'passwords' from removed;
+    end if;
   end \$\$;
   select string_agg(n || ' ' || what, ', ' order by what)
     from (select count(*) n, what from leaked group by what) found;")
@@ -144,8 +151,18 @@ for migration in ${POST_CLONE_MIGRATIONS:-}; do
   target_sql -1 -f "$migration"
 done
 
-echo "== target row counts (sessions must be 0; no broker login was copied)"
+echo "== target row counts (sessions and user_passwords must be 0; no broker login was copied)"
 target_sql -c "$(target_sql -At -c "
   select string_agg(format('select %L t, count(*) from public.%I', relname, relname), ' union all ' order by relname)
     from pg_class
    where relnamespace = 'public'::regnamespace and relkind = 'r'")"
+
+cat <<'NOTICE'
+
+NOBODY CAN SIGN IN TO STAGING NOW: the passwords it had went with its old
+tables, and production's are never copied. Restart the staging trader, then
+set each user's password:
+
+  railway ssh --service RobinhoodTradingServer --environment Staging -- \
+    node dist/scripts/setPassword.js <email>
+NOTICE

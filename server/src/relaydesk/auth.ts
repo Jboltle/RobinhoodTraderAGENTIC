@@ -33,7 +33,10 @@ export const EXPIRY_MARGIN_MS = MINUTE_MS;
 export const FORCED_REFRESH_GAP_MS = 30 * SECOND_MS;
 
 export const RETRY_MIN_MS = 5 * SECOND_MS;
-export const RETRY_MAX_MS = 5 * MINUTE_MS;
+/** Alerts cannot be read without a token, and an entry is refused at two minutes old. */
+export const RETRY_MAX_MS = 30 * SECOND_MS;
+/** For a wait Google asks for. A bad header must not disable auth. */
+export const RETRY_AFTER_MAX_MS = 15 * MINUTE_MS;
 export const REQUEST_TIMEOUT_MS = 15 * SECOND_MS;
 
 const REJECTION_STATUS = 400;
@@ -198,9 +201,11 @@ function refreshDelayMs(expiresAt: number): number {
   return Math.max(REFRESH_DELAY_FLOOR_MS, Math.min(REFRESH_INTERVAL_MIN_MS + jitter, latestSafeDelay));
 }
 
-/** Retry-After can lengthen a wait but not past the cap, so a bad header cannot disable auth. */
 const retryDelayMs = (consecutiveFailures: number, retryAfterMs: number): number =>
-  Math.min(Math.max(RETRY_MIN_MS * 2 ** (consecutiveFailures - 1), retryAfterMs), RETRY_MAX_MS);
+  Math.max(
+    Math.min(RETRY_MIN_MS * 2 ** (consecutiveFailures - 1), RETRY_MAX_MS),
+    Math.min(retryAfterMs, RETRY_AFTER_MAX_MS)
+  );
 
 /** Its fields are #private so that printing the object cannot print the credentials. */
 export class RelayDeskAuth {

@@ -1,31 +1,52 @@
 /**
  * Sign-in, and the session check in front of every /api route.
  *
- * Sign-in is the email alone: an account's email, or an invited one
- * (allowed_emails), starts a session; nothing is emailed and there is no
- * password. The browser keeps the returned bearer token and sends it on every
- * request; the token is resolved to a user, and that user's selected account is
- * the only scope the route may read or write (see db.ts).
+ * Sign-in is an email and its password. An operator sets the password
+ * (scripts/setPassword.ts); a user without one cannot sign in, and nothing a
+ * request sends can create a user or choose a password. The browser keeps the
+ * returned bearer token and sends it on every request; the token is resolved
+ * to a user, and that user's selected account is the only scope the route may
+ * read or write (see db.ts).
  *
- * ponytail: the email is the whole credential, by choice, so anyone who knows
- * a user's email can act as that user, trades included. The invite list is
- * the only gate. Upgrade path: a second check (password or emailed code) in
- * the login route before the session is created.
+ * An unknown email, a user with no password and a wrong password get the same
+ * reply after the same work, so the reply does not say who has an account.
  */
+import { isIP } from 'node:net';
+
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 
 import { createLogger } from '../shared/logger.js';
-import { newSessionToken } from './credentials.js';
+import { MAX_PASSWORD_LENGTH, newSessionToken, verifyPassword } from './credentials.js';
 import type { AccountRow } from './broker/types.js';
-import type { AuthUser, TraderDb } from './db.js';
+import { databaseErrorReason, type AuthUser, type TraderDb } from './db.js';
+import { createSignInLimiter } from './signInLimiter.js';
 
 const log = createLogger('trader:auth');
 
 /** How long a sign-in lasts before the browser has to sign in again. */
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-const SignInBodySchema = z.object({ email: z.email() });
+const MAX_EMAIL_LENGTH = 254;
+const MS_PER_SECOND = 1000;
+const MS_PER_MINUTE = 60 * MS_PER_SECOND;
+
+const SignInBodySchema = z.object({
+  email: z.email().max(MAX_EMAIL_LENGTH),
+  password: z.string().min(1).max(MAX_PASSWORD_LENGTH),
+});
+
+/** Also what a dashboard from before passwords shows, until its own deploy lands. */
+const SIGN_IN_BODY_ERROR =
+  'Sign-in needs your email and password. No password field here? Reload this page in a few minutes.';
+const SIGN_IN_REFUSED_ERROR = 'Wrong email or password.';
+const SIGN_IN_UNAVAILABLE_ERROR = 'Sign-in is unavailable right now. Try again in a moment.';
+
+/**
+ * Railway's edge sets this to the visitor's address and replaces whatever the
+ * visitor sent. X-Forwarded-For carries the visitor's own claims along.
+ */
+const VISITOR_ADDRESS_HEADER = 'x-real-ip';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -39,7 +60,7 @@ declare module 'fastify' {
 /**
  * Routes that must stay reachable without a user session:
  *   /health          uptime pings (an external cron keeps the box awake)
- *   /api/auth/login  exchanging an email for the token
+ *   /api/auth/login  exchanging an email and password for the token
  */
 const PUBLIC_ROUTES = new Set(['/health', '/api/auth/login']);
 
@@ -139,22 +160,41 @@ export function registerAuth(fastify: FastifyInstance, db: TraderDb): void {
     request.authAccount = session.account;
   });
 
+  const limiter = createSignInLimiter();
+
   fastify.post('/api/auth/login', async (request, reply) => {
     const parsed = SignInBodySchema.safeParse(request.body);
     if (!parsed.success) {
-      return reply.status(400).send({ error: 'body must be { email: string }' });
+      return reply.status(400).send({ error: SIGN_IN_BODY_ERROR });
     }
-    const email = parsed.data.email.trim().toLowerCase();
-    const user = await db.userForSignIn(email);
-    if (!user) {
-      log.warn('sign-in rejected: not an account or invite', { email });
-      return reply.status(403).send({ error: 'this email is not invited' });
+    const email = parsed.data.email.toLowerCase();
+    const address = visitorAddress(request);
+
+    const waitMs = limiter.begin(address, email);
+    if (waitMs !== null) {
+      log.warn('sign-in refused: too many attempts', { email, address });
+      return reply
+        .status(429)
+        .header('retry-after', Math.ceil(waitMs / MS_PER_SECOND))
+        .send({ error: `Too many sign-in attempts. Try again in ${Math.ceil(waitMs / MS_PER_MINUTE)} min.` });
     }
 
-    const token = newSessionToken();
-    await db.createSession(user.id, token, new Date(Date.now() + SESSION_TTL_MS));
-    log.info('signed in', { email });
-    return reply.send({ token, email: user.email ?? email });
+    try {
+      const password = await db.findPassword(email);
+      const matches = await verifyPassword(parsed.data.password, password?.hash ?? null);
+      if (!password || !matches) {
+        log.warn('sign-in refused', { email, address });
+        return reply.status(401).send({ error: SIGN_IN_REFUSED_ERROR });
+      }
+      const token = newSessionToken();
+      await db.createSession(password, token, new Date(Date.now() + SESSION_TTL_MS));
+      limiter.succeeded(address, email);
+      log.info('signed in', { email });
+      return reply.send({ token, email: password.user.email ?? email });
+    } catch (err) {
+      log.error('sign-in failed', { email, error: databaseErrorReason(err) });
+      return reply.status(503).send({ error: SIGN_IN_UNAVAILABLE_ERROR });
+    }
   });
 
   fastify.post('/api/auth/logout', async (request, reply) => {
@@ -164,12 +204,17 @@ export function registerAuth(fastify: FastifyInstance, db: TraderDb): void {
   });
 }
 
+function visitorAddress(request: FastifyRequest): string {
+  const forwarded = request.headers[VISITOR_ADDRESS_HEADER];
+  return typeof forwarded === 'string' && isIP(forwarded) !== 0 ? forwarded : request.ip;
+}
+
 /**
  * Header only, including for /api/stream. EventSource cannot set headers, so
  * the dashboard reads that stream with fetch instead (client/src/lib/stream.ts)
  * rather than putting an access token in a URL where it lands in access logs.
  */
-function bearerToken(request: FastifyRequest): string | null {
+export function bearerToken(request: FastifyRequest): string | null {
   const header = request.headers.authorization;
   if (!header?.startsWith('Bearer ')) return null;
   return header.slice('Bearer '.length).trim() || null;

@@ -11,7 +11,7 @@ export interface IngestEvent {
   readonly occurredAt: Date | null;
   /**
    * RelayDesk's signal, which is not a Caller: one Caller can have several, and
-   * their exits can arrive under only one of them. Stored in `raw`.
+   * their exits arrive under only one of them. See callerIdentity.ts.
    */
   readonly signalId: string | null;
   /** The signal's name as sent, for display. It identifies no one. */
@@ -19,6 +19,10 @@ export interface IngestEvent {
   /** The activity item as received, apart from characters jsonb cannot hold. */
   readonly raw: Record<string, unknown>;
 }
+
+export const ENTRY_EVENT_TYPE = 'entry';
+
+export const isEntry = ({ eventType }: { readonly eventType?: unknown }): boolean => eventType === ENTRY_EVENT_TYPE;
 
 export type GapReason = 'limit_reached' | 'history_ended';
 
@@ -29,10 +33,13 @@ export interface IngestGap {
   readonly reason: GapReason;
 }
 
+/** Longer ones are no RelayDesk id, and Postgres could not index them. */
+const SIGNAL_ID_MAX_LENGTH = 200;
+
 export const ActivityItemSchema = z.looseObject({
   id: z.string().min(1),
   occurredAt: z.iso.datetime({ offset: true }).nullish().catch(null),
-  signalId: z.string().min(1).nullish().catch(null),
+  signalId: z.string().min(1).max(SIGNAL_ID_MAX_LENGTH).nullish().catch(null),
   signalName: z.string().min(1).nullish().catch(null),
 });
 

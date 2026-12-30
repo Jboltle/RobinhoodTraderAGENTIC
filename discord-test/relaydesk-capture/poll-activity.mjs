@@ -12,12 +12,7 @@
 import { captureEndpoints } from "./capture-api-endpoints.mjs";
 import { readEnv, resolveAccessToken } from "./firebase-auth.mjs";
 
-const PATHS = [
-  "/api/activity",
-  "/api/activity/summary",
-  "/api/bots",
-  "/api/trades?limit=20",
-];
+const PATHS = ["/api/activity"];
 
 try {
   const token = await resolveAccessToken(readEnv());

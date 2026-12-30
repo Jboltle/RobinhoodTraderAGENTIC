@@ -4,7 +4,7 @@ An invite-only, multi-tenant system. One Discord ingest fans out to each signed-
 
 - **`server/listener/`** — the **Listener**: a Python Discord gateway client (`discord.py-self`) that reads watched channels **as a member with your own user token** and writes every captured message raw into the `messages` table. Capture only — it never parses, trades, or posts.
 - **`server/src/trader/`** — a Fastify HTTP service whose poller drains unprocessed `messages` rows, uses an LLM to extract a structured trade callout **once** per message, then runs it per connected user: their settings, their risk state, their [Robinhood Trading MCP](https://agent.robinhood.com/mcp/trading) session (Streamable HTTP + OAuth).
-- **`client/`** — a TanStack Start dashboard. Users sign in with their invited email, connect their own Robinhood account, edit their own limits, and watch their own feed.
+- **`client/`** — a TanStack Start dashboard. Users sign in with their invited email and a password, connect their own Robinhood account, edit their own limits, and watch their own feed.
 
 All state lives in Postgres (Railway in production). Users, their brokerage accounts, per-account trades, per-account settings, encrypted per-account broker tokens — and now the raw Discord archive — are rows, not files. **The database is the entire interface between capture and trading** ([ADR-0001](docs/adr/0001-database-as-integration-boundary.md)): the Listener only writes, the trader only polls, and nothing forwards anything anywhere.
 
@@ -38,7 +38,8 @@ One parse serves everyone, which is the cost saving that matters as accounts are
 ### Access model
 
 - Every route is behind a Fastify `preHandler` that resolves the bearer token to a live row in `sessions`. The only public ones are `/health` and `/api/auth/login`.
-- Sign-in is the email alone, and nothing is ever emailed. `POST /api/auth/login` takes an email; if it belongs to an account, or is on the `allowed_emails` invite list (the account is created at that first sign-in), it returns a random session token that lasts 30 days, and only the token's SHA-256 is stored. Any other email gets a 403. **The email is the whole credential: anyone who knows a user's email can sign in as them, trades included**, so treat each user's email as the key to their account.
+- Sign-in is an email and its password, and nothing is ever emailed. The owner sets each user's password from a terminal ([below](#4-invite-yourself)); a user without one cannot sign in, and nothing on the sign-in page creates a user or chooses a password. `POST /api/auth/login` returns a random session token that lasts 30 days. The database holds only the token's SHA-256 and a salted scrypt hash of the password. An unknown email, a missing password and a wrong one all get the same 401.
+- Guesses are limited to 10 per address and 30 per email in 15 minutes ([`server/src/trader/signInLimiter.ts`](server/src/trader/signInLimiter.ts)). The address is the `X-Real-IP` Railway's edge sets. An address a user has already signed in from is exempt from the email limit, so someone else's guesses do not keep that user out.
 - [`server/src/trader/db.ts`](server/src/trader/db.ts) is the only module that talks to the database. Settings, trades and broker tokens belong to an account, and every method that touches them takes `accountId` as its first argument so a caller cannot forget to scope a query. A route never takes an account from the request: the session resolves to the user's selected account (`requireAccount` in [`server/src/trader/auth.ts`](server/src/trader/auth.ts)), which is always one of their own.
 - RLS stays on with default-deny for every table, but nothing is exposed through a public data API: the browser only ever talks to the trader, which connects as the table owner.
 
@@ -56,10 +57,11 @@ The dashboard's Connect dialog offers **Robinhood** or **Alpaca paper**. Alpaca 
 | Table | Scope | Holds |
 | --- | --- | --- |
 | `messages` | shared | The raw Discord archive (Listener-written) + the trader's verdict: `disposition`, `parse`, `processed_at`. The poller's work queue, the idempotency ledger, and the feed source, all in one table. |
-| `users` | per-user | Who can sign in: `id`, `email`, and `selected_account_id`, the account the dashboard and Settings show. |
-| `accounts` | per-account | One row per brokerage account, owned by a user: how it is reached (`adapter`, `institution`, `adapter_data`), its trade settings as typed columns (authoritative; no env or file layer behind them), and its broker tokens in `credentials`, AES-256-GCM encrypted under `RH_TOKENS_VAULT_KEY`, so the database only ever holds ciphertext. Every user has one direct Robinhood account from their first sign-in. |
+| `users` | per-user | One row per person: `id`, `email`, and `selected_account_id`, the account the dashboard and Settings show. |
+| `accounts` | per-account | One row per brokerage account, owned by a user: how it is reached (`adapter`, `institution`, `adapter_data`), its trade settings as typed columns (authoritative; no env or file layer behind them), and its broker tokens in `credentials`, AES-256-GCM encrypted under `RH_TOKENS_VAULT_KEY`, so the database only ever holds ciphertext. Every user has one direct Robinhood account from the start. |
 | `trades` | per-account | One decision row per callout per account. Denormalized so it reads standalone. |
-| `allowed_emails` | shared | The signup gate. |
+| `user_passwords` | per-user | One salted password hash per user; no row, no sign-in. Replacing it deletes the user's `sessions`. |
+| `allowed_emails` | shared | Who may be given an account. |
 | `user_emails` | view | `user_id` + `email` from `auth.users`. The join for identifying a User. |
 
 Daily trade counts and per-ticker cooldowns are **derived** from `trades` with two count queries rather than stored, so a restart no longer resets the daily cap.
@@ -126,13 +128,22 @@ cp client/.env.example client/.env
 
 ### 4. Invite yourself
 
-An email can sign in once it has an account or is on the `allowed_emails` invite list, and the list starts empty. Add yourself — locally in Studio's SQL editor at http://127.0.0.1:54333, in production with `psql` against the Railway Postgres service:
+An email can be given a password once it has an account or is on the `allowed_emails` invite list, and the list starts empty. Add yourself — locally in Studio's SQL editor at http://127.0.0.1:54333, in production with `psql` against the Railway Postgres service:
 
 ```sql
 insert into public.allowed_emails (email) values ('you@example.com');
 ```
 
-The email must be lowercase (there is a check constraint). The account is created the first time that email signs in. To have the invite survive a `npx supabase db reset`, put the same statement in `supabase/seed.sql`; `[db.seed]` in `config.toml` is already enabled and pointed at that path.
+The email must be lowercase (there is a check constraint). To have the invite survive a `npx supabase db reset`, put the same statement in `supabase/seed.sql`; `[db.seed]` in `config.toml` is already enabled and pointed at that path.
+
+Then set the password. The command asks for it twice without showing it, and signs that user out everywhere; run it again to reset one.
+
+```bash
+cd server && npm run password:set -- you@example.com     # local, on SUPABASE_DB_URL
+
+# deployed: runs inside the service's container
+railway ssh --service RobinhoodTradingServer --environment production -- node dist/scripts/setPassword.js you@example.com
+```
 
 ## Run
 
@@ -152,7 +163,7 @@ cd client
 bun run dev      # http://localhost:3001
 ```
 
-On the sign-in screen, enter that email, then connect Robinhood from the dashboard — there is no boot-time OAuth prompt any more, because tokens are per account. The connect dialog warns about two things worth knowing up front: the "can't reach this page" error after consent is expected (Robinhood only allows loopback redirects, so the redirect dead-ends on your own machine and you paste the URL back), and connecting burns that Robinhood account's Claude Code slot.
+On the sign-in screen, enter that email and password, then connect Robinhood from the dashboard — there is no boot-time OAuth prompt any more, because tokens are per account. The connect dialog warns about two things worth knowing up front: the "can't reach this page" error after consent is expected (Robinhood only allows loopback redirects, so the redirect dead-ends on your own machine and you paste the URL back), and connecting burns that Robinhood account's Claude Code slot.
 
 On restart the trader reconnects every account that already had stored tokens, so its MCP session is warm before the first callout rather than during it.
 
@@ -184,8 +195,12 @@ Both need `RELAYDESK_FIREBASE_API_KEY` and `RELAYDESK_FIREBASE_REFRESH_TOKEN` (s
 - **It slows down when told to.** After a `429` it waits as long as RelayDesk asks, or a minute and then longer if it does not say or refuses again, then slows the regular check to every 30 seconds for an hour. After other failures it retries within 30 seconds. A signal or reconnect skips every wait except one RelayDesk asked for. `Retry-After` is honored up to 15 minutes. Rate-limit headers are logged hourly and on every failure.
 - **New events are stored at once, even after an outage.** It reads pages until it reaches a stored event. If that is too far back, it saves the missed period in `ingest_status`, stores the newest events, and fills the rest a page at a time between fetches. A restart resumes the fill. The very first run reads back 24 hours.
 - **A period it cannot fill is saved in `ingest_gaps`**, logged as `INGEST GAP` and sent as a one-off alert ([ingest health alerts](docs/ops/ingest-health-alerts.md)). That happens after 300 requests, or when RelayDesk's history ends too soon. Every start repeats the alert until `acknowledged_at` is set.
-- **An event the database refuses** is stored without its content and judged `failed`, so it cannot block the others. The error log gives its id and code, never the message text.
-- **A signal is not a Caller.** One Caller can have several `signalId`s, so `raw` keeps the signal and `caller_id` stays empty until the grouping is decided. Nobody can follow an event without a Caller, so nothing stored here can trade yet.
+- **An event the database refuses** is stored without its content and judged `failed`, so it cannot block the others. The error log and an `EVENT REFUSED` alert give its id and code, never the message text. Its verdict has the code `refused_by_database`. Until the operator sets `acknowledged_at` on that verdict, it is kept past the 90-day cleanup, and the Caller's exits that name only a ticker are flagged instead of copied, because it may have been an entry. [How to clear it](docs/ops/ingest-health-alerts.md#clearing-a-refused-event).
+- **Following means the whole Caller.** RelayDesk splits one Caller into up to three signals, such as "Name", "Name — High Risk" and "Name — Speculative", and posts their exits under only one of them. `caller_signals` says whose each `signalId` is, by the name without its risk label, case, spaces and dashes, and database triggers give every event its Caller from there. The event keeps its own `signal_id` too.
+- **Only entries name a signal**, because messages carry other names. Until its first entry, a signal has no row there and its events have no Caller, so nobody trades them. A message from such a signal may be an exit, so the operator gets an `UNKNOWN FEED` alert. Once the signal gets a Caller, its stored events get them too. That starts no trade, but the database opens a missed-exit notice for the holders of each exit that was judged without a Caller.
+- **A signal whose first entry has a test name gets no Caller**, so nobody can follow it. That is a name with the word "test" or "testing".
+- **A renamed signal keeps its Caller.** The worker updates its name and label, but only from an entry newer than those stored, and sends a `FEED RENAMED` alert if more than the label changed. While the new name is a test name, `is_test` is on: the database refuses its buys, and the Caller's exits still count.
+- **The operator is told about each new signal** (`FEED ADDED`) and can correct its row, which the worker then leaves alone. [RelayDesk feeds and Callers](docs/ops/relaydesk-feeds.md) says how, and how to fill the table before going live.
 - **First write wins.** If RelayDesk changes an entry later under the same id, the change is logged and the stored row stays. If it reuses the id for something else, such as an exit, that is logged and stored as a second event.
 - **Healthy means read and stored.** The worker-contact alert counts only a fetch that got a usable page and saved everything new.
 - **It wakes the trader** with `pg_notify` on `ingest_events_captured` once new rows are committed.
@@ -431,16 +446,16 @@ What keeps staging apart from production:
 
 Staging services sleep when idle (Railway app sleeping, on for the trader and the dashboard) and wake on the next request. A sleeping trader picks up no `messages` rows, so request its `/health` before inserting a test row. Staging has no edge caching, and its dashboard deploys without waiting for CI.
 
-The generated `*.up.railway.app` addresses are created with `railway domain`; they are not in the file. The staging site signs in by email address alone, like production, and holds a copy of every user's history and settings.
+The generated `*.up.railway.app` addresses are created with `railway domain`; they are not in the file. The staging site signs in like production but with passwords of its own, set with `--environment Staging`, and holds a copy of every user's history and settings.
 
-Staging's database is a clone of production taken on demand, without the broker tokens or sessions: `accounts` is copied without its `credentials` column, and if a stored broker login or a session reaches the target all the same, the script removes it there and fails. `pg_dump` must be at least the server's major version, 18 (`brew install libpq`, which is not put on `PATH`):
+Staging's database is a clone of production taken on demand, without the broker tokens, sessions or passwords: `accounts` is copied without its `credentials` column, and if a stored broker login, a session or a password reaches the target all the same, the script removes it there and fails. `pg_dump` must be at least the server's major version, 18 (`brew install libpq`, which is not put on `PATH`):
 
 ```bash
 PATH="$(brew --prefix libpq)/bin:$PATH" SOURCE_DB_URL="<production public URL>" TARGET_DB_URL="<staging public URL>" \
   server/scripts/seed-staging.sh
 ```
 
-The closing row counts must show `sessions` at zero.
+The closing row counts must show `sessions` and `user_passwords` at zero. A new copy also removes the passwords staging had, so nobody can sign in there until each is set again.
 
 The clone has production's schema. While `staging` is ahead of `main` by a migration, a fresh clone is missing it and the staging trader will not start against it, so list the files production has not had yet and the script applies them after the copy, each in one transaction:
 
@@ -505,13 +520,13 @@ server/
 │   ├── index.ts       supervises trader + Listener as one process tree
 │   ├── shared/        config + validation, types, logger, LLM providers
 │   ├── relaydesk/     RelayDesk ingest worker: activity -> ingest_events (own process, not deployed)
-│   ├── scripts/       one-shot operator CLIs (connect, auth:reset)
+│   ├── scripts/       one-shot operator CLIs (connect, password:set, auth:reset)
 │   ├── ops/           Healthchecks.io alerts: stale ingest, worker health, one-off events
 │   └── trader/
 │       ├── index.ts   process entrypoint (wires deps, starts the server + poller)
 │       ├── poller.ts  the consumer loop: unprocessed messages -> pipeline (catch-up included)
 │       ├── server.ts  Fastify routes: GET /health, /api/*
-│       ├── auth.ts    Supabase JWT preHandler; the public-route list lives here
+│       ├── auth.ts    sign-in and the session preHandler; the public-route list lives here
 │       ├── db.ts      the only database client; every per-account method takes accountId first
 │       ├── pipeline/  parse-once + per-account fan-out, riskFilter, execute, summarize
 │       ├── broker/    per-account broker registry, shared broker errors, tick rounding
@@ -519,6 +534,7 @@ server/
 supabase/
 ├── config.toml        local stack config (ports shifted off the CLI defaults)
 └── migrations/        the schema; portable to a hosted project with `db push`
+sql/greenfield/        starting schema for the RelayDesk-only repo; nothing here applies it
 client/                web dashboard (TanStack Start)
 ```
 
