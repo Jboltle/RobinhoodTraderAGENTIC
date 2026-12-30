@@ -26,6 +26,7 @@ import { MAX_TRIES_PER_MESSAGE, drainOnce } from '../poller.js';
 import { createLoginSaver } from '../robinhood/loginSaver.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import { SupabaseOAuthProvider } from '../robinhood/oauthProvider.js';
+import { FOLLOW_UP_AFTER_MS, createSendingSweep } from '../sendingMonitor.js';
 import { buildServer } from '../server.js';
 import { BUYING, callerIdOf, createFakeDb, fakeAlpacaPaperAccount, fakeTokens, type FakeDb } from './fakeDb.js';
 import {
@@ -125,13 +126,13 @@ function world(
       new Map(),
       memory
     );
-  return { fake, db, processor, sweep };
+  return { fake, db, processor, sweep, events, registry };
 }
 
 const decisionsOf = (db: FakeDb, accountId: string): Promise<Decision[]> => db.listDecisions(accountId, 10);
 
 /** Runs `method` on the real fake, but drops the connection the first `times`. */
-function dropConnection(db: FakeDb, method: 'recordDecision' | 'getSettings', times: number): void {
+function dropConnection(db: FakeDb, method: 'recordDecision' | 'getSettings' | 'saveSending' | 'settleSending', times: number): void {
   const spy = vi.spyOn(db, method);
   for (let i = 0; i < times; i += 1) spy.mockRejectedValueOnce(CONNECTION_LOST);
 }
@@ -145,12 +146,66 @@ describe('1. a dropped database connection', () => {
   it('retries the save of a placed buy; the broker hears of it once', async () => {
     const broker = makeFakeBroker({ equityMark: 20 });
     const { fake, processor } = world({ [ACCOUNT]: broker }, retrying);
-    dropConnection(fake, 'recordDecision', 2);
+    dropConnection(fake, 'saveSending', 2);
+    dropConnection(fake, 'settleSending', 2);
 
     await processor.process(envelope('message-1'));
 
     expect(await decisionsOf(fake, ACCOUNT)).toMatchObject([{ kind: 'submitted', order: { orderId: 'eq-001' } }]);
     expect(broker.placeOrder).toHaveBeenCalledOnce();
+  });
+
+  it('that hides the answer to "saved as sending" still sends the order, once', async () => {
+    const broker = makeFakeBroker({ equityMark: 20 });
+    const { fake, processor } = world({ [ACCOUNT]: broker }, retrying);
+    const save = fake.saveSending.bind(fake);
+    vi.spyOn(fake, 'saveSending').mockImplementationOnce(async (...args) => {
+      await save(...args);
+      throw CONNECTION_LOST;
+    });
+
+    await processor.process(envelope('message-1'));
+
+    expect(await decisionsOf(fake, ACCOUNT)).toMatchObject([{ kind: 'submitted' }]);
+    expect(broker.placeOrder).toHaveBeenCalledOnce();
+  });
+
+  it('that keeps a trade from being saved sends nothing, and the page says so', async () => {
+    const broker = makeFakeBroker({ equityMark: 20 });
+    const { fake, processor, events } = world({ [ACCOUNT]: broker }, retrying);
+    const shown: Decision[] = [];
+    events.subscribe(ACCOUNT, { onDecision: (decision) => shown.push(decision) });
+    dropConnection(fake, 'saveSending', 3);
+
+    await processor.process(envelope('message-1'));
+
+    expect(broker.placeOrder).not.toHaveBeenCalled();
+    expect(shown).toMatchObject([
+      { kind: 'execution_failed', reason: 'The database did not answer. Try again in a moment. No order was sent.' },
+    ]);
+  });
+
+  it("after the broker answered leaves the order as sent; it is finished from the broker's own record", async () => {
+    vi.useFakeTimers({ now: NOW });
+    try {
+      const broker = makeFakeBroker({ equityMark: 20, overrides: { findOrder: vi.fn(async () => FOUND) } });
+      const { fake, processor, events, registry } = world({ [ACCOUNT]: broker }, retrying);
+      vi.spyOn(fake, 'settleSending').mockRejectedValueOnce(new DatabaseError('refused', false, null));
+      const shown: Decision[] = [];
+      events.subscribe(ACCOUNT, { onDecision: (decision) => shown.push(decision) });
+
+      await processor.process(envelope('message-1'));
+      expect(shown.at(-1)).toMatchObject({ kind: 'sending', code: 'order_unknown', reason: expect.stringMatching(/may have been placed/) });
+
+      // A restarted trader has nothing but the row.
+      vi.setSystemTime(NOW.getTime() + FOLLOW_UP_AFTER_MS + 1);
+      await createSendingSweep({ db: fake, brokers: registry, events })();
+
+      expect(await decisionsOf(fake, ACCOUNT)).toMatchObject([{ kind: 'submitted', order: PLACED }]);
+      expect(broker.placeOrder).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('while Max Loss sells: the sale is not sent again, and is saved once the database is back', async () => {
@@ -195,7 +250,7 @@ describe('2. an order whose answer is lost', () => {
     await processor.process(envelope('message-1'));
 
     expect(await decisionsOf(fake, ACCOUNT)).toMatchObject([
-      { kind: 'execution_failed', code: 'order_unknown', order: { symbol: 'XYZ' } },
+      { kind: 'sending', code: 'order_unknown', order: { symbol: 'XYZ' } },
     ]);
     expect(broker.placeOrder).toHaveBeenCalledOnce();
   });
@@ -313,6 +368,19 @@ describe('3. a failure reaches the page as a plain message', () => {
 
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ decision: { kind: 'execution_failed', reason: 'insufficient buying power' } });
+  });
+
+  it('a trade that should wait for approval but cannot be saved, instead of a request nobody can answer', async () => {
+    const { fake, processor, events } = world({ [ACCOUNT]: makeFakeBroker({ equityMark: 20 }) });
+    fake.seedSettings(ACCOUNT, { ...(await fake.getSettings(ACCOUNT)), executionMode: 'approval' });
+    vi.spyOn(fake, 'recordDecision').mockRejectedValueOnce(new DatabaseError('refused', false, null));
+    const shown: Decision[] = [];
+    events.subscribe(ACCOUNT, { onDecision: (decision) => shown.push(decision) });
+
+    await processor.process(envelope('message-1'));
+
+    expect(shown).toMatchObject([{ kind: 'execution_failed', reason: 'This trade could not be saved. No order was sent.' }]);
+    expect(await decisionsOf(fake, ACCOUNT)).toEqual(shown);
   });
 
   it('a broker that is down', async () => {
@@ -484,5 +552,41 @@ describe('Max Loss after this change', () => {
       ['QQQ', 'sell', 3],
     ]);
     expect((await decisionsOf(fake, ACCOUNT)).map((d) => d.kind)).toEqual(['max_loss_exit', 'max_loss_exit']);
+  });
+
+  it.each(['buy', 'sell'] as const)('sells the whole position while a %s of it has no answer yet', async (side) => {
+    const broker = losing();
+    const { fake, sweep } = world({ [ACCOUNT]: broker });
+    fake.seedDecision(ACCOUNT, {
+      at: NOW.toISOString(), messageId: 'unanswered', kind: 'sending', code: null, reason: 'sent', ticker: 'XYZ', action: side,
+      order: { symbol: 'XYZ', side, assetType: 'equity', quantity: 10, orderType: 'limit', limitPrice: 100, option: null, orderId: null, status: null },
+    });
+
+    await sweep();
+
+    expect(broker.placeOrder.mock.calls.map(([{ side, quantity }]) => [side, quantity])).toEqual([['sell', 10]]);
+  });
+
+  it('sells an option while a sale of it has no answer yet', async () => {
+    const broker = makeFakeBroker({ positions: [optionPosition('QQQ', 'call', 710, '2026-10-16', 3)], optionMark: 0.5 });
+    const { fake, sweep } = world({ [ACCOUNT]: broker });
+    const contract = {
+      symbol: 'QQQ', assetType: 'option', quantity: 3, orderType: 'limit', limitPrice: 2,
+      option: { optionType: 'call', strike: 710, expiration: '2026-10-16' },
+    } as const;
+    fake.seedMessage({ messageId: 'bought', authorId: AUTHOR, sentAt: NOW.toISOString() });
+    fake.seedDecision(ACCOUNT, {
+      at: NOW.toISOString(), messageId: 'bought', kind: 'submitted', code: null, reason: 'bought', ticker: 'QQQ', action: 'buy',
+      order: { ...contract, side: 'buy', orderId: 'buy-1', status: 'filled', filledQuantity: 3, averageFillPrice: 1.9 },
+    });
+    fake.seedDecision(ACCOUNT, {
+      at: NOW.toISOString(), messageId: 'selling', kind: 'sending', code: null, reason: 'sent', ticker: 'QQQ', action: 'sell',
+      order: { ...contract, side: 'sell', orderId: null, status: null, lots: [{ lotId: 'bought', quantity: 3 }] },
+    });
+
+    await sweep();
+
+    expect(broker.placeOrder.mock.calls.map(([{ side, quantity }]) => [side, quantity])).toEqual([['sell', 3]]);
+    expect((await decisionsOf(fake, ACCOUNT)).map(({ kind }) => kind)).toContain('max_loss_exit');
   });
 });

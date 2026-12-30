@@ -148,6 +148,18 @@ export async function sweepFills(deps: FillMonitorDeps, since?: Date): Promise<S
   return { open: rows.length, updated };
 }
 
+/**
+ * Bring one account's working option orders up to date before it sells: a sale
+ * may only take what a purchase is recorded to have filled, and a fill of the
+ * last seconds is not recorded yet.
+ */
+export async function syncAccountFills(account: AccountRow, deps: FillMonitorDeps, now: Date): Promise<void> {
+  const rows = (await deps.db.listOpenOrders(new Date(now.getTime() - FILL_LOOKBACK_MS))).filter(
+    ({ accountId, decision }) => accountId === account.id && decision.order?.assetType === 'option'
+  );
+  if (rows.length > 0) await syncAccount(account, rows, deps, now);
+}
+
 async function syncAccount(
   account: AccountRow,
   rows: readonly OpenOrderRow[],

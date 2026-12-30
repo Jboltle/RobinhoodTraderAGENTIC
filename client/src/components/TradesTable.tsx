@@ -28,7 +28,7 @@ import type {
   SubmittedOrder,
 } from '../lib/api'
 import { callerPrice, priceGapPct } from '../lib/callerPrice'
-import { DEAD_ORDER_STATES } from '../lib/decisions'
+import { DEAD_ORDER_STATES, isOrderUnknown } from '../lib/decisions'
 import { callersByAuthorId, resolveTradeCaller, type TradeCallerFace } from '../lib/following'
 
 /** Decision kinds that belong in the trades table at all. */
@@ -36,6 +36,7 @@ const TRADE_KINDS = new Set<DecisionKind>([
   'risk_rejected',
   'pending_approval',
   'rejected',
+  'sending',
   'submitted',
   'execution_failed',
   'max_loss_exit',
@@ -58,7 +59,7 @@ export type TradeStatusFilter =
 
 const FILTER_KINDS: Record<Exclude<TradeStatusFilter, 'all'>, DecisionKind[]> = {
   pending: ['pending_approval'],
-  executed: ['submitted', 'max_loss_exit'],
+  executed: ['sending', 'submitted', 'max_loss_exit'],
   skipped: ['risk_rejected', 'rejected'],
   failed: ['execution_failed'],
 }
@@ -695,7 +696,20 @@ function ApprovalControls({ decision }: { decision: Decision }) {
 export function Outcome({ decision }: { decision: Decision }) {
   // Machine code from the trader (e.g. cooldown_active); older log entries predate it.
   const code = decision.code ? ` [${decision.code}]` : ''
+  if (isOrderUnknown(decision)) {
+    return (
+      <span className={`${chipClass} bg-warn/15 text-warn`} title={decision.reason}>
+        order state unknown: check your broker
+      </span>
+    )
+  }
   switch (decision.kind) {
+    case 'sending':
+      return (
+        <span className={`${chipClass} bg-ink-700 text-ink-400`} title={decision.reason}>
+          sent, waiting for your broker
+        </span>
+      )
     case 'submitted': {
       const state = orderStateLabel(decision.order)
       return (
@@ -720,13 +734,6 @@ export function Outcome({ decision }: { decision: Decision }) {
         </span>
       )
     case 'execution_failed':
-      if (decision.code === 'order_unknown') {
-        return (
-          <span className={`${chipClass} bg-warn/15 text-warn`} title={decision.reason}>
-            order state unknown: check your broker
-          </span>
-        )
-      }
       return (
         <span
           className={`${chipClass} bg-loss/10 text-loss`}

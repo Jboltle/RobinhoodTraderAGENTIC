@@ -30,7 +30,7 @@ import {
   type ResolvedTradeSettings,
   type TradeSettings,
 } from '../../shared/types.js';
-import { unknownOrder } from '../db.js';
+import { SENDING_REASON } from '../db.js';
 import { SETTINGS_RULES, SettingsRuleError } from '../settingsRules.js';
 import type {
   ApprovalOutcome,
@@ -87,6 +87,15 @@ const DISPOSITION_FROM_FEED_STATUS: Record<CalloutFeedStatus, MessageDisposition
   failed: 'failed',
   skipped: 'missed',
 };
+
+interface FakeTradeRow {
+  readonly accountId: string;
+  decision: Decision;
+  readonly clientOrderId: string;
+  approvedAt?: string;
+  sentAt?: Date;
+  isInDoubt?: boolean;
+}
 
 export interface ScopedCall {
   readonly method: string;
@@ -197,7 +206,7 @@ export function createFakeDb(): FakeDb {
     settings.set(accountId, value);
     return value;
   };
-  const trades: Array<{ accountId: string; decision: Decision; approvedAt?: string }> = [];
+  const trades: FakeTradeRow[] = [];
   const brokerTokens = new Map<string, PersistedState>();
   const alpacaCredentials = new Map<string, import('../alpaca/credentials.js').AlpacaStoredCredentials>();
   /** Accounts with disconnected_at set: disconnected here, or found gone by a sync. */
@@ -225,6 +234,11 @@ export function createFakeDb(): FakeDb {
   const sessions = new Map<string, { user: AuthUser; expiresAt: Date | null }>();
   /** User id -> password. */
   const passwords = new Map<string, StoredPassword>();
+
+  const newTrade = (accountId: string, decision: Decision): FakeTradeRow => ({ accountId, decision, clientOrderId: randomUUID() });
+  const tradeOf = (accountId: string, messageId: string): FakeTradeRow | undefined =>
+    trades.find((row) => row.accountId === accountId && row.decision.messageId === messageId);
+  const isSent = ({ kind }: Decision): boolean => kind === 'submitted' || kind === 'sending';
 
   const moveApproval = (
     accountId: string,
@@ -256,6 +270,7 @@ export function createFakeDb(): FakeDb {
         authorId: messages.get(row.decision.messageId)?.authorId ?? null,
         at: row.decision.at,
         order: row.decision.order,
+        isSending: row.decision.kind === 'sending',
       }));
   const decisionsFor = (accountId: string): Decision[] =>
     trades.filter((row) => row.accountId === accountId).map((row) => row.decision);
@@ -322,7 +337,7 @@ export function createFakeDb(): FakeDb {
     },
     seedDecision(accountId, decision) {
       ensureAccount(accountId);
-      trades.push({ accountId, decision });
+      trades.push(newTrade(accountId, decision));
     },
     seedBrokerTokens(accountId, state) {
       ensureAccount(accountId);
@@ -421,21 +436,46 @@ export function createFakeDb(): FakeDb {
       if (trades.some((r) => r.accountId === accountId && r.decision.messageId === decision.messageId)) {
         return;
       }
-      trades.push({ accountId, decision });
+      trades.push(newTrade(accountId, decision));
       record('recordDecision', accountId, undefined);
+    },
+    async saveSending(accountId, decision, clientOrderId) {
+      const existing = tradeOf(accountId, decision.messageId);
+      if (existing === undefined) {
+        trades.push({ ...newTrade(accountId, decision), clientOrderId, sentAt: new Date() });
+      }
+      const isOurs = existing === undefined || (existing.clientOrderId === clientOrderId && existing.decision.kind === 'sending');
+      return record('saveSending', accountId, isOurs);
     },
     async resolvePendingApproval(accountId, messageId, outcome) {
       const moved = moveApproval(accountId, messageId, (d) => d.kind === 'pending_approval', outcome);
       return record('resolvePendingApproval', accountId, moved);
     },
     async claimPendingApproval(accountId, messageId, order, approvedAt) {
-      const claim = unknownOrder(order, approvedAt);
-      const moved = moveApproval(accountId, messageId, (d) => d.kind === 'pending_approval', claim);
-      return record('claimPendingApproval', accountId, moved);
+      const row = tradeOf(accountId, messageId);
+      const isOurs =
+        row?.decision.kind === 'pending_approval' ||
+        (row?.decision.kind === 'sending' && row.decision.order?.approvalId === order.approvalId);
+      if (row?.decision.kind === 'pending_approval') {
+        row.decision = { ...row.decision, kind: 'sending', code: null, reason: SENDING_REASON, order };
+        row.approvedAt = approvedAt;
+        row.sentAt = new Date();
+      }
+      return record('claimPendingApproval', accountId, isOurs ? row!.clientOrderId : null);
     },
-    async settleClaimedApproval(accountId, messageId, outcome) {
-      moveApproval(accountId, messageId, (d) => d.code === 'order_unknown', outcome);
-      record('settleClaimedApproval', accountId, undefined);
+    async settleSending(accountId, messageId, { kind, code, reason, order, doubt }) {
+      const row = tradeOf(accountId, messageId);
+      const isSending = row?.decision.kind === 'sending';
+      if (isSending) {
+        row.decision = { ...row.decision, kind, code, reason, order: { ...row.decision.order!, ...order } };
+        row.isInDoubt = doubt !== undefined;
+      }
+      return record('settleSending', accountId, isSending);
+    },
+    async listSending(savedBefore) {
+      return trades
+        .filter((row) => row.decision.kind === 'sending' && (row.sentAt ?? new Date(row.decision.at)) < savedBefore)
+        .map(({ accountId, decision, clientOrderId, isInDoubt }) => ({ accountId, decision, clientOrderId, isInDoubt: isInDoubt === true }));
     },
     async updateOrder(accountId, messageId, order) {
       const row = trades.find((r) => r.accountId === accountId && r.decision.messageId === messageId);
@@ -461,13 +501,13 @@ export function createFakeDb(): FakeDb {
     },
     async countEntriesSince(accountId, since) {
       const count = decisionsFor(accountId).filter(
-        (d) => d.kind === 'submitted' && d.action === 'buy' && Date.parse(d.at) >= since.getTime()
+        (d) => isSent(d) && d.action === 'buy' && Date.parse(d.at) >= since.getTime()
       ).length;
       return record('countEntriesSince', accountId, count);
     },
     async lastSubmittedAt(accountId, ticker) {
       const times = decisionsFor(accountId)
-        .filter((d) => d.kind === 'submitted' && d.ticker === ticker.toUpperCase())
+        .filter((d) => isSent(d) && d.ticker === ticker.toUpperCase())
         .map((d) => Date.parse(d.at));
       return record('lastSubmittedAt', accountId, times.length ? new Date(Math.max(...times)) : null);
     },

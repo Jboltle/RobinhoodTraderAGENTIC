@@ -1707,3 +1707,32 @@ describe('fan-out — option exit over a resting Max Loss stop', () => {
     expect((await db.listOpenOptionLots(USER)).map((lot) => lot.lotId)).toEqual(['lot-new']);
   });
 });
+
+it('an exit in the seconds after a fill sells the purchase, though its fill was not recorded yet', async () => {
+  const option = { optionType: 'call', strike: 707, expiration: '2026-06-11' } as const;
+  const { db, deps, broker } = setup(TRIM_QQQ_FIRST.expectedCallout, {
+    overrides: {
+      getOrders: async () => [
+        {
+          orderId: 'buy-1', instrument: { kind: 'option', symbol: 'QQQ', ...option }, side: 'buy',
+          quantity: 2, status: 'filled', fillPrice: 1, fillPricePerShare: true, createdAt: null,
+        },
+      ],
+    },
+  });
+  const at = new Date().toISOString();
+  db.seedMessage({ messageId: 'lot-a', sentAt: at, authorId: 'test-author' });
+  db.seedDecision(USER, {
+    at, messageId: 'lot-a', kind: 'submitted', code: null, reason: 'sent', ticker: 'QQQ', action: 'buy',
+    order: {
+      symbol: 'QQQ', side: 'buy', assetType: 'option', quantity: 2, orderType: 'limit', limitPrice: 1, option,
+      orderId: 'buy-1', status: 'queued',
+    },
+  });
+
+  await createMessageProcessor(deps).process(envelopeFromFixture(TRIM_QQQ_FIRST));
+
+  expect(placedOrders(broker, 'option')).toHaveLength(1);
+  const exit = (await db.listDecisions(USER, 10)).find(({ action }) => action === 'sell')!;
+  expect(exit.order!.lots).toEqual([{ lotId: 'lot-a', quantity: exit.order!.quantity }]);
+});

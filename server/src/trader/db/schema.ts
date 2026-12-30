@@ -26,6 +26,7 @@ import {
   timestamp,
   uuid,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 import type { TradingExpansionId } from '../../shared/expansion.js';
 import type { Callout, Decision, ExecutionMode, OptionType, ResolvedTradeSettings } from '../../shared/types.js';
@@ -137,6 +138,17 @@ export const trades = pgTable('trades', {
   ticker: text('ticker'),
   action: text('action').$type<Decision['action']>(),
   orderPayload: jsonb('order_payload').$type<Decision['order']>(),
+  /**
+   * Our id for the order, given to the broker when sending. Set when the row is
+   * inserted and never in an update: it is a key, and changing one locks the row
+   * against the sales that point at it.
+   */
+  clientOrderId: text('client_order_id').notNull().default(sql`gen_random_uuid()`),
+  sentAt: isoTimestamp('sent_at'),
+  /** Two good lookups found no trace of a `sending` order. It may still turn up. */
+  notFoundAt: isoTimestamp('not_found_at'),
+  /** The broker could not say what became of a `sending` order. */
+  needsReviewAt: isoTimestamp('needs_review_at'),
   approvedAt: isoTimestamp('approved_at'),
   timestamp: isoTimestamp('timestamp').notNull().defaultNow(),
 });

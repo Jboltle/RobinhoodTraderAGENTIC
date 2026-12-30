@@ -193,6 +193,27 @@ describe('cancelStops — the cancel succeeds', () => {
     expect(read).not.toHaveBeenCalled();
     expect(await stopIds(db)).toEqual({ 'lot-a': null });
   });
+
+  it('still finds the stop of a lot whose sale is saved as sent', async () => {
+    const db = createFakeDb();
+    seedLot(db, 'lot-a', '2026-06-11T13:00:00.000Z', 2, 'stop-a');
+    const [lot] = await db.listOpenOptionLots(USER);
+    db.seedDecision(USER, {
+      at: '2026-06-11T14:00:00.000Z',
+      messageId: 'sale',
+      kind: 'sending',
+      code: null,
+      reason: 'sent',
+      ticker: 'QQQ',
+      action: 'sell',
+      order: { ...lot!.buyOrder, side: 'sell', orderId: null, status: null, stopOrderId: null, lots: [{ lotId: 'lot-a', quantity: 2 }] },
+    });
+    const { broker, cancel } = makeBroker([], []);
+
+    await cancelStops(db, USER, broker, 'QQQ', OPTION);
+
+    expect(cancel).toHaveBeenCalledExactlyOnceWith('stop-a');
+  });
 });
 
 describe('cancelStops — the cancel is refused', () => {
@@ -404,7 +425,7 @@ describe('own-target ladder over a stop that had already filled', () => {
       expect.objectContaining({ side: 'sell', quantity: 3, type: 'limit', limitPrice: 1.5 }),
       expect.any(Function)
     );
-    expect((await db.listDecisions(USER, 10)).find((row) => row.messageId.startsWith('ladder:lot-new:50:'))?.order?.lots).toEqual([
+    expect((await db.listDecisions(USER, 10)).find((row) => row.messageId.startsWith('target-50:lot-new:'))?.order?.lots).toEqual([
       { lotId: 'lot-new', quantity: 3, gainPct: 50 },
     ]);
   });

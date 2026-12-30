@@ -239,16 +239,27 @@ export interface ApprovalOutcome {
 
 const SENT_BUT_NOT_SAVED = 'This sale was sent, but its details were not saved. Check it in your broker account.';
 
-/** What a claimed trade says until the broker's answer is saved. */
-export const unknownOrder = (order: SubmittedOrder, approvedAt: string): ApprovalOutcome => ({
-  kind: 'execution_failed',
-  code: 'order_unknown',
-  reason:
-    'Approved, but the broker\'s answer was not saved. The order may have been placed: check your broker account ' +
-    'before placing it again. If it was placed, manage it there: the trader may not sell it when the Caller does.',
-  order,
-  approvedAt,
-});
+/** What became of a trade saved as `sending`. `sending` again when that is still not known. */
+export interface SendingAnswer {
+  readonly kind: Extract<Decision['kind'], 'submitted' | 'execution_failed' | 'sending'>;
+  readonly code: Decision['code'];
+  readonly reason: string;
+  /** Added to the stored order. Its size and limit stay as they were sent. */
+  readonly order: Pick<SubmittedOrder, 'orderId' | 'status'>;
+  /** What looking the order up came to, when it settled nothing. */
+  readonly doubt?: 'not_found' | 'needs_review';
+}
+
+/** A trade whose order went out, or was about to, and whose answer is not saved. */
+export interface SendingRow {
+  readonly accountId: string;
+  readonly decision: Decision;
+  readonly clientOrderId: string;
+  /** An earlier lookup already told the user that the order's state is in doubt. */
+  readonly isInDoubt: boolean;
+}
+
+export type ApprovedOrder = SubmittedOrder & Required<Pick<SubmittedOrder, 'approvalId'>>;
 
 /** A user identified by a live session token. */
 export interface AuthUser {
@@ -351,14 +362,23 @@ export interface TraderDb {
     outcome: ApprovalOutcome
   ): Promise<boolean>;
   /**
-   * Take a pending trade before `order` goes to the broker. Only one caller
-   * gets true, across every trader process; the others must send nothing.
-   * The row says order_unknown until settleClaimedApproval, so a crash in
-   * between leaves it telling the truth and out of reach of another approve.
+   * Save a trade as `sending`, before its order goes to the broker. Only who
+   * gets true may send it, under `clientOrderId`: anyone else's trade for the
+   * same message is already there. Rejects when the database refuses the trade;
+   * nothing may be sent then either.
    */
-  claimPendingApproval(accountId: string, messageId: string, order: SubmittedOrder, approvedAt: string): Promise<boolean>;
-  /** Record what the broker answered for a claimed trade. */
-  settleClaimedApproval(accountId: string, messageId: string, outcome: ApprovalOutcome): Promise<void>;
+  saveSending(accountId: string, decision: Decision, clientOrderId: string): Promise<boolean>;
+  /**
+   * Move a pending trade to `sending`, before `order` goes to the broker.
+   * Resolves to the id to send it under, for one caller only across every trader
+   * process; null means someone else has it and nothing may be sent. The
+   * order's approvalId tells a repeat of this same call from another approve.
+   */
+  claimPendingApproval(accountId: string, messageId: string, order: ApprovedOrder, approvedAt: string): Promise<string | null>;
+  /** Record what became of a trade saved as `sending`. False when it no longer was. */
+  settleSending(accountId: string, messageId: string, answer: SendingAnswer): Promise<boolean>;
+  /** Every account's trades still `sending` that were saved before `savedBefore`, oldest first. */
+  listSending(savedBefore: Date): Promise<SendingRow[]>;
   /** Decisions for the given callouts, keyed by message id. */
   decisionsByMessageId(accountId: string, messageIds: readonly string[]): Promise<Map<string, Decision>>;
   /**
@@ -374,9 +394,9 @@ export interface TraderDb {
    */
   feedVersion(accountId: string, limit: number): Promise<string>;
 
-  /** Submitted orders since `since` — the daily cap counter. */
+  /** Buys sent since `since`, answered or not: the daily cap counter. */
   countEntriesSince(accountId: string, since: Date): Promise<number>;
-  /** When this account last submitted an order for `ticker`; null if never. */
+  /** When this account last sent an order for `ticker`, answered or not; null if never. */
   lastSubmittedAt(accountId: string, ticker: string): Promise<Date | null>;
 
   getBrokerTokens(accountId: string): Promise<PersistedState | null>;
@@ -632,6 +652,7 @@ class DrizzleTraderDb implements TraderDb {
     const trade = {
       id: trades.id,
       messageId: trades.messageId,
+      kind: trades.kind,
       action: trades.action,
       at: trades.timestamp,
       order: trades.orderPayload,
@@ -655,6 +676,7 @@ class DrizzleTraderDb implements TraderDb {
       authorId: row.authorId,
       at: row.at.toISOString(),
       order: row.order,
+      isSending: row.kind === 'sending',
     }));
   }
 
@@ -738,33 +760,123 @@ class DrizzleTraderDb implements TraderDb {
       );
   }
 
+  async saveSending(accountId: string, decision: Decision, clientOrderId: string): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      await lockForSending(tx, accountId, decision.order);
+      const [saved] = await tx
+        .insert(trades)
+        .values({ ...tradeValues(accountId, decision), clientOrderId, sentAt: SENT_NOW })
+        .onConflictDoNothing(ONE_PER_MESSAGE)
+        .returning({ id: trades.id });
+      if (saved) {
+        await linkPurchases(tx, saved.id, decision.order);
+        return true;
+      }
+      // Already there. Under our own id it is this call's: its first commit went
+      // through and only the answer was lost, so the order has not gone out yet.
+      const own = await tx
+        .select({ id: trades.id })
+        .from(trades)
+        .where(
+          and(
+            eq(trades.accountId, accountId),
+            eq(trades.messageId, decision.messageId),
+            eq(trades.clientOrderId, clientOrderId),
+            eq(trades.kind, 'sending')
+          )
+        );
+      return own.length > 0;
+    });
+  }
+
   async resolvePendingApproval(
     accountId: string,
     messageId: string,
     outcome: ApprovalOutcome
   ): Promise<boolean> {
-    return (await moveApproval(this.db, accountId, messageId, eq(trades.kind, 'pending_approval'), outcome)) !== null;
+    const updated = await this.db
+      .update(trades)
+      .set({
+        kind: outcome.kind,
+        code: outcome.code,
+        reason: outcome.reason,
+        orderPayload: outcome.order,
+        approvedAt: new Date(outcome.approvedAt),
+      })
+      .where(and(tradeKey(accountId, messageId), eq(trades.kind, 'pending_approval')))
+      .returning({ id: trades.id });
+    return updated.length > 0;
   }
 
   async claimPendingApproval(
     accountId: string,
     messageId: string,
-    order: SubmittedOrder,
+    order: ApprovedOrder,
     approvedAt: string
-  ): Promise<boolean> {
-    const claim = unknownOrder(order, approvedAt);
+  ): Promise<string | null> {
     return this.db.transaction(async (tx) => {
-      const tradeId = await moveApproval(tx, accountId, messageId, eq(trades.kind, 'pending_approval'), claim);
-      if (tradeId === null) return false;
-      // Approving can cut the sale, and its purchases with it.
-      await tx.delete(exitLots).where(eq(exitLots.exitTradeId, tradeId));
-      await linkPurchases(tx, tradeId, order);
-      return true;
+      await lockForSending(tx, accountId, order);
+      const [claimed] = await tx
+        .update(trades)
+        .set({
+          kind: 'sending',
+          code: null,
+          reason: SENDING_REASON,
+          orderPayload: order,
+          approvedAt: new Date(approvedAt),
+          sentAt: SENT_NOW,
+        })
+        .where(and(tradeKey(accountId, messageId), eq(trades.kind, 'pending_approval')))
+        .returning({ id: trades.id, clientOrderId: trades.clientOrderId });
+      if (claimed) {
+        await tx.delete(exitLots).where(eq(exitLots.exitTradeId, claimed.id));
+        await linkPurchases(tx, claimed.id, order);
+        return claimed.clientOrderId;
+      }
+      // As in saveSending: this same approve took it, and its answer was lost.
+      const [own] = await tx
+        .select({ clientOrderId: trades.clientOrderId })
+        .from(trades)
+        .where(
+          and(
+            tradeKey(accountId, messageId),
+            eq(trades.kind, 'sending'),
+            sql`${trades.orderPayload} ->> 'approvalId' = ${order.approvalId}`
+          )
+        );
+      return own?.clientOrderId ?? null;
     });
   }
 
-  async settleClaimedApproval(accountId: string, messageId: string, outcome: ApprovalOutcome): Promise<void> {
-    await moveApproval(this.db, accountId, messageId, eq(trades.code, 'order_unknown'), outcome);
+  async settleSending(accountId: string, messageId: string, answer: SendingAnswer): Promise<boolean> {
+    const now = new Date();
+    const settled = await this.db
+      .update(trades)
+      .set({
+        kind: answer.kind,
+        code: answer.code,
+        reason: answer.reason,
+        orderPayload: sql`${trades.orderPayload} || ${JSON.stringify(answer.order)}::text::jsonb`,
+        notFoundAt: answer.doubt === 'not_found' ? now : null,
+        needsReviewAt: answer.doubt === 'needs_review' ? now : null,
+      })
+      .where(and(tradeKey(accountId, messageId), eq(trades.kind, 'sending')))
+      .returning({ id: trades.id });
+    return settled.length > 0;
+  }
+
+  async listSending(savedBefore: Date): Promise<SendingRow[]> {
+    const rows = await this.db
+      .select()
+      .from(trades)
+      .where(and(eq(trades.kind, 'sending'), lt(sql`coalesce(${trades.sentAt}, ${trades.timestamp})`, savedBefore.toISOString())))
+      .orderBy(asc(trades.timestamp));
+    return rows.map((row) => ({
+      accountId: row.accountId,
+      decision: toDecision(row),
+      clientOrderId: row.clientOrderId,
+      isInDoubt: row.notFoundAt !== null || row.needsReviewAt !== null,
+    }));
   }
 
   async updateOrder(accountId: string, messageId: string, order: SubmittedOrder): Promise<void> {
@@ -840,7 +952,7 @@ class DrizzleTraderDb implements TraderDb {
       .where(
         and(
           eq(trades.accountId, accountId),
-          eq(trades.kind, 'submitted'),
+          inArray(trades.kind, SENT_KINDS),
           eq(trades.action, 'buy'),
           gte(trades.timestamp, since)
         )
@@ -855,7 +967,7 @@ class DrizzleTraderDb implements TraderDb {
       .where(
         and(
           eq(trades.accountId, accountId),
-          eq(trades.kind, 'submitted'),
+          inArray(trades.kind, SENT_KINDS),
           eq(trades.ticker, ticker.toUpperCase())
         )
       )
@@ -1687,9 +1799,19 @@ class DrizzleTraderDb implements TraderDb {
 /** What feedVersion answers where the Discord tables are missing: the feed is empty and stays so. */
 const EMPTY_FEED_VERSION = 'no-feed';
 
+/** Kinds whose order the broker has, or may have. */
+const SENT_KINDS: Decision['kind'][] = ['sending', 'submitted'];
+
+/** What a trade says between its save and the broker's answer. */
+export const SENDING_REASON = 'Sent to your broker. Waiting for its answer.';
+
 type Transaction = Parameters<Parameters<PostgresJsDatabase['transaction']>[0]>[0];
 
+/** One decision per account per message: a second write for the same pair is dropped. */
 const ONE_PER_MESSAGE = { target: [trades.accountId, trades.messageId] };
+
+const tradeKey = (accountId: string, messageId: string): SQL | undefined =>
+  and(eq(trades.accountId, accountId), eq(trades.messageId, messageId));
 
 /** user_id is the account's owner, read in the same statement. */
 const tradeValues = (accountId: string, decision: Decision) => ({
@@ -1705,41 +1827,41 @@ const tradeValues = (accountId: string, decision: Decision) => ({
   timestamp: new Date(decision.at),
 });
 
-/** The moved trade's id, or null when it was not in the state named by `from`. */
-async function moveApproval(
-  db: PostgresJsDatabase | Transaction,
-  accountId: string,
-  messageId: string,
-  from: SQL,
-  outcome: ApprovalOutcome
-): Promise<string | null> {
-  const [moved] = await db
-    .update(trades)
-    .set({
-      kind: outcome.kind,
-      code: outcome.code,
-      reason: outcome.reason,
-      orderPayload: outcome.order,
-      approvedAt: new Date(outcome.approvedAt),
-    })
-    .where(and(eq(trades.accountId, accountId), eq(trades.messageId, messageId), from))
-    .returning({ id: trades.id });
-  return moved?.id ?? null;
+/** After the locks, which can take a while: the lookup counts from here. */
+const SENT_NOW = sql`clock_timestamp()`;
+
+/** In id order everywhere, or two sales of the same purchases deadlock. */
+const purchaseIds = (order: SubmittedOrder | null): string[] =>
+  order?.side === 'sell' ? (order.lots ?? []).map((lot) => lot.lotId).sort() : [];
+
+/**
+ * The locks a trade needs before it is saved as `sending` (sql/greenfield/README.md,
+ * "Selling"): a buy holds its account against a settings copy, a sale holds the
+ * purchases it sells. The purchases are counted again in a second statement,
+ * which sees a sale that committed while this one waited. Max Loss takes neither.
+ */
+async function lockForSending(tx: Transaction, accountId: string, order: SubmittedOrder | null): Promise<void> {
+  if (order?.side === 'buy') {
+    await tx.select({ id: accounts.id }).from(accounts).where(eq(accounts.id, accountId)).for('share');
+  }
+  const ids = purchaseIds(order);
+  if (ids.length === 0) return;
+  await tx.select({ id: trades.id }).from(trades).where(inArray(trades.id, ids)).orderBy(asc(trades.id)).for('no key update');
+  await tx.execute(sql`update trades set open_quantity = open_quantity where ${inArray(trades.id, ids)}`);
 }
 
 /** The purchases a sale names, as rows the database checks. The order keeps its own copy until its readers move over. */
 async function linkPurchases(tx: Transaction, saleId: string, order: SubmittedOrder | null): Promise<void> {
-  if (order?.side !== 'sell' || !order.lots?.length) return;
-  // In id order everywhere, or two sales of the same purchases deadlock.
-  const links = [...order.lots]
-    .sort((a, b) => a.lotId.localeCompare(b.lotId))
-    .map((lot) => ({
+  const links = purchaseIds(order).map((id) => {
+    const lot = order!.lots!.find(({ lotId }) => lotId === id)!;
+    return {
       exitTradeId: saleId,
-      entryTradeId: lot.lotId,
+      entryTradeId: id,
       quantity: lot.quantity,
       gainPcts: lot.gainPct === undefined ? null : [String(lot.gainPct)],
-    }));
-  await tx.insert(exitLots).values(links);
+    };
+  });
+  if (links.length > 0) await tx.insert(exitLots).values(links);
 }
 
 /** The query, or `otherwise` on a database without one of its (Discord) tables. */

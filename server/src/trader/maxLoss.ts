@@ -148,6 +148,10 @@ interface UnconfirmedClose {
   readonly sentAtMs: number;
 }
 
+/** Its order is at the broker, or may be: a buy like that can be what opened a position. */
+export const isSentOrder = ({ kind, order }: Decision): boolean =>
+  (kind === 'submitted' || kind === 'sending') && order !== null;
+
 /** What the sweeps of one monitor remember besides the in-flight closes. */
 interface SweepMemory {
   readonly unconfirmed: Map<string, UnconfirmedClose>;
@@ -214,7 +218,7 @@ async function scanAccount(
   const submitted = await entryHistory(accountId, deps, entries, held);
   const orders = await broker.getOrders().catch(() => null);
 
-  const openLots = await deps.db.listOpenOptionLots(accountId).catch(() => null);
+  const openLots = await deps.db.listOpenOptionLots(accountId, { includeUnanswered: true }).catch(() => null);
   if (openLots === null) {
     log.warn('max-loss: ledger unreadable, option positions wait a sweep', { accountId });
   }
@@ -324,7 +328,7 @@ function entryHistory(
   // Cached while still in flight, so a decision logged mid-read voids it too.
   const read = deps.db
     .listDecisions(accountId, ENTRY_HISTORY_LIMIT)
-    .then((decisions) => decisions.filter((d) => d.kind === 'submitted' && d.order));
+    .then((decisions) => decisions.filter(isSentOrder));
   history.submitted = read;
   // A failed read is not kept: the next sweep tries again.
   read.catch(() => {

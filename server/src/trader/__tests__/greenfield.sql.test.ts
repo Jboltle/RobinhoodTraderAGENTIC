@@ -16,8 +16,10 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import type { Callout, Decision, SubmittedOrder, TradeSettings } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
-import type { Broker, BrokerOrder, OptionInstrument } from '../broker/types.js';
+import type { Broker, BrokerOrder, OptionInstrument, OrderLookup } from '../broker/types.js';
+import { OrderUnconfirmedError } from '../broker/errors.js';
 import { hashPassword } from '../credentials.js';
+import { DatabaseError } from '../db/errors.js';
 import { createTraderDb, ensureTraderSchema, type TraderDb } from '../db.js';
 import { TraderEvents } from '../events.js';
 import { sweepMaxLoss } from '../maxLoss.js';
@@ -26,6 +28,8 @@ import { createLoginSaver } from '../robinhood/loginSaver.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import { SupabaseOAuthProvider } from '../robinhood/oauthProvider.js';
 import { buildServer } from '../server.js';
+import { sendOrder } from '../sendOrder.js';
+import { FOLLOW_UP_AFTER_MS, createSendingSweep } from '../sendingMonitor.js';
 import { SETTINGS_RULES } from '../settingsRules.js';
 import { equityPosition, makeFakeBroker, makeFakeRegistry, optionPosition } from './harness.js';
 
@@ -359,6 +363,184 @@ describe.skipIf(!RUN)('the trader on the RelayDesk tables', () => {
     }, 30_000);
   });
 
+  describe('a trade is saved before its order is sent', () => {
+    const QQQ = { optionType: 'call', strike: 710, expiration: '2026-10-16' } as const;
+    const sale = (lotId: string, quantity = 3): SubmittedOrder => ({
+      symbol: 'QQQ', side: 'sell', assetType: 'option', quantity, orderType: 'limit', limitPrice: 3, option: QQQ,
+      orderId: null, status: null, lots: [{ lotId, quantity, gainPct: 50 }],
+    });
+    const deps = () => ({ db, events: new TraderEvents(), brokers });
+    const sendIt = (messageId: string, order: SubmittedOrder) =>
+      sendOrder(deps(), broker, {
+        accountId,
+        decision: { at: new Date().toISOString(), messageId, ticker: order.symbol, action: order.side },
+        order,
+        describe: () => 'placed',
+      });
+    const row = async (messageId: string) =>
+      (await sql`select * from public.trades where account_id = ${accountId} and system_key = ${messageId}`)[0]!;
+    const linksOf = (messageId: string) => sql`
+      select link.entry_trade_id, link.quantity::int, link.gain_pcts from public.exit_lots link
+        join public.trades sale on sale.id = link.exit_trade_id
+       where sale.account_id = ${accountId} and sale.system_key = ${messageId}`;
+    /** A filled buy of three contracts; answers with its id. */
+    async function bought(): Promise<string> {
+      await db.recordDecision(accountId, {
+        at: new Date().toISOString(), messageId: 'bought', kind: 'submitted', code: null, reason: 'bought', ticker: 'QQQ', action: 'buy',
+        order: {
+          symbol: 'QQQ', side: 'buy', assetType: 'option', quantity: 3, orderType: 'limit', limitPrice: 2, option: QQQ,
+          orderId: 'buy-1', status: 'filled', filledQuantity: 3, averageFillPrice: 2,
+        },
+      });
+      return (await row('bought')).id as string;
+    }
+
+    beforeEach(async () => {
+      await sql`delete from public.trades where account_id = ${accountId}`;
+      await db.saveBrokerTokens(accountId, { tokens: { access_token: 'access', token_type: 'Bearer' } });
+      await setColumns({ trading_enabled: false, max_loss_pct: 20 });
+    });
+
+    it('a buy: committed under the id the broker gets, and the answer changes neither its size nor its limit', async () => {
+      let whileSending: Record<string, unknown> = {};
+      overrides.placeOrder = async (order) => {
+        whileSending = await row('message-1');
+        expect(whileSending.client_order_id).toBe(order.clientOrderId);
+        return { orderId: 'order-1', status: 'queued', quantity: 9 } as never;
+      };
+
+      expect(await sendIt('message-1', HELD_BUY)).toMatchObject({ kind: 'submitted' });
+
+      expect(whileSending).toMatchObject({ kind: 'sending', order_payload: HELD_BUY });
+      expect(whileSending.sent_at).toBeInstanceOf(Date);
+      expect(await row('message-1')).toMatchObject({
+        kind: 'submitted',
+        client_order_id: whileSending.client_order_id,
+        order_payload: { ...HELD_BUY, orderId: 'order-1', status: 'queued' },
+      });
+    });
+
+    it('of many traders that send one message, one does; of many sales of the same contracts, one is sent', async () => {
+      await Promise.all(Array.from({ length: 8 }, () => sendIt('message-1', HELD_BUY)));
+      expect(broker.placeOrder).toHaveBeenCalledOnce();
+
+      const lotId = await bought();
+      const answers = await Promise.all(Array.from({ length: 8 }, (_, i) => sendIt(`sale-${i}`, sale(lotId))));
+
+      expect(broker.placeOrder).toHaveBeenCalledTimes(2);
+      expect(answers.map((answer) => answer!.kind).sort()).toEqual([...Array(7).fill('execution_failed'), 'submitted']);
+      const refused = answers.find((answer) => answer!.kind === 'execution_failed')!;
+      expect(refused.reason).toMatch(/already being sold.*No order was sent\./);
+      expect((await row(refused.messageId)).reason).toBe(refused.reason);
+    });
+
+    it('a sale names its purchase, and one the broker refuses gives the contracts back', async () => {
+      const lotId = await bought();
+      await sendIt('sale-1', sale(lotId, 2));
+      expect(await linksOf('sale-1')).toMatchObject([{ entry_trade_id: lotId, quantity: 2, gain_pcts: ['50'] }]);
+      expect(await row('bought')).toMatchObject({ open_quantity: '1' });
+
+      overrides.placeOrder = async () => Promise.reject(new Error('market closed'));
+      expect(await sendIt('sale-2', sale(lotId, 1))).toMatchObject({ kind: 'execution_failed', reason: 'market closed' });
+      expect(await row('bought')).toMatchObject({ open_quantity: '1' });
+    });
+
+    it('a sale of something with no purchase here is not sent, and says why', async () => {
+      const answer = await sendIt('sale-1', { ...HELD_BUY, side: 'sell' });
+
+      expect(broker.placeOrder).not.toHaveBeenCalled();
+      expect(answer).toMatchObject({ kind: 'execution_failed', reason: expect.stringMatching(/doesn't match a purchase.*No order was sent\./) });
+      expect(await row('sale-1')).toMatchObject({ kind: 'execution_failed' });
+    });
+
+    it('a waiting sale is cut to what is left when it is approved', async (test) => {
+      // The ledger still reads whose Callout a purchase was from the Discord messages.
+      const [{ exists }] = await sql<[{ exists: boolean }]>`select to_regclass('public.messages') is not null as exists`;
+      if (!exists) return test.skip();
+      await sql`
+        insert into public.messages (id, channel_id, author_id, author_name, sent_at)
+        values ('bought', 'channel', 'author', 'Author', now()) on conflict do nothing`;
+      const lotId = await bought();
+      await db.recordDecision(accountId, {
+        at: new Date().toISOString(), messageId: 'held', kind: 'pending_approval', code: null, reason: 'held', ticker: 'QQQ', action: 'sell', order: sale(lotId),
+      });
+      await sendIt('sale-1', sale(lotId, 1));
+
+      const approved = await send('POST', '/api/trades/held/approve', {});
+
+      expect(approved.json()).toMatchObject({ decision: { kind: 'submitted', order: { quantity: 2 } } });
+      expect(await linksOf('held')).toMatchObject([{ entry_trade_id: lotId, quantity: 2 }]);
+      expect(await row('bought')).toMatchObject({ open_quantity: '0' });
+    });
+
+    it('a claim whose answer was lost is recognized as its own, and another approve is not', async () => {
+      await db.recordDecision(accountId, {
+        at: new Date().toISOString(), messageId: 'held', kind: 'pending_approval', code: null, reason: 'held', ticker: 'XYZ', action: 'buy', order: HELD_BUY,
+      });
+      const claim = (approvalId: string) => db.claimPendingApproval(accountId, 'held', { ...HELD_BUY, approvalId }, new Date().toISOString());
+
+      const clientOrderId = await claim('first');
+      expect(clientOrderId).toBe((await row('held')).client_order_id);
+      expect(await claim('first')).toBe(clientOrderId);
+      expect(await claim('second')).toBeNull();
+      const again = (id: string) => db.saveSending(accountId, { at: new Date().toISOString(), messageId: 'sent', kind: 'sending', code: null, reason: 'sent', ticker: 'XYZ', action: 'buy', order: HELD_BUY }, id);
+      expect([await again('mine'), await again('mine'), await again('theirs')]).toEqual([true, true, false]);
+    });
+
+    it('an answer lost to a dropped connection is finished from the broker, with no second order', async () => {
+      overrides.placeOrder = async () => {
+        await sql`
+          select pg_terminate_backend(pid) from pg_stat_activity
+          where datname = current_database() and pid <> pg_backend_pid()`;
+        return { orderId: 'order-1', status: 'queued' };
+      };
+      vi.spyOn(db, 'settleSending').mockRejectedValueOnce(new DatabaseError('refused', false, null));
+      expect(await sendIt('message-1', HELD_BUY)).toMatchObject({ kind: 'sending', code: 'order_unknown' });
+
+      broker.findOrder.mockImplementation(async (): Promise<OrderLookup> => ({ kind: 'found', order: { orderId: 'order-1', status: 'filled' } }));
+      await createSendingSweep({ ...deps(), now: () => new Date(Date.now() + FOLLOW_UP_AFTER_MS + 1_000) })();
+
+      expect(await row('message-1')).toMatchObject({ kind: 'submitted', order_payload: { orderId: 'order-1', quantity: 2, limitPrice: 20 } });
+      expect(broker.placeOrder).toHaveBeenCalledOnce();
+    }, 20_000);
+
+    it('an order nobody can find keeps its place, and is marked so', async () => {
+      overrides.placeOrder = async () => Promise.reject(new OrderUnconfirmedError('socket hang up'));
+      await sendIt('message-1', HELD_BUY);
+      const sweep = createSendingSweep({ ...deps(), now: () => new Date(Date.now() + FOLLOW_UP_AFTER_MS + 1_000) });
+      await sweep();
+      expect((await row('message-1')).not_found_at).toBeNull();
+      await sweep();
+
+      expect(await row('message-1')).toMatchObject({ kind: 'sending', code: 'order_unknown', not_found_at: expect.any(Date), needs_review_at: null });
+      expect(await db.countEntriesSince(accountId, new Date(Date.now() - 60_000))).toBe(1);
+      expect(await db.lastSubmittedAt(accountId, 'XYZ')).toBeInstanceOf(Date);
+    });
+
+    it('Max Loss still sells every open position while a buy and a sale of them have no answer', async () => {
+      const lotId = await bought();
+      overrides.placeOrder = async () => Promise.reject(new OrderUnconfirmedError('socket hang up'));
+      await sendIt('message-1', HELD_BUY);
+      await sendIt('sale-1', sale(lotId));
+      overrides.placeOrder = undefined;
+      broker.placeOrder.mockClear();
+
+      await sql.begin(async (holder) => {
+        await holder`select 1 from public.trades where account_id = ${accountId} for no key update`;
+        await sweepMaxLoss(
+          { db, brokers, events: new TraderEvents(), enqueue: (_accountId, scan) => scan(), now: () => REGULAR_HOURS },
+          new Map()
+        );
+      });
+
+      expect(broker.placeOrder.mock.calls.map(([{ instrument, quantity }]) => [instrument.symbol, quantity])).toEqual([
+        ['XYZ', 10],
+        ['QQQ', 3],
+      ]);
+      expect((await tradesOf(accountId)).filter(({ kind }) => kind === 'max_loss_exit')).toHaveLength(2);
+    });
+  });
+
   describe('a buy waiting for approval', () => {
     const waiting = (messageId: string): Decision => ({
       at: REGULAR_HOURS.toISOString(), messageId, kind: 'pending_approval', code: null, reason: 'held', ticker: 'XYZ', action: 'buy', order: HELD_BUY,
@@ -522,15 +704,28 @@ describe.skipIf(!RUN)('the trader on the RelayDesk tables', () => {
         expect(shown.map(({ kind, reason }) => [kind, reason])).toEqual([[saved.kind, saved.reason]]);
       });
 
-      it('keeps the record of the order when the account does not ask', async () => {
+      it('is not sent when the account does not ask either, and says why', async () => {
         await exitAs('immediate', callout);
 
-        expect(broker.placeOrder).toHaveBeenCalledOnce();
-        expect(await row('exit')).toMatchObject({ kind: 'submitted', code: null, order_payload: { side: 'sell', orderId: expect.any(String) } });
-        // The save can run again when the connection dropped: still one row, still sent.
-        await db.recordDecision(accountId, shown.at(-1)!);
-        expect(await tradesOf(accountId)).toEqual([{ kind: 'submitted', system_key: 'exit', code: null }]);
+        expect(broker.placeOrder).not.toHaveBeenCalled();
+        const saved = await row('exit');
+        expect(saved).toMatchObject({ kind: 'execution_failed', reason: expect.stringMatching(/doesn't match a purchase.*No order was sent\./) });
+        expect(shown.at(-1)).toMatchObject({ kind: saved.kind, reason: saved.reason });
       });
+    });
+
+    it('a sale the broker already made is recorded once, even with no purchase to count it against', async () => {
+      const sale: Decision = {
+        at: REGULAR_HOURS.toISOString(), messageId: 'stop:1', kind: 'submitted', code: null, reason: 'stop filled', ticker: 'QQQ', action: 'sell',
+        order: {
+          symbol: 'QQQ', side: 'sell', assetType: 'option', quantity: 1, orderType: 'market', limitPrice: null, option: QQQ,
+          orderId: 'stop-1', status: 'filled', filledQuantity: 1,
+        },
+      };
+      // The save can run again when the connection dropped.
+      for (const save of [1, 2]) await db.recordDecision(accountId, { ...sale, reason: `${sale.reason} ${save}` });
+
+      expect(await tradesOf(accountId)).toEqual([{ kind: 'submitted', system_key: 'stop:1', code: null }]);
     });
 
     it('a sale at an own target is saved with its purchase and its target', async () => {

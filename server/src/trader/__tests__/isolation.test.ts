@@ -635,7 +635,8 @@ describe('two accounts of one user', () => {
 
     await processor.process(ENTRY_ENVELOPE);
 
-    expect(heard).toEqual(['robinhood']);
+    // Once when it is sent and once with the broker's answer.
+    expect(heard).toEqual(['robinhood', 'robinhood']);
   });
 
   it('one account waiting on its broker does not hold up the other', async () => {

@@ -11,6 +11,7 @@ import { LlmCalloutParser } from './pipeline/parseCallout.js';
 import { createMessageProcessor } from './pipeline/index.js';
 import { startBookMonitor } from './book/monitor.js';
 import { startFillMonitor } from './fills.js';
+import { startSendingMonitor } from './sendingMonitor.js';
 import { startLadderMonitor } from './ladderMonitor.js';
 import { startMaxLossMonitor } from './maxLoss.js';
 import { usesIngestPipeline } from './ingestMode.js';
@@ -145,6 +146,7 @@ async function main(): Promise<void> {
   // Fill read-back: keeps placed orders' broker state current. Read-only, so
   // it runs under every TRADE_EXECUTION_MODE.
   startFillMonitor({ db, brokers, events, lookbackMs: config.fillLookbackMs, executionMode });
+  startSendingMonitor({ db, brokers, events });
   startLadderMonitor({ db, brokers, events, executionMode });
 
   // The tracked-callout book: closes the Callers' entries whose contract expired.
