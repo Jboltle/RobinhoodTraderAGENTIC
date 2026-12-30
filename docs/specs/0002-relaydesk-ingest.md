@@ -107,7 +107,7 @@ The alerts don't say which feeds belong together, so **we group them by name**. 
 
 ### Data
 
-The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `120db88`.
+The schema is [#23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23), read at `30ef105`.
 
 - **`ingest_events`**: `external_id`, `occurred_at`, `captured_at`, the Caller, the feed (`signal_id`), `raw` jsonb. Never updated by the trader.
 - **`ingest_verdicts`**: one per event, opened by a trigger on insert. Holds the claim, the Disposition, `parse` (present exactly when it is `callout`), `reason`, and a stable `code` when it is `failed`. Three columns keep what is needed after `raw` is cleared: `ticker`, for an [entry the operator has to check](#entries-the-operator-has-to-check); `exit_contract`, the contract a [flagged exit](#which-trade-it-means) names, as far as it could be read; and `acknowledged_at`, when the operator acknowledged either an entry to check or an [exit from an unknown feed](#callers-and-their-feeds).
@@ -131,6 +131,7 @@ For the rules in this spec it also has:
 - **Trims**: `caller_positions`, with the fraction each position carries, and `caller_trims`, one [record](#how-much-a-trim-sells) per message and position.
 - **Marks on `trades`** for a sale that [seems never to have arrived](#a-sale-that-seems-never-to-have-arrived) and a buy that is [not found yet](#a-buy-that-arrives-late), with the orders the user said are not ours. The broker's order id is unique per account.
 - **`missed_sell_event_id`** on a late buy: the [Sell still to be made up for](#a-buy-that-arrives-late).
+- **Missing prices** (`missing_prices`): one row per account and contract that [Max Loss has no price for](#when-max-loss-has-no-price).
 
 **Retention** (default; the owner was told on 2026-12-29 and hasn't objected)**.** `raw` holds Callers' own words. It is kept for 90 days, and longer if a trade uses the event or an open notice refers to it. Other events are then deleted. A "Sold X of Y" event stays while the Caller's trade is open, and an [entry the operator has to check](#entries-the-operator-has-to-check) until it is acknowledged. An [exit from an unknown feed](#callers-and-their-feeds) stays until it is acknowledged or the feed is known. Events behind a trade stay, but their `raw` can be cleared, as when permission ends. List queries never select `raw`.
 
@@ -164,7 +165,7 @@ The mapper is [#21](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/21), 
 - **Age is the current time minus RelayDesk's `occurredAt`**, never capture time or "this row is new to us". The feed can return old alerts, so a row stored a second ago may be hours old.
 - **`needs_correction` is RelayDesk's own mark**, seen only on 11 items of type `unknown`, without a price or direction. Such an item is stored and never traded, also when its fields look complete. The other values of `state` say what RelayDesk's bots did with the alert, and are ignored.
 - **If the verdict can't be saved, nothing trades.** Today the failed write is logged and the trade goes ahead, and the event is then picked up and traded again. Every `failed` or `missed` verdict carries a reason, and `failed` a code, because the database refuses it otherwise. An event whose verdict keeps failing alerts the operator and does not stop the events after it.
-- **Judging makes no broker calls.** Today's price check runs before any account starts and can hold up every later callout. It moves into each account's own work.
+- **Judging makes no broker calls.** Today's price check runs before any account starts and can hold up every later callout. It moves into [each account's own work](#checking-an-entry-against-the-market).
 - **The mapper reads a message, and judging matches it.** Which of the Caller's trades are open is looked up in our database, in the same transaction as the verdict. The verdict then names the contract, so every account sells the same one. A Trim carries no amount, only that each account's own % applies. The mapper also returns the X and Y of a "Sold X of Y" card, which judging compares with the earlier ones.
 - **What #21 returns for a message:** a Trim (`trim`), a Sell (`full_exit`) or a "Close or trim" update (`close_or_trim`), with what the text names and any X and Y. An unclear one is `exit_unmatched`.
 - **`management_message` is stored and counted, but opens no notice.** RelayDesk files the message under open positions, and our rules find no action in it. A replay of the capture will show what lands there. Then this can change.
@@ -252,16 +253,18 @@ An entry that nobody could buy may still be a trade the Caller is in. It alerts 
 
 | Code | Counts |
 | --- | --- |
-| `missing_caller`, `missing_contract`, `unrecognized_entry`, `renamed_to_test` | Always. Without a readable ticker, it may be in any ticker. |
+| `missing_caller`, `missing_contract`, `unrecognized_entry`, `renamed_to_test`, `refused_by_database` | Always. Without a readable ticker, it may be in any ticker. |
 | `invalid_alert`, `invalid_time`, `needs_correction` | Only if the verdict has a `ticker`. An ordinary message can get these codes too, and it has none. |
 
 An entry counts for its own Caller. One with `missing_caller` counts for every Caller, because it may be anyone's.
+
+**`refused_by_database` is an event that Postgres could not store.** The worker saves it without its content, ticker or time, already judged. It may have been an entry in any ticker, so until the operator acknowledges it, every exit of that Caller that names only a ticker is flagged. An exit that names its contract isn't affected. If its feed has no Caller yet, it flags nothing until the feed gets one.
 
 **Which exits it flags depends on its date.** The same goes for an event of that Caller that has no verdict yet:
 
 | The entry or event | Flags |
 | --- | --- |
-| Has the code `invalid_time`, has no readable time, or is dated more than a minute after we received it | Every exit in its ticker, whatever its code. Such a date doesn't show that it came after the exit. |
+| Has the code `invalid_time` or `refused_by_database`, has no readable time, or is dated more than a minute after we received it | Every exit in its ticker, whatever its code. Such a date doesn't show that it came after the exit. |
 | Any other | Exits posted at the same time or later |
 
 When we received it doesn't settle the order, because a catch-up stores the newest events first.
@@ -355,7 +358,8 @@ A trim waits when it is late, when the market is closed, and always on an accoun
 - **A newer trim that also has to wait replaces the waiting sale and asks for both shares.** One that can sell at once does so, and leaves the waiting sale alone: on approval that one is cut to what is left. When it replaces, the shares are worked out one after the other, as if the first had already sold. With 10 contracts and 25%, the first asks for 2. The second replaces it and asks for 4: 2 of 10, then 2 of 8. Simply adding 25% of 10 twice would count the same contracts twice.
 - **The old row ends** as `rejected` with code `replaced`, and its trims move to the new sale. Both happen in one transaction, after locking the purchases.
 - **On approval it is worked out again**, trim by trim, from what is left then. The last contract stays. The number can go down, but never above what the user saw.
-- **No trim counts contracts that filled after it.** Each one's record keeps what the position held when it was worked out (`held_before` on `caller_trims`). When it is worked out again, on approval or when a newer trim replaces the sale, its share is taken from that number or from what is left by then, whichever is lower, and `held_before` never goes up. Say 4 of 8 have filled at the first update, and all 8 at the second. At 25% they ask for 1 of 4, then 1 of the 7 left.
+- **No trim counts contracts that filled after it.** Each one's record keeps `held_before` (on `caller_trims`): what was left for that trim after the waiting trims before it. When it is worked out again, on approval or when a newer trim replaces the sale, its share is taken from that number or from what is left by then, whichever is lower, and `held_before` never goes up. Say 4 of 8 have filled at the first update, and all 8 at the second. At 25% they ask for 1 of 4, then 1 of the 7 left.
+- **A waiting trim keeps the % it was worked out with** (`share_pct` on the same record). A purchase that fills later doesn't change it, also when the sale is approved or replaced.
 - **An update that finds nothing filled starts no waiting sale** and changes none.
 - **A buy that still works stays untouched by an update**, when it arrives and when it is approved. The Caller's own trim [cancels the rest](#when-the-buy-has-to-be-cancelled) as soon as it arrives, also if its sale then waits.
 - **Approving at the moment a newer trim has to wait is safe.** Whichever gets the lock first wins. If the approval does, its contracts are gone, and the newer trim asks only for its own share. If the trim does, the approval of the old row is refused, and the user sees the new number.
@@ -456,6 +460,15 @@ The lock on `accounts` is never `for update`. Saving any trade checks that its a
 
 `for no key update` does not hold up new buys either. **So every buy first locks its `accounts` row with `for share`**, in the transaction that saves it. A buy saved at the same moment is then either seen by the copy or made after it. Max Loss never takes that lock. A buy with no `trades` row yet counts as made after the copy.
 
+**Whatever locks an account and purchases locks the account first**, with `for no key update`, then the purchases in id order:
+
+- **A Close or Trim button**, because contracts with no recorded purchase have nothing else to lock. Two clicks could both sell them.
+- **Saving a buy's fill, a late one included**, because that [links sales](#linking-sales-to-a-buy). Two buys filled at once could both be linked to one sale.
+
+**Max Loss doesn't wait for this lock, but any update of `accounts` does.** So if a login is renewed on the way to a Max Loss sale, the new login is saved after that sale.
+
+**A transaction that ends in a deadlock is tried once more.** So is a late fill refused as `trades_sale_not_oversold`: Max Loss sold the same contracts in between, and the second try links only what is still open.
+
 Saved rules must not leave a position less protected than its owner thinks (decided on 2026-12-29):
 
 - **A later edit offers to reach them.** Saved rules win over anything changed in Settings afterwards. So when an edit changes the exit choice, targets or Max Loss, it names the positions keeping earlier rules and offers to apply the edit to them too.
@@ -487,6 +500,24 @@ What happens to a risky callout:
 - Otherwise the whole cost must stay within the account's limit. The usual size is cut to what fits, and unlike an ordinary buy it is never rounded up to one contract. If none fits, it is skipped as `risky_over_limit`.
 - The limit is checked again on approval. The quantity can shrink but never grow.
 
+### Checking an entry against the market
+
+**Prices come only from the account's own broker, never through another user's login** (default; the owner was told on 2026-12-29 and can still change it). That covers this check, entries with no price, and the prices that Max Loss and own exits watch. Today `pipeline/index.ts` asks the first connected login that answers, whoever it belongs to, and uses that one result for every account.
+
+So each account checks an entry in its own work, just before it sends. The result is never shared, so one callout can be bought on one account and wait on another. As today, a contract the broker doesn't know, or a strike or price too far from the market, makes the buy wait for approval with the reason.
+
+| The account's broker gives no price | What happens |
+| --- | --- |
+| The Caller stated a price | **The buy goes out as usual, with the Caller's price as its limit.** The user never pays more than that, so nothing is guessed. Only the comparison is skipped, as today, and the trade says "Not checked: your broker gave no price." That is saved with the trade as `isUnchecked: true` in `order_payload`, and kept when later answers are saved. A trade that was checked doesn't have it. |
+| The Caller stated no price, and the account skips those | Skipped with [`no_stated_price`](#entries-with-no-price), as always. The broker isn't asked for a price. |
+| The Caller stated no price, and the account buys those at the live price | No order, code [`no_quote`](#entries-with-no-price). There is nothing to work a limit out from. |
+| The account asks before every trade | The buy waits as always, unless the account skips callouts with no price and this is one. With a stated price, the user can still approve it. Without one, [Approve stays off until there is a live price](#a-waiting-buy-without-a-price). |
+
+- **`slippagePct` applies only when the Caller stated no price.** It never raises a price the Caller gave.
+- The price is read once, with the usual broker timeout. A failed read, zero or an unreadable price counts as none. No other broker or login is asked instead.
+- If the whole broker can't be reached, [no order can be sent either](#one-work-item-per-account), and the buy is retried until it is two minutes old.
+- If only the price of the stock or index is missing, the strike isn't compared. The option's own price still is.
+
 ### Entries with no price
 
 An entry with no price is **skipped by default**. An account can turn on buying it at the live price, as a limit order no higher than the live price plus its slippage. No quote means no order. This is the owner's decision of 2026-12-29.
@@ -510,19 +541,31 @@ Both settings belong to the broker account, and their names come from [#34](http
 | --- | --- |
 | `buyUnpricedCallouts` off (default) | A `risk_rejected` trade with code `no_stated_price`. No quote is read. |
 | On, usable quote | Limit = quote × (1 + `slippagePct` / 100), rounded down to the contract's price step. The quantity is worked out at that limit, not at the quote. The order is recorded with `limitFromQuote: true`, then sent. |
-| On, quote missing, zero or unreadable | A `risk_rejected` trade with code `no_quote`. No order. |
+| On, quote missing, zero or unreadable, and the account trades by itself | A `risk_rejected` trade with code `no_quote`. No order. |
 | On, but the rounded limit is below the quote | Also `no_quote`, with a reason that says no price step fits within the slippage. No order. |
 | On, account approves each trade | Sized and held as above. On approval the quote is read again and the limit reset. The quantity can shrink but never grow. With no quote, or a limit below it, nothing is sent and the trade keeps waiting. If the setting has been turned off since, the trade ends as `no_stated_price`. |
+| On, account approves each trade, and no quote when the callout arrives | **It still asks**, and Approve stays off until there is a live price. See [below](#a-waiting-buy-without-a-price). |
 
 - **The slippage setting is a maximum.** Rounding goes *down*, to the step the broker reports for that contract, or to the standard grid if it reports none. No adapter may round it back up: today Robinhood's does, after the limit is set. If the broker refuses the price, no order is placed. For example, a $1.00 quote at 5% gives a $1.05 limit on a $0.01 step and $1.00 on a $0.10 step. A $1.02 quote on that $0.10 step also gives $1.00, which is below the quote, so nothing is bought.
 - **The two-minute rule still applies**, checked after the quote is read and just before sending.
 - `getMark` returns a price without its time, so a rarely traded contract can return an old last trade. The slippage limits what that costs, not whether it fills.
 
+#### A waiting buy without a price
+
+An account that asks first can get a callout when neither the Caller nor its broker gives a price. The size and the limit both come from the price, so there is nothing to work them out from yet:
+
+- **The trade is saved without a size or a limit**: `quantity` and `limitPrice` are null in `order_payload`, with `limitFromQuote: true` and the most it may spend in `budgetUsd`.
+- **While it is on screen, the dashboard reads `GET /api/trades/:id/live-limit` every 15 seconds.** The server asks the account's own broker. Once there is a price, the screen shows the size and the limit, and Approve turns on. The read saves nothing.
+- **Approving sends the size the screen showed.** The server reads the price again and works out the size and limit by the rules above. It never buys more than that size, nor for more than `budgetUsd`. An approval without a size is refused.
+- **Without a live price at that moment the server refuses the approval**, and the trade keeps waiting.
+
+`relaydesk` skips this buy as `no_quote` today, and `unpricedBuy.test.ts` tests for that ("is skipped rather than held when there is no quote to size it from"). The pipeline port changes both. `requoteHeldBuy` also has to accept a trade with no size yet.
+
 **It can never go out as an unbounded market order.** Each of these stops it alone:
 
 1. **The stored shape**: `orderType` is `limit`, never `market`, and the schema refuses anything else.
 2. **The last step before the broker**: `submitOrder` refuses any buy that is not a limit order with a positive price. First sends and approvals both go through it. Today it passes a market buy straight to the broker.
-3. **The database**: a `pending_approval`, `sending` or `submitted` buy caused by an Ingest event must have `orderType` `limit` and a positive `limitPrice` in `order_payload`. The row is committed before the order is sent, so a refusal here means nothing is sent.
+3. **The database**: a `pending_approval`, `sending` or `submitted` buy caused by an Ingest event must have `orderType` `limit` and a positive `limitPrice` in `order_payload`. One exception: a `pending_approval` buy with `limitFromQuote: true` may have `limitPrice` null, because it [waits for a live price](#a-waiting-buy-without-a-price). It can't become `sending` without one. `sending` and `submitted` also need a `quantity` above 0. **So the broker's answer is added to `order_payload` and never replaces it.** The row is committed before the order is sent, so a refusal here means nothing is sent.
 
 **Order of work.** #21 already returns `unpriced`, and #34 is on `relaydesk`. The mapper's callouts may reach the trader only once all three guards are in: the stored shape (#21), `submitOrder` (#34) and the database (#23).
 
@@ -546,7 +589,7 @@ What happens after a crash or an error depends on how far the row got:
 | --- | --- | --- |
 | Waiting, or claimed with nothing recorded | No order can exist | Run it again from the start |
 | Order recorded, broker's answer unknown | The order **may** exist | The trader never sends it again by itself, except for [Max Loss](#never-selling-twice). Look it up at the broker and record what is found. "Not found" counts only after two good reads, both at least 30 seconds after sending, because an order can take time to show up. If it then seems never to have arrived, a buy is ["not found", watched and never sent again](#a-buy-that-arrives-late), and a sale [waits for approval as the same sale](#a-sale-that-seems-never-to-have-arrived). If the broker can't settle it, mark it **needs review** and tell the user. |
-| Broker refused, or a risk check rejected it | Final | Record the reason; no retry |
+| Broker refused, or a risk check rejected it | Final | Record the reason; no retry, except for an exit that closes a purchase and is [blocked by a buy](#selling-while-our-own-buy-still-works) |
 | Broker unreachable before sending (a session or connection failure, not a missing quote) | No order can exist | Retry with backoff until the event is two minutes old, then follow the late rules |
 | Submitted, missed, rejected or nothing to do | Final | Nothing |
 
@@ -594,7 +637,7 @@ After two good reads without a trace, a buy looks as if it was never sent. It ca
 - **Yes** leads to step 4. **No** means that this order is not offered again, and the search goes on.
 - **Until the user answers, only the account's Max Loss covers those contracts.** The trader doesn't cancel the order either, because it may be the user's own.
 
-**4. Once it is found, one shared step makes it an ordinary purchase**, whoever finds it: this check, an exit, an approval, the user's Yes, or **the trader that sent it**, if that one froze, woke up and gets the broker's answer only now. In one transaction it locks the row and, if that is still "not found":
+**4. Once it is found, one shared step makes it an ordinary purchase**, whoever finds it: this check, an exit, an approval, the user's Yes, or **the trader that sent it**, if that one froze, woke up and gets the broker's answer only now. In one transaction it locks the account, then the row, and, if that is still "not found":
 
 - saves the broker's order id, fill price and quantity, and removes the "not found" mark;
 - [links the sales](#linking-sales-to-a-buy) that may have sold its contracts;
@@ -611,10 +654,11 @@ After that:
 
 #### Linking sales to a buy
 
-A sale can go out before we know which purchase its contracts came from, for example by Max Loss or the Close button. **So whenever a fill is recorded for any buy, every unlinked sale of that contract on that account saved since the buy's row is linked to it**, oldest first, up to what the buy has filled. It happens in the same transaction, after the purchase is locked.
+A sale can go out before we know which purchase its contracts came from, for example by Max Loss or the Close button. **So whenever a fill is recorded for any buy, every unlinked sale of that contract on that account saved since the buy's row is linked to it**, oldest first, up to what is still open of the buy once its fill is saved. It happens in the same transaction, after [the account and then the purchase are locked](#which-exit-rules-apply).
 
 - **Sales with an unknown answer are included**, and those from the Close button too. No contract of a sale is linked twice.
 - **Left out: a sale whose order the broker created before the buy's first fill.** It was sized before the account held any of these contracts, so it can't be selling them, even if it fills later. Both times come from the broker, never from our clock. If the broker doesn't give the time of the buy's first fill, the time it created the buy's order is used instead, never the time of the last fill. If a time is still missing, the sale is linked.
+- **Also left out: a sale of contracts without a recorded purchase that was sized when this buy was already found and its fill had been read.** This buy's contracts were subtracted then, so the sale can't be selling them. Such a sale therefore saves `countedPurchaseIds` in its `order_payload`: the purchases whose fill, above 0, had been read and subtracted. A buy on that list is not linked to it. Later answers from the broker don't remove the list. Without a list, the other rules decide.
 - **A link is removed again if the broker later shows that.** A sale without an answer is linked first, and its order can then turn out to have been created before the buy's first fill. The link goes in the transaction that saves the answer, after the purchase is locked, and the other unlinked sales are linked again in the same step. Otherwise contracts the user still holds would show as sold.
 - **A sale that Max Loss saved without links, because a lock was held,** is linked at the next Max Loss check, to the purchase named in its `system_key` and to no other. Until then it [counts against that purchase](#selling-without-selling-twice).
 - **Max Loss then goes on with the linked sale, under that sale's own id.** It makes a new id, now with the purchase in the key, only once the broker shows that sale ended with contracts left, or [clearly refused it](#never-selling-twice).
@@ -633,15 +677,16 @@ A copied exit sells what is still open of that Caller's purchases, and "open" st
 | Broker can't be reached | The row stays open and retries. After two minutes it becomes a waiting sale. |
 | Order's outcome unknown, not two good reads yet | A Sell sells the other purchases now and keeps looking. A Trim doesn't wait: it counts only what has filled. |
 | ["Not found"](#a-buy-that-arrives-late) | Nothing to sell yet, and the exit is done with this purchase. If the buy arrives later, a waiting sale makes up for a Sell. |
-| Stock at a broker that reports no stock orders (Robinhood) | A sale waiting for approval, sized at the ordered quantity less what we already sold, and never more than the account holds |
+| Stock at a broker that reports no stock orders (Robinhood) | Nothing is sold from it, because the database refuses a sale from an unknown fill. The user is asked to close it, with the Close button, which sells what the account holds of it and our other purchases don't. |
 
 - The exit's row is final only when every purchase it depends on is settled or "not found". An exit is never marked done because a fill was late.
+- **An update's row is final once its sale is saved, or once there is nothing to sell.** It doesn't wait for the buy to end. Otherwise a Sell right after it would wait in the queue until then.
 - Alpaca reports stock orders, so its stock fills are recorded from now on, and its exits sell without asking.
 - Robinhood stock waits for the user because we cannot tell shares this Caller's callout bought from shares the user already had. [No stock entry is bought](#if-a-stock-alert-arrives), so no copied stock purchase should exist. This row covers one that does.
 
 #### When the buy has to be cancelled
 
-**A Caller's Sell always cancels what has not filled, and their own Trim does if the purchase copies exits. A "Close or trim" update never does** (owner's decision, 2026-12-29). Every other limit on how long a buy may work stays: it is a day order, and it is cancelled when the user unfollows the Caller or turns trading off, and when it is [found late](#a-buy-that-arrives-late) with its callout over two minutes old.
+**A Caller's Sell always cancels what has not filled, and their own Trim does if the purchase copies exits. A "Close or trim" update never does** (owner's decision, 2026-12-29). Every other limit on how long a buy may work stays: it is a day order, and it is cancelled when the user unfollows the Caller or turns trading off, and when it is [found late](#a-buy-that-arrives-late) with its callout over two minutes old. An exit that closes another purchase of that contract [cancels it too](#selling-while-our-own-buy-still-works).
 
 **A cancel is only a request.** A broker can accept it and still fill the order. So the result is always read from the order, never taken from the answer to the cancel. An exit that cancels waits up to 10 seconds for the buy to end:
 
@@ -655,7 +700,8 @@ A copied exit sells what is still open of that Caller's purchases, and "open" st
 
 - Sending a cancel again is safe: it can't buy or sell anything.
 - The second sale has no event of its own, because an event gets one trade per account. Its `system_key` is `exit-rest:<event id>:<purchase id>`, so it can't be created twice.
-- If the broker refuses that first sale because the buy still works, a Sell or the Caller's own Trim is tried again when the buy ends.
+- If the broker refuses that first sale because our buy still works, a Sell or the Caller's own Trim is tried again when the buy ends. If the user's own buy blocks a Sell, it [keeps trying](#when-the-users-own-buy-blocks-a-sale).
+- Any further try adds its number to the key: `exit-rest:<event id>:<purchase id>:2`, then `:3`.
 - An update that arrives while such a cancel is under way doesn't wait for it. It trims what has filled so far.
 
 #### Selling while our own buy still works
@@ -677,15 +723,49 @@ An update sells beside a buy that goes on. **That sale can never be larger than 
 **So a sale beside a working buy is a limit sale**, at every broker. With a market sale, every update would fail at Alpaca for as long as the buy works.
 
 - **Its price is one step above the highest limit** among the account's working buys of that contract. It still fills at the market's price if buyers pay at least that much, which is likely after an update that reports a gain.
-- **What has not filled after 10 seconds is cancelled**, and counts as left again once that order has ended. The next trim takes its share of it. The trader has to do this itself, because Alpaca has no order for options that cancels itself at once.
+- **What has not filled after 10 seconds is cancelled**, and counts as left again once that order has ended. The next trim takes its share of it. **Any check does this, also after a restart**, counted from when the sale was saved, or approved if it had waited. The trader has to do this itself, because Alpaca has no order for options that cancels itself at once.
 - **If the broker refuses this sale too**, the [update is over](#how-much-a-trim-sells), and the buy goes on.
 - Alpaca answers with `403` and code `40310000`, which it also uses for other refusals, such as too little buying power. The adapter passes the broker's message on, so that the user sees the real reason.
 
-**Proposed, for sales that get the user out:**
+**Every exit that closes a purchase first cancels all working buys that our trader placed in that contract, for any Caller.** That covers a Caller's Sell, every stop, the time and end-of-day closes, the Close button and Max Loss. Any of those buys can block the sale, and an exit that can't get out costs more than a missed buy. This is a default: the owner was told on 2026-12-29 and can still change it.
 
-- **An exit that closes the whole purchase cancels the purchase's unfilled rest first**, as a Caller's Sell does. That covers every stop, the time and end-of-day closes, and the Close button. Otherwise the user could buy more just after getting out, and at Alpaca the market sale would be refused.
-- **Max Loss cancels every working buy of ours in that contract**, also from another Caller, because any of them can block its sale. It does so together with its other cancels, inside the same 5 seconds. If one still works after that, it sells beside it with the limit sale above, and tries a market sale again once that sale and the buy have ended.
-- A buy that the user placed at the broker themselves is never cancelled. If it blocks a Max Loss sale, the user and the operator are alerted.
+- **Only the cancelling covers every Caller.** Each exit still sells only the contracts of its own purchase. What another Caller's buy has already filled stays, with its own exits. Max Loss stays per purchase, and contracts with no recorded purchase keep the account's Max Loss.
+- **With nothing to sell, other Callers' buys are left alone.** A Sell then cancels only that Caller's own buys, and sells what fills during the cancel. If something does fill, the other buys are cancelled before that sale.
+- **The cancels go out together**, with those of the unfilled limit sales. The exit waits once for all of them: up to 10 seconds, or 5 for Max Loss.
+- **If one of our buys still works after that**, the exit sells beside it with the limit sale above and keeps cancelling. It tries a market sale once that sale and the buy have ended.
+- **The buy keeps the reason it was cancelled**, saved before the cancel is sent: `cancelledFor` in its `order_payload`. It holds `reason` and `purchaseId`, the purchase being closed, which is empty if there is none. `reason` is the exit's name as in `exit_reason`, or `caller_exited`, `unfollowed`, `trading_off` or `found_late`. The first reason stays, and later answers from the broker must not overwrite it. It is shown only if the buy ended with something unfilled. Max Loss doesn't wait for a lock to save it: if it can't be saved at once, it is saved afterwards.
+- Trims and targets close nothing by themselves, so they cancel no other Caller's buy. They sell beside it.
+
+#### When the user's own buy blocks a sale
+
+**A buy that the user placed at the broker themselves is never cancelled.** An order that [may be ours](#a-buy-that-arrives-late) counts as the user's until they say it is. Such a buy can stay open all day, so an exit that closes a purchase doesn't give up. This is a default too, which the owner was told about on 2026-12-29 and can still change:
+
+- **It sells with a limit one step above that buy**, by the pricing rule above. This limit sale is not cancelled after 10 seconds. It stays while the buy works and the price is still right, because the same order again would gain nothing. It ends when the buy has ended, and what is left goes out as a market sale. If the buy has no limit price, a market sale is tried.
+- **If the broker refuses, the exit tries again at every check, about 15 seconds apart**, the usual pace of Max Loss after a clear refusal. Each try reads the orders, the position and the price again, and has the next number in its key, because a refused id may count as used. An answer that is unknown is not a refusal, and follows [its own rules](#never-selling-twice).
+- **While the user's buy works, a closing exit leaves another exit's limit sale above it alone. Max Loss does too.** That sale is already getting out as far as it can. Without this, a stop and a Sell would keep cancelling each other's. Such a sale is known by its code `blocked_by_user_buy`. A trim's or target's limit sale is still cancelled.
+- **Any check cancels the limit sale once the user's buy has ended**, also after a restart. The market sale goes out only when that cancel has ended.
+- **At a broker that is [tested](#broker-tests-before-live-orders) to accept a market sale beside a buy**, the exit uses one. A limit sale might not fill.
+
+| The exit | It keeps trying |
+| --- | --- |
+| Max Loss | While the loss is over the limit. Its limit sale stays once placed; see below. |
+| A stop, or a time or end-of-day close | While it is still due. Its limit sale stays once placed; see below. |
+| The Close button, or a Sell the user approved | Until the contracts are sold or the market closes that day |
+| A Caller's Sell | Until the event is two minutes old. Then it becomes a waiting sale, because a [late exit always asks first](#when-it-is-more-than-two-minutes-old). |
+
+- **A limit sale of Max Loss or a stop stays open if the price recovers.** The exit has triggered, so the user wants out. When the user's buy ends that day, the rest still goes out as a market sale. Today's Max Loss works the same way: it sends a market sale at once, which a recovery doesn't take back. Only new tries after a refusal need the exit to be still due.
+- **A Caller's Sell cancels its limit sale at two minutes**, before the rest becomes a waiting sale.
+- **Close has sold everything only when our own records of fills say so**, not the broker's position, which can run a few seconds behind. Otherwise Close could stop while contracts that filled during the cancel are still there. For contracts with no recorded purchase, what its own sales have filled is compared with what it set out to sell.
+- **Max Loss can still take over** from any of the others.
+- **A trim or a target sells beside the buy with the limit sale above.** If a trim is refused, it is over. A target fires again at the next check.
+- **The user and the operator are alerted once** per purchase and trading day, not at every try, whichever exit it is. The alert names the buy and says that cancelling it at the broker frees the sale.
+
+**The blocked sale is marked in `trades.code`**, so that Needs attention can list it after a reload, and a restart doesn't alert again:
+
+- `blocked_by_user_buy` is on the latest try, whether it was refused or is a limit sale waiting beside the buy. It is set only if the broker's open orders show such a buy. Needs attention lists each purchase, or each contract with no recorded purchase, that has a sale with this code.
+- `was_blocked_by_user_buy` replaces it when a newer try is saved, the sale has filled, the buy has ended, nothing is held any more, or a refused exit is no longer due. That takes the item off the list.
+- **An alert goes out only if no sale of that purchase has either code that day.**
+- Max Loss saves its mark like the rest of its record: it never waits for it.
 
 ### Selling without selling twice
 
@@ -695,7 +775,7 @@ A Caller's exit, the purchase's own exits, a Close or Trim button, an approved s
 - **What is open is worked out from the saved sales, not read from a stored total.** A Max Loss sale can save its links without waiting for the lock, and then the total is still too high. An exit that trusted it would be refused again and again.
 - **What counts as sold**: every saved sale that is sending, working or filled, *including one with no broker order id yet*. Leaving those out is what lets two sales take the same contracts. A cancelled or failed sale counts only what it filled. A sale waiting for approval reserves nothing, and is sized again when approved. The exception is [one that may already have been sent](#a-sale-that-seems-never-to-have-arrived), which keeps its contracts, also after a rejection.
 - **A Max Loss sale saved without purchase links counts too**, against the purchase named in its `system_key`, until it is linked. Otherwise nothing counts it for about 15 seconds, and a trim or a Sell could take the last contract, a purchase on own exits, or another Caller's contracts.
-- **The database checks it too.** At commit, the live sales linked to a purchase may not exceed what it filled. The check counts Max Loss sales but never refuses one. A purchase whose fill can't be read is checked against its ordered quantity. The latest fill is therefore saved before the sale, or selling 3 is refused while only 1 is recorded.
+- **The database checks it too.** At commit, the live sales linked to a purchase may not exceed what it filled. The check counts Max Loss sales but never refuses one. **A missing, null or 0 fill counts as nothing filled**, so any sale from that purchase is refused, except by Max Loss. The latest fill is therefore saved before the sale, or selling 3 is refused while only 1 is recorded. Close leaves out the link to a purchase whose fill can't be read, and it is [added once the fill is saved](#linking-sales-to-a-buy).
 
 ### When several exits fire at once
 
@@ -707,10 +787,10 @@ These rules hold for all:
 
 1. **The first to reserve the contracts sells them.** Every exit uses the reservation above. One that comes second is sized from what is left. If nothing is left, it sends nothing and says the contracts are already being sold.
 2. **One check sends at most one sale per purchase.** A purchase's own exits are judged together, from one price. If several are due, the one that sells the most goes out. **Targets the price passed since the last check count as one exit**: one sale for all of them together, under the name of the highest. The sale records every target it covers, so none of those sells again, except for [contracts it left unsold](#target-names). A target the user adds later is not among them, and can still sell.
-3. **One trigger gives one sale**, however long its condition stays true. Its `system_key` is `<exit>:<purchase id>:<trading day>:<number>`. **Each target is a trigger of its own, with its own name in the key**, taken from its gain, such as `target-25` and `target-50`. With one name for all, the second target could not sell while the first one's sale is still working. Numbering them would not do, because adding a lower target shifts the numbers. See [target names](#target-names). The next number is used only when the last sale has ended with contracts left. A button press has the key `manual:<request id>`, so a double click is one sale. For a position with no recorded purchase, a button sells what is free of it: the account's position, less what our purchases still hold, less everything that working sales could still sell, **less our own saved sales that have no answer yet**. Each sale is subtracted once. The broker doesn't show the last kind, and without it the button could sell another Caller's contracts.
-4. **An exit that closes the whole purchase takes contracts back from an unfilled limit sale.** Otherwise a target waiting at +50% would block a stop. This covers every stop, the end-of-day close, a Caller's Sell and the Close button. It cancels the limit sale and waits up to 10 seconds. It then sells what is free, by the same [cancel table](#max-loss) as Max Loss. Targets and trims never cancel another sale.
+3. **One trigger gives one sale**, however long its condition stays true. Its `system_key` is `<exit>:<purchase id>:<trading day>:<number>`. **Each target is a trigger of its own, with its own name in the key**, taken from its gain, such as `target-25` and `target-50`. With one name for all, the second target could not sell while the first one's sale is still working. Numbering them would not do, because adding a lower target shifts the numbers. See [target names](#target-names). The next number is used only when the last sale has ended with contracts left. A button press has the key `manual:<request id>`, so a double click is one sale. If a buy [blocks the Close button's sale](#when-the-users-own-buy-blocks-a-sale), the next try is `manual:<request id>:2`. For a position with no recorded purchase, a button sells what is free of it: the account's position, less what our purchases still hold, less everything that working sales could still sell, **less our own saved sales that have no answer yet**. Each sale is subtracted once. The broker doesn't show the last kind, and without it the button could sell another Caller's contracts.
+4. **An exit that closes the whole purchase takes contracts back from an unfilled limit sale.** Otherwise a target waiting at +50% would block a stop. This covers every stop, the end-of-day close, a Caller's Sell and the Close button. It leaves alone only another exit's [limit sale beside the user's buy](#when-the-users-own-buy-blocks-a-sale). It cancels the limit sale, together with [our working buys of that contract](#selling-while-our-own-buy-still-works), and waits up to 10 seconds. It then sells what is free, by the same [cancel table](#max-loss) as Max Loss. Targets and trims never cancel another sale.
 5. **A market sale that is already working is left to finish**, because it is already getting out.
-6. **Contracts left over are sold later.** Contracts freed after a Sell's sale went out get one more sale, under the `exit-rest` key above, once every cancel is settled. The same goes for other purchases that a cancelled sale also covered. Own exits simply fire again at the next check.
+6. **Contracts left over are sold later.** Contracts freed after a Sell's sale went out get one more sale, under the `exit-rest` key above, once every cancel is settled. The same goes for other purchases that a cancelled sale also covered. **Whatever a Sell has not sold two minutes after it becomes one waiting sale, whatever the reason**: for example because a sale was refused or stayed unfilled. It is one for each purchase, because the key names the purchase. Contracts in a sale without an answer stay taken until it is settled. Own exits simply fire again at the next check.
 7. **Own exits do not rest at the broker as stop orders.** Robinhood refused every cancel of one in production, which blocked every other exit of that contract. The trader watches the price instead.
 8. **The highest price since the fill is saved before a stop is worked out from it** (`trades.peak_price`), so a restart can't loosen a stop.
 
@@ -727,7 +807,7 @@ Max Loss waits for none of this. It runs in a check of its own, and can take ove
 **Nothing may block Max Loss.** It protects the account, so bookkeeping comes second:
 
 1. It does not wait in the account's queue behind other work.
-2. It cancels the account's own unfilled limit sales of that purchase, and [our working buys of that contract](#selling-while-our-own-buy-still-works) (proposed), and waits **at most 5 seconds** for them to end. A market sale already working is left to finish.
+2. It cancels the account's own unfilled limit sales of that purchase, and [our working buys of that contract](#selling-while-our-own-buy-still-works), and waits **at most 5 seconds** for them to end. A market sale already working is left to finish, and so is a closing limit sale [beside the user's buy](#when-the-users-own-buy-blocks-a-sale), whichever exit placed it.
 3. It then sells what is free, whatever became of the cancels.
 4. It tries to save its record first, waiting only briefly for a lock. If that fails, it saves without the purchase links, which are [added later](#linking-sales-to-a-buy). **If the database can't answer at all, it sells anyway**, logs an error, alerts the operator and saves the record as soon as it can. A refusal because the `system_key` already exists is an answer: [another trader is making this sale](#never-selling-twice).
 
@@ -746,6 +826,20 @@ Max Loss waits for none of this. It runs in a check of its own, and can take ove
 - Selling the taken contracts anyway would be refused, or would sell contracts the account does not have.
 - If the open orders can't be read, every sale our records show as working counts as taken in full.
 - If the position can't be read, nothing is sold, because the safe quantity is unknown. It alerts and tries again at every check.
+
+#### When Max Loss has no price
+
+Without a price Max Loss can't tell how large the loss is. It doesn't sell on a guess, and it uses no other user's login to find out. It asks again at every check. A sale of its own that is already out stays, but it starts no new one.
+
+**After 2 minutes without a price in market hours, the user is told once** (default; the owner was told on 2026-12-29 and can still change it), under Needs attention: "Your broker has given no price for TSLA $480 call since 10:02, so Max Loss can't watch it." **Close is beside it**, for each position in that contract. It sells at the market price and needs no price from us.
+
+- **It is per contract and account**, for everything Max Loss watches, also contracts with no recorded purchase. It is saved in `missing_prices`, with `since` for the first check without a price and `told_at` for when the user was told. Needs attention lists the rows with `told_at`, so the item survives a reload.
+- **A restart doesn't start the 2 minutes again**, because `since` is saved at the first check. Two traders tell the user once, because only the one that sets `told_at` does it.
+- **Only market hours count.** A row from an earlier day that nobody was told about starts again at the first check of the day.
+- **The row is deleted** when a price comes back, when nothing is held any more, or when Max Loss no longer watches the contract. If the price goes missing again later, the 2 minutes start again.
+- If the broker doesn't answer at all, the contracts that our records show as held count as without a price. **If it needs a new login, Needs attention shows one sign-in item for that broker instead.** Its missing-price rows are kept, but they are neither listed nor counted until the login works, because Close couldn't work either. The first check after that deletes the rows whose price is back.
+- Saving the row never holds up a sale. It is saved by itself, waiting only briefly for a lock.
+- The time and end-of-day closes need no price, so they still run. The other stops and the targets wait for one.
 
 #### Never selling twice
 
@@ -818,7 +912,7 @@ Age is checked when the event is judged and again just before sending, so time s
 
 - **A late exit always asks first and is never sold automatically** (owner's decision, 2026-12-29). After an outage it can be hours old, and the price it was called at is gone. The user decides.
 - **Approving reads the position and the price again.** The quantity is cut to what is still open and held, and the late exit's old limit price is not reused.
-- **Approving a Sell, `exit-rest` included, first cancels the purchase's unfilled limit sales**, as a Sell on time does, and is sized after that.
+- **Approving a Sell, `exit-rest` included, first cancels the purchase's unfilled limit sales and [our working buys of that contract](#selling-while-our-own-buy-still-works)**, as a Sell on time does, and is sized after that.
 - Waiting sales and notices stay until the user acts or the position closes. They show under Needs attention in spec 0003, whether or not the Caller is still followed.
 - The operator is alerted whenever a late exit is recorded, because it means ingest or trading was down or slow.
 
@@ -947,7 +1041,9 @@ Without test 6 they can cost at most $50.01.
 - **The Caller's own Trim, and a Sell, in the same place** cancel the rest. An update just before or after them, or during the cancel, changes nothing about that.
 - **Every other limit on a buy still works after an update**: unfollowing, trading off, the end of the day, and a buy found late with its callout over two minutes old.
 - **Never more than has filled**: contracts fill between reading the buy and saving the sale, between saving and sending, and while the position runs behind. Run it with two updates at once, a target and Max Loss. What is sold and still being sold never exceeds what has filled. If the fill can't be read, nothing is sold.
-- **A broker that refuses sales beside a buy**: a fake broker refuses every market sale, and every limit sale at or below the buy's limit. An update sells with a limit one step above it. What is unfilled after 10 seconds is cancelled and left for the next update. With every sale refused, the buy goes on, the user sees the reason, and the update isn't repeated, also not when the buy ends. A Sell or the Caller's own Trim that is refused beside the buy goes out once the buy has ended. A stop, the Close button and Max Loss cancel the buy and get out, Max Loss also with another Caller's buy working in that contract.
+- **A broker that refuses sales beside a buy**: a fake broker refuses every market sale, and every limit sale at or below the buy's limit. An update sells with a limit one step above it. What is unfilled after 10 seconds is cancelled and left for the next update. With every sale refused, the buy goes on, the user sees the reason, and the update isn't repeated, also not when the buy ends. A Sell or the Caller's own Trim that is refused beside the buy goes out once the buy has ended. A stop, the Close button and Max Loss cancel the buy and get out.
+- **Another Caller's buy in the way**: Riley's purchase is open while Avery's buy of that contract works, partly filled. A Sell, each stop, the time and end-of-day closes, the Close button and Max Loss cancel Avery's rest, sell only Riley's contracts and leave what Avery's buy filled. The buy says why it was cancelled, also after a crash between the cancel and the sale. A trim, a target, and a Sell with nothing to sell leave Avery's buy alone.
+- **The user's own buy in the way**: it is never cancelled. At a fake broker that takes the limit sale, one order waits above the buy. When the buy ends, what is left goes out as a market sale. At one that refuses every sale beside a buy, Max Loss, a stop and the Close button try at each check, each with a new number, and get out once the buy has ended. Refused tries stop when the loss is back under the limit, the stop is no longer due, or the market closes. A limit sale that was already placed stays when the price recovers. A stop, a Sell and Max Loss at the same moment leave one limit sale above the buy, and none cancels another's. The market sale waits for the cancel, also after a restart. A Sell becomes a waiting sale at two minutes. There is one alert in all, also after a restart and when Max Loss takes over from a stop. Needs attention still lists it after a reload, and no longer once the buy has ended. Never more is sold than the purchase holds.
 - **Partly filled buy**: 1 of 3 is filled and sold, and the user has unfollowed the Caller. A Sell still reaches the account, and what fills later is cancelled or sold.
 - **Two copies at once**, from A to B and from B to A: one wins, the other is refused, and neither waits forever. A copy also reaches a buy that waits for approval.
 - **A feed renamed to a test name**: rename the feed that carries a Caller's exits. Its next entry is bought for nobody, a waiting buy from it can't be approved and gets the code `renamed_to_test`, as does a planned one, and the operator is alerted. Its exits still close purchases from every feed of that Caller, and buys from the other feeds go on. Renamed back, the next entry is bought, and the blocked one is not. A feed with a test name from the start gets no Caller.
@@ -961,6 +1057,8 @@ Without test 6 they can cost at most $50.01.
 - **The same contract again**: two feeds post one call 8 seconds apart, and both are bought, with the default cooldown on, also when they are two feeds of one Caller. A second entry from the same feed waits for approval while the first is held, sending or working, also on an `immediate` account. It is bought normally once the first is closed. A second broker account that holds nothing buys it.
 - **Size**: an `entryPct` of 5 buys for 5%, not for 2%. The same entry with and without a share count, contract count or dollar amount buys the same quantity. A new account has no amount: trading can't be turned on, and a buy that gets there anyway is refused as `entry_size_required`. With the amount cleared later, buys stop and exits keep running.
 - **No-price seam**: one unpriced event, one account with the setting off and one with it on, gives one skip and one limit buy within that account's slippage. No quote, a zero quote and a failed quote read each send nothing, on arrival and on approval. After rounding, in either adapter, the limit is never above the maximum and never below the quote; when no price step fits between them, nothing is sent.
+- **Prices from the account's own broker**: two users follow one Caller, and only the first one's broker gives a price. The second one's login is never asked for the first, nor the other way round. With a stated price both buy, and the second trade says it wasn't checked. With no stated price only the first buys, and the second gets `no_quote`, or `no_stated_price` if it skips those callouts. If the second one asks first, its buy waits without a size or limit. Approving is refused while there is no price, also when the request skips the screen. Once there is one, `live-limit` shows both, and approving never buys more than was shown, also if the price has dropped since. "Not checked" is still there after a reload. A price too far from the market on one broker makes only that account's buy wait. Max Loss never uses another user's price.
+- **Max Loss without a price**: after 2 minutes in market hours there is one item with Close beside it, also with two traders, and after a restart in between. It is still there after a reload, and Close sells. When the price returns the item goes, and Max Loss sells at once if the loss is over the limit. A price missing for 90 seconds, or only while the market is closed, tells nobody. A contract with no recorded purchase counts too. While the broker needs a new login, there is one sign-in item, and three missing prices are neither shown nor counted. After the login they are back if there is still no price.
 - **No unbounded buy**: hand `submitOrder` a market buy and a limit buy with no price, and insert both as trades. Every one is refused and the fake broker receives nothing.
 - **Untrusted alerts**: an entry dated 30 seconds ahead is bought, and one dated 61 seconds or an hour ahead is not, also not later. One marked `needs_correction` with complete fields is stored and not bought. A possible exit with either fault opens a notice and sells nothing.
 - **Failed save after sending**: three accounts, cooldown 0, and every save after the order fails. The broker gets exactly three orders, also after a restart.
@@ -1006,12 +1104,16 @@ Without test 6 they can cost at most $50.01.
 
 ## Further Notes
 
-**Defaults the owner was told about** on 2026-12-29 and hasn't objected to. They are not his decisions, and he can still change them:
+**Defaults the owner was told about** on 2026-12-29. They are not his decisions, and he can still change them. He hasn't objected to any, and hasn't replied yet about the last two, on prices:
 
 - Raw events are [kept for 90 days](#data), and longer if a trade uses one.
 - An exit we can't match [asks only holders of the ticker it names](#which-trade-it-means), from that Caller and copying their exits. If no ticker can be read, it asks everyone who holds something from that Caller and copies their exits.
 - A feed that is [renamed to a test name](#callers-and-their-feeds) keeps its exits, while its buys are blocked.
 - An exit that names only a ticker [sells nothing while a trade may be missing](#which-trade-it-means) from our records.
+- Every exit that closes a purchase, Max Loss included, [first cancels all our working buys of that contract](#selling-while-our-own-buy-still-works), also another Caller's. A buy the user placed at the broker themselves is left alone.
+- An exit that closes a purchase and is blocked by the user's own buy [keeps trying](#when-the-users-own-buy-blocks-a-sale), with one alert.
+- Prices come [only from the account's own broker](#checking-an-entry-against-the-market). If it gives none, a buy with a stated price still goes out at that price, unchecked, and one without isn't bought.
+- After 2 minutes [without a price for Max Loss](#when-max-loss-has-no-price) in market hours, the user is told once, with Close beside it.
 
 **Open question for the owner:**
 
