@@ -11,9 +11,10 @@ import { DrizzleQueryError } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Callout, CalloutParser, Decision, DiscordEnvelope, SubmittedOrder } from '../../shared/types.js';
+import type { AlpacaHttpClient } from '../alpaca/client.js';
+import { adoptDeploymentKeys } from '../alpaca/deploymentKeys.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { OrderUnconfirmedError } from '../broker/errors.js';
-import { createQuoteSource } from '../broker/quotes.js';
 import type { PlacedOrder } from '../broker/types.js';
 import type { TraderDb } from '../db.js';
 import { DatabaseError, guardDatabase } from '../db/errors.js';
@@ -21,15 +22,18 @@ import { TraderEvents } from '../events.js';
 import { FLATTEN_RETRY_MS, sweepMaxLoss } from '../maxLoss.js';
 import { createMessageProcessor, type MessageProcessor } from '../pipeline/index.js';
 import { MAX_TRIES_PER_MESSAGE, drainOnce } from '../poller.js';
+import { createLoginSaver } from '../robinhood/loginSaver.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
+import { SupabaseOAuthProvider } from '../robinhood/oauthProvider.js';
 import { buildServer } from '../server.js';
-import { BUYING, callerIdOf, createFakeDb, fakeTokens, type FakeDb } from './fakeDb.js';
+import { BUYING, callerIdOf, createFakeDb, fakeAlpacaPaperAccount, fakeTokens, type FakeDb } from './fakeDb.js';
 import {
   equityPosition,
   makeFakeBroker,
   makeFakeRegistry,
   makeHarness,
   optionPosition,
+  placedOrders,
   type FakeBroker,
   type Harness,
 } from './harness.js';
@@ -79,13 +83,20 @@ const session = {
 } as unknown as RobinhoodMcpClient;
 
 const registryOver = (brokers: Record<string, FakeBroker>) =>
-  makeFakeRegistry((accountId) => ({ session, broker: brokers[accountId]! }));
+  makeFakeRegistry((accountId) => ({ session, broker: brokers[accountId]! }), 'immediate', ['robinhood', 'alpaca']);
+
+const connectRobinhood = (db: FakeDb, accountId: string): void =>
+  db.seedBrokerTokens(accountId, fakeTokens(`token-${accountId}`));
 
 /** Accounts that buy whatever AUTHOR calls out, each over its own broker. */
-function world(brokers: Record<string, FakeBroker>, guard: (db: FakeDb) => TraderDb = (db) => db) {
+function world(
+  brokers: Record<string, FakeBroker>,
+  guard: (db: FakeDb) => TraderDb = (db) => db,
+  addAccount: (db: FakeDb, accountId: string) => void = connectRobinhood
+) {
   const fake = createFakeDb();
   for (const accountId of Object.keys(brokers)) {
-    fake.seedBrokerTokens(accountId, fakeTokens(`token-${accountId}`));
+    addAccount(fake, accountId);
     fake.seedSettings(accountId, {
       ...BUYING,
       executionMode: 'immediate',
@@ -97,18 +108,17 @@ function world(brokers: Record<string, FakeBroker>, guard: (db: FakeDb) => Trade
   }
   const db = guard(fake);
   const registry = registryOver(brokers);
-  const quotes = createQuoteSource({ db, brokers: registry });
   const events = new TraderEvents();
   const parser: CalloutParser = { parse: vi.fn(async () => BUY) };
   const processor = createMessageProcessor({
-    parser, db, events, brokers: registry, quotes, executionMode: 'immediate', accountsWaitMs: 100,
+    parser, db, events, brokers: registry, executionMode: 'immediate', accountsWaitMs: 100,
   });
   const flattening = new Map<string, number>();
   const memory = { unconfirmed: new Map(), scanning: new Set<string>() };
   /** One Max Loss sweep of the same monitor, `minutes` after NOW. */
   const sweep = (minutes = 0) =>
     sweepMaxLoss(
-      { db, brokers: registry, quotes, events, enqueue: (id, run) => processor.enqueue(id, run), now: () => new Date(NOW.getTime() + minutes * 60_000) },
+      { db, brokers: registry, events, enqueue: (id, run) => processor.enqueue(id, run), now: () => new Date(NOW.getTime() + minutes * 60_000) },
       flattening,
       new Map(),
       memory
@@ -359,6 +369,64 @@ describe('4. one that is stuck does not stop the next', () => {
 });
 
 describe('Max Loss after this change', () => {
+  /** A broker that replaces its login in the middle of every read, as Robinhood does. */
+  function refreshingBroker(db: FakeDb) {
+    const logins = createLoginSaver(db, { retryDelaysMs: [0] });
+    const provider = new SupabaseOAuthProvider({
+      accountId: ACCOUNT, logins, clientName: 'test', redirectUri: 'http://127.0.0.1/callback', onAuthorizationUrl: () => undefined,
+    });
+    const refresh = () => provider.saveTokens(fakeTokens('refreshed').tokens!);
+    const positions = [equityPosition('XYZ', 10, 100)];
+    const broker = makeFakeBroker({
+      equityMark: 40,
+      overrides: {
+        getPositions: vi.fn(async () => {
+          await refresh();
+          return positions;
+        }),
+      },
+    });
+    return { broker, logins };
+  }
+
+  it('sells while the refreshed login waits for a locked account, and the login is saved after', async () => {
+    const brokers: Record<string, FakeBroker> = { [ACCOUNT]: makeFakeBroker() };
+    const { fake, sweep } = world(brokers);
+    let unlock = (): void => undefined;
+    const locked = new Promise<void>((resolve) => {
+      unlock = resolve;
+    });
+    const save = fake.saveRefreshedLogin.bind(fake);
+    vi.spyOn(fake, 'saveRefreshedLogin').mockImplementation(async (id, state) => {
+      await locked;
+      return save(id, state);
+    });
+    const { broker, logins } = refreshingBroker(fake);
+    brokers[ACCOUNT] = broker;
+
+    await sweep();
+
+    expect(placedOrders(broker, 'equity')).toMatchObject([{ side: 'sell', quantity: 10 }]);
+    unlock();
+    await logins.flush();
+    expect((await fake.getBrokerTokens(ACCOUNT))?.tokens).toEqual(fakeTokens('refreshed').tokens);
+  });
+
+  it('sells for an Alpaca account connected before accounts kept their own keys, once it has them', async () => {
+    const PAPER = fakeAlpacaPaperAccount('account-paper', 'user-paper');
+    const broker = losing();
+    const { fake, sweep } = world({ [PAPER.id]: broker }, undefined, (db) => db.addAccount(PAPER));
+    const keys = { apiKey: 'PKTEST', apiSecret: 'secret-test', paper: true };
+    await sweep();
+    expect(broker.placeOrder).not.toHaveBeenCalled();
+
+    const client = { paper: true, getAccount: async () => ({ id: PAPER.externalAccountId }) } as unknown as AlpacaHttpClient;
+    await adoptDeploymentKeys(fake, { client, keys });
+    await sweep();
+
+    expect(broker.placeOrder).toHaveBeenCalledOnce();
+  });
+
   it('still finds and sells every open position, stock and options', async () => {
     const broker = makeFakeBroker({
       positions: [equityPosition('XYZ', 10, 100), optionPosition('QQQ', 'call', 710, '2026-10-16', 3)],

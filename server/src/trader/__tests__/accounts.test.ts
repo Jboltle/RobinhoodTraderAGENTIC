@@ -101,6 +101,7 @@ beforeEach(() => {
   harness = makeHarness({ adapters: ['robinhood', 'alpaca'] });
   harness.db.addUser(OWNER, TOKEN_OWNER, ROBINHOOD.id);
   harness.db.addAccount(PAPER);
+  harness.db.seedAlpacaKeys(PAPER.id);
   harness.db.addUser(STRANGER, TOKEN_STRANGER, STRANGER_ROBINHOOD.id);
   harness.db.seedBrokerTokens(ROBINHOOD.id, fakeTokens('robinhood-token'));
   harness.db.seedBrokerTokens(STRANGER_ROBINHOOD.id, fakeTokens('stranger-token'));
@@ -146,7 +147,6 @@ describe('GET /api/accounts', () => {
               label: 'Alpaca Paper',
               institution: 'alpaca-paper',
               isPaper: true,
-              // An Alpaca account stores no credentials: connected until marked otherwise.
               connected: true,
               needsReconnect: false,
               executionMode: 'approval',

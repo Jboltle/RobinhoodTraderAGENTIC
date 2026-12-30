@@ -151,10 +151,10 @@ describe('settle', () => {
     expect(position.fills.at(-1)).toMatchObject({ qty: 100, price: 0.1, source: 'expiry' });
     expect(position.result).toBe('loss');
   });
-  it('expires worthless when no mark was ever seen', () => {
+  it('records no loss when nobody ever saw a price', () => {
     const position = settle(open(0.5), T2);
-    expect(position.exitPrice).toBe(0);
-    expect(realizedPnl(position)).toBeCloseTo(-5000);
+    expect(position).toMatchObject({ closedBy: 'expiry', closedAt: T2, exitPrice: null, fills: [], result: 'be' });
+    expect(realizedPnl(position)).toBe(0);
   });
   it('isExpired compares the expiration against the ET trading day', () => {
     expect(isExpired(open(), '2026-10-21')).toBe(false);

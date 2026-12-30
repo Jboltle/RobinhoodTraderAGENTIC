@@ -381,9 +381,14 @@ export interface TraderDb {
 
   getBrokerTokens(accountId: string): Promise<PersistedState | null>;
   saveBrokerTokens(accountId: string, state: PersistedState): Promise<void>;
+  saveRefreshedLogin(accountId: string, state: PersistedState): Promise<boolean>;
   /** Disconnect: the stored credentials go, the account, its settings and its trades stay. */
   deleteBrokerTokens(accountId: string): Promise<void>;
   getAlpacaCredentials(accountId: string): Promise<AlpacaStoredCredentials | null>;
+  /** Paper accounts connected before accounts kept their own keys, and not disconnected since. */
+  countAlpacaAccountsWithoutKeys(): Promise<number>;
+  /** Store `keys` on those of them that are this Alpaca account. Returns how many. */
+  adoptAlpacaKeys(externalAccountId: string, keys: AlpacaStoredCredentials): Promise<number>;
 
   // ---- Shared data: not account-scoped ---------------------------------------
 
@@ -500,8 +505,8 @@ export interface TraderDb {
    */
   selectAccount(userId: string, accountId: string): Promise<boolean>;
   /**
-   * Attach an Alpaca paper account to this user, in one write with its own
-   * `keys` where it has them. A new account starts from the default settings:
+   * Attach an Alpaca paper account to this user, in one write with the `keys`
+   * it trades with. A new account starts from the default settings:
    * nothing is copied from another account, so it buys nothing until its owner
    * has set it up. Idempotent on the same external account id: settings already
    * saved on it stay.
@@ -509,7 +514,7 @@ export interface TraderDb {
   ensureAlpacaPaperAccount(
     userId: string,
     ids: { readonly externalAccountId: string; readonly accountNumber: string },
-    keys?: AlpacaStoredCredentials
+    keys: AlpacaStoredCredentials
   ): Promise<AccountRow>;
   /**
    * Attach a futures expansion account (Alpaca paper or live keys), from the
@@ -885,6 +890,20 @@ class DrizzleTraderDb implements TraderDb {
     if (saved.length === 0) throw new Error(`no account ${accountId} to store broker credentials on`);
   }
 
+  async saveRefreshedLogin(accountId: string, state: PersistedState): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      // Tried again by its caller, so it need not queue behind whoever holds the row.
+      await tx.execute(sql`set local lock_timeout = ${sql.raw(`'${REFRESHED_LOGIN_LOCK_TIMEOUT}'`)}`);
+      const saved = await tx
+        .update(accounts)
+        // Without tokens it is a refused login: that must not undo needs_reconnect.
+        .set({ ...sealed(JSON.stringify(state)), ...(state.tokens && { needsReconnect: false }) })
+        .where(and(eq(accounts.id, accountId), isNull(accounts.disconnectedAt), isNotNull(accounts.credentials)))
+        .returning({ id: accounts.id });
+      return saved.length > 0;
+    });
+  }
+
   async deleteBrokerTokens(accountId: string): Promise<void> {
     await this.db
       .update(accounts)
@@ -905,6 +924,19 @@ class DrizzleTraderDb implements TraderDb {
     } catch {
       return null;
     }
+  }
+
+  async countAlpacaAccountsWithoutKeys(): Promise<number> {
+    return this.db.$count(accounts, ALPACA_WITHOUT_KEYS);
+  }
+
+  async adoptAlpacaKeys(externalAccountId: string, keys: AlpacaStoredCredentials): Promise<number> {
+    const adopted = await this.db
+      .update(accounts)
+      .set(sealed(serializeAlpacaCredentials(keys)))
+      .where(and(ALPACA_WITHOUT_KEYS, eq(accounts.externalAccountId, externalAccountId)))
+      .returning({ id: accounts.id });
+    return adopted.length;
   }
 
   async markNeedsReconnect(accountId: string): Promise<void> {
@@ -1529,14 +1561,14 @@ class DrizzleTraderDb implements TraderDb {
   async ensureAlpacaPaperAccount(
     userId: string,
     ids: { readonly externalAccountId: string; readonly accountNumber: string },
-    keys?: AlpacaStoredCredentials
+    keys: AlpacaStoredCredentials
   ): Promise<AccountRow> {
     return this.upsertAlpacaAccount(userId, ids.externalAccountId, {
       institution: 'alpaca-paper',
       label: labelWithNumber('Alpaca Paper', ids.accountNumber),
       isPaper: true,
       adapterData: {},
-      ...(keys && sealed(serializeAlpacaCredentials(keys))),
+      ...sealed(serializeAlpacaCredentials(keys)),
     });
   }
 
@@ -1738,19 +1770,27 @@ const DIRECT_ROBINHOOD_ACCOUNT = {
 
 const ALPACA_ADAPTER = 'alpaca';
 
-/** Adapters reached by the deployment's own key, so their accounts store no credentials. */
-const ADAPTERS_WITHOUT_STORED_CREDENTIALS: AccountRecord['adapter'][] = [ALPACA_ADAPTER];
-
 /**
  * Whether an account has a connection of record: what the account list shows
  * and what the pipeline fans out over. One rule for every adapter: not
- * disconnected, not refused by its broker (needs reconnect), and holding
- * credentials unless its adapter stores none.
+ * disconnected, not refused by its broker (needs reconnect), and holding its own
+ * credentials.
  */
+const CONNECTED = sql<boolean>`(${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} and ${accounts.credentials} is not null)`;
+
+const ALPACA_WITHOUT_KEYS = and(
+  eq(accounts.adapter, ALPACA_ADAPTER),
+  eq(accounts.expansion, 'options'),
+  accounts.isPaper,
+  isNull(accounts.credentials),
+  isNull(accounts.disconnectedAt)
+);
+
+/** How long the save of a refreshed login waits for the account's row before it lets go of its connection. */
+const REFRESHED_LOGIN_LOCK_TIMEOUT = '2s';
+
 /** Key version for ciphertext written under RH_TOKENS_VAULT_KEY (accounts.credentials_key_version). */
 const CREDENTIALS_KEY_VERSION = 1;
-
-const CONNECTED = sql<boolean>`(${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} and (${accounts.credentials} is not null or ${inArray(accounts.adapter, ADAPTERS_WITHOUT_STORED_CREDENTIALS)}))`;
 
 /**
  * Every accounts column except the credentials: what a settings read and an

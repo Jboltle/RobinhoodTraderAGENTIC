@@ -14,7 +14,6 @@ import type { FastifyInstance } from 'fastify';
 import postgres from 'postgres';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createQuoteSource } from '../broker/quotes.js';
 import { hashPassword, hashSessionToken } from '../credentials.js';
 import { createTraderDb, ensureTraderSchema, type TraderDb } from '../db.js';
 import { applyStartupSchema } from '../db/startupSchema.js';
@@ -36,13 +35,15 @@ vi.mock('../../shared/config.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../shared/config.js')>();
   return {
     ...actual,
-    config: { ...actual.config, supabaseDbUrl: process.env.PASSWORD_SIGN_IN_TEST_DATABASE_URL?.trim() ?? '' },
+    config: { ...actual.config, supabaseDbUrl: process.env.PASSWORD_SIGN_IN_TEST_DATABASE_URL?.trim() ?? '', rhTokensVaultKey: '01234567890123456789012345678901' },
   };
 });
 
 const MIGRATION = '20261229220000_password_sign_in';
 const HOUR_MS = 60 * 60 * 1000;
 const PASSWORD = 'correct horse battery';
+const ALPACA_ACCOUNT = randomUUID();
+const KEYS = { apiKey: 'PKTEST', apiSecret: 'secret-test', paper: true };
 const REGULAR_HOURS = new Date('2026-09-08T14:30:00.000Z');
 
 const statementOnly = (sql: string): string =>
@@ -121,7 +122,7 @@ describe.skipIf(!RUN)('a database from before password sign-in', () => {
       insert into public.accounts
         (user_id, adapter, institution, external_account_id, label, is_paper, adapter_data, max_loss_pct)
       values
-        (${userId}, 'alpaca', 'alpaca-paper', ${randomUUID()}, 'Alpaca Paper', true, ${sql.json({})}, 50)`;
+        (${userId}, 'alpaca', 'alpaca-paper', ${ALPACA_ACCOUNT}, 'Alpaca Paper', true, ${sql.json({})}, 50)`;
     await insertSessionTheOldWay(oldToken);
   });
 
@@ -148,11 +149,11 @@ describe.skipIf(!RUN)('a database from before password sign-in', () => {
     expect((await signIn(PASSWORD)).statusCode).toBe(401);
     expect(await sessionCount()).toBe(0);
 
+    await db.adoptAlpacaKeys(ALPACA_ACCOUNT, KEYS);
     await sweepMaxLoss(
       {
         db,
         brokers,
-        quotes: createQuoteSource({ db, brokers }),
         events: new TraderEvents(),
         enqueue: (_accountId, scan) => scan(),
         now: () => REGULAR_HOURS,

@@ -9,6 +9,7 @@ import { config } from '../../shared/config.js';
 import { createLogger } from '../../shared/logger.js';
 import { BrokerAuthRefusedError, BrokerUnavailableError } from '../broker/errors.js';
 import { awaitAuthorizationCode } from './oauthCallback.js';
+import type { LoginSaver } from './loginSaver.js';
 import { SupabaseOAuthProvider } from './oauthProvider.js';
 import type { BrokerTokenStore, CallToolResult, TokenStatus, ToolInputSchema } from './types.js';
 
@@ -64,6 +65,8 @@ export interface RobinhoodMcpClientOptions {
   /** Which account this client trades (accounts.id). One client per account. */
   readonly accountId: string;
   readonly db: BrokerTokenStore;
+  /** Shared by every session of the process, so one that opens gets a login still being saved. */
+  readonly logins: LoginSaver;
 }
 
 /**
@@ -174,7 +177,7 @@ export class RobinhoodMcpClient {
 
     const provider = new SupabaseOAuthProvider({
       accountId: this.options.accountId,
-      db: this.options.db,
+      logins: this.options.logins,
       clientName: config.robinhoodOAuthClientName,
       redirectUri: config.robinhoodOAuthRedirectUri,
       onAuthorizationUrl: (url) => {

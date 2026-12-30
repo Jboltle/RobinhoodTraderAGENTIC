@@ -9,6 +9,7 @@ import type {
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 
 import type { OptionContract, OrderSide, OrderType } from '../../shared/types.js';
+import type { LoginSaver } from './loginSaver.js';
 
 // ---- MCP transport ----------------------------------------------------------
 
@@ -152,12 +153,18 @@ export interface PlaceOptionsOrderArgs extends OptionContract {
 /** The subset of the data layer the OAuth provider needs. */
 export interface BrokerTokenStore {
   getBrokerTokens(accountId: string): Promise<PersistedState | null>;
+  /** A login the user has just completed: it connects the account. */
   saveBrokerTokens(accountId: string, state: PersistedState): Promise<void>;
+  /**
+   * A login the broker renewed by itself. False, with nothing written, when the
+   * account was disconnected meanwhile. Gives up soon when the row is locked.
+   */
+  saveRefreshedLogin(accountId: string, state: PersistedState): Promise<boolean>;
 }
 
 export interface SupabaseOAuthProviderOptions {
   readonly accountId: string;
-  readonly db: BrokerTokenStore;
+  readonly logins: LoginSaver;
   readonly clientName: string;
   readonly redirectUri: string;
   readonly onAuthorizationUrl: (url: URL) => void | Promise<void>;

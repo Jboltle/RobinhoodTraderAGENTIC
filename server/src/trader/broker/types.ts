@@ -38,7 +38,7 @@ export interface BrokerPosition {
    * The per-unit price the broker's own position row last carried, and when
    * that row was read from the brokerage (null when the broker gave no time).
    * It can be a day old, so it is for display alone: whatever decides an order
-   * prices through getMark or the shared quote source, never this. Absent
+   * prices through getMark, never this. Absent
    * where the row carries no price.
    */
   readonly lastKnownPrice?: { readonly price: number; readonly asOf: string | null };
@@ -192,14 +192,10 @@ export interface BrokerSession {
 export interface UserBroker {
   readonly session: BrokerSession;
   readonly broker: Broker;
-  /** Its adapter's `quotesOptions`, stamped on by the registry. */
-  readonly quotesOptions: boolean;
 }
 
 /** Opens one account's broker session; the registry holds the result per account. */
 export interface BrokerAdapter {
   readonly id: BrokerId;
-  /** Whether this broker can price option contracts; the shared quote source asks only these. */
-  readonly quotesOptions: boolean;
-  open(account: AccountRow): Omit<UserBroker, 'quotesOptions'>;
+  open(account: AccountRow): UserBroker;
 }

@@ -21,7 +21,6 @@ import {
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { BrokerWritesDisabledError } from '../broker/errors.js';
 import { brokerStops } from '../brokerStops.js';
-import { createQuoteSource, type QuoteSource } from '../broker/quotes.js';
 import { createMcpRegistry, type McpRegistry } from '../broker/registry.js';
 import type { AccountRow, BrokerOrder, OrderRequest } from '../broker/types.js';
 import { TraderEvents } from '../events.js';
@@ -134,7 +133,6 @@ interface World {
   readonly db: FakeDb;
   readonly events: TraderEvents;
   readonly brokers: McpRegistry;
-  readonly quotes: QuoteSource;
   /** The broker behind each account's adapter: what a write would reach. */
   readonly behind: (account: AccountRow) => FakeBroker;
 }
@@ -144,9 +142,9 @@ interface WorldOptions {
   readonly orders?: readonly BrokerOrder[];
 }
 
-/** Only a Robinhood account stores credentials; an Alpaca one is connected by its row alone. */
 const seedCredentials = (db: FakeDb, account: AccountRow): void => {
   if (account.adapter === 'robinhood') db.seedBrokerTokens(account.id, fakeTokens(`token-${account.id}`));
+  else db.seedAlpacaKeys(account.id);
 };
 
 /** The paper account and `other`, each connected, each with its own broker behind its own adapter. */
@@ -175,7 +173,6 @@ function makeWorld(other: AccountRow, options: WorldOptions = {}): World {
   const brokers = createMcpRegistry(
     (['robinhood', 'alpaca'] as const).map((id) => ({
       id,
-      quotesOptions: true,
       open: (account: AccountRow) => ({ session: SESSION, broker: fakeOf(account.id) }),
     })),
     PAPER_ONLY
@@ -184,7 +181,6 @@ function makeWorld(other: AccountRow, options: WorldOptions = {}): World {
     db,
     events: new TraderEvents(),
     brokers,
-    quotes: createQuoteSource({ db, brokers }),
     behind: (account) => fakeOf(account.id),
   };
 }
@@ -222,7 +218,6 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
         db: world.db,
         events: world.events,
         brokers: world.brokers,
-        quotes: createQuoteSource({ db: world.db, brokers: world.brokers }),
         executionMode: PAPER_ONLY,
       });
       await processor.process(ENTRY_ENVELOPE);
@@ -293,12 +288,11 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
       harness.db.seedSettings(PAPER.id, APPROVAL);
     }
 
-    it("the paper account's approval places the order, with no credentials stored for it", async () => {
+    it("the paper account's approval places the order", async () => {
       await start(IMMEDIATE);
 
       const response = await approve(PAPER);
 
-      expect(await harness.db.getBrokerTokens(PAPER.id)).toBeNull();
       expect(response.statusCode).toBe(200);
       expect((response.json() as { decision: Decision }).decision.kind).toBe('submitted');
       expect(placedOrders(harness.fakeBroker(PAPER.id), 'option')).toMatchObject([
@@ -325,11 +319,11 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
 
   describe('the monitors', () => {
     it("Max Loss closes the paper account's losing lot; the other account's close is refused", async () => {
-      const { db, events, brokers, quotes, behind } = worldWithOpenLots(other, MAX_LOSS, { optionMark: LOSING_MARK });
+      const { db, events, brokers, behind } = worldWithOpenLots(other, MAX_LOSS, { optionMark: LOSING_MARK });
       const reachedGuard = vi.spyOn(brokers.for(other).broker, 'placeOrder');
 
       await sweepMaxLoss(
-        { db, brokers, quotes, events, enqueue: (_accountId, run) => run(), now: () => ON_EXPIRATION_DAY },
+        { db, brokers, events, enqueue: (_accountId, run) => run(), now: () => ON_EXPIRATION_DAY },
         new Map()
       );
 
@@ -344,9 +338,9 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
     });
 
     it('the own-target ladder sells the paper level and never reads the other', async () => {
-      const { db, events, brokers, quotes, behind } = worldWithOpenLots(other, LADDER, { optionMark: WINNING_MARK });
+      const { db, events, brokers, behind } = worldWithOpenLots(other, LADDER, { optionMark: WINNING_MARK });
 
-      expect(await sweepLadders({ now: () => ON_EXPIRATION_DAY, db, brokers, quotes, events, executionMode: PAPER_ONLY })).toBe(1);
+      expect(await sweepLadders({ now: () => ON_EXPIRATION_DAY, db, brokers, events, executionMode: PAPER_ONLY })).toBe(1);
 
       expect(placedOrders(behind(PAPER), 'option')).toMatchObject([{ side: 'sell', type: 'limit' }]);
       expect(writes(behind(other))).toBe(0);
@@ -431,9 +425,9 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
     });
 
     it('the own-target ladder: no sell is placed or recorded for the other account', async () => {
-      const { db, events, brokers, quotes, behind } = worldWithOpenLots(other, LADDER, { optionMark: WINNING_MARK });
+      const { db, events, brokers, behind } = worldWithOpenLots(other, LADDER, { optionMark: WINNING_MARK });
 
-      expect(await sweepLadders({ now: () => ON_EXPIRATION_DAY, db, brokers, quotes, events, executionMode: 'immediate' })).toBe(1);
+      expect(await sweepLadders({ now: () => ON_EXPIRATION_DAY, db, brokers, events, executionMode: 'immediate' })).toBe(1);
 
       expect(placedOrders(behind(PAPER), 'option')).toHaveLength(1);
       expect(writes(behind(other))).toBe(0);
@@ -491,10 +485,10 @@ describe('the modes that hold every account alike', () => {
     '%s: the own-target ladder lists no account, as before, and sells nothing',
     async (executionMode) => {
       const other = fakeAccount(OTHER_ID, OWNER);
-      const { db, events, brokers, quotes, behind } = worldWithOpenLots(other, LADDER, { optionMark: WINNING_MARK });
+      const { db, events, brokers, behind } = worldWithOpenLots(other, LADDER, { optionMark: WINNING_MARK });
       const listed = vi.spyOn(db, 'listConnectedAccounts');
 
-      expect(await sweepLadders({ now: () => ON_EXPIRATION_DAY, db, brokers, quotes, events, executionMode })).toBe(0);
+      expect(await sweepLadders({ now: () => ON_EXPIRATION_DAY, db, brokers, events, executionMode })).toBe(0);
 
       expect(listed).not.toHaveBeenCalled();
       expect(writes(behind(PAPER)) + writes(behind(other))).toBe(0);

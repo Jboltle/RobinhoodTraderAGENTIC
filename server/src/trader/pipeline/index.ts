@@ -16,17 +16,14 @@ import {
 import { trackCallout } from '../book/track.js';
 import type { MessageDisposition, TraderDb } from '../db.js';
 import type { TraderEvents } from '../events.js';
-import { BrokerUnavailableError, OrderUnconfirmedError, SymbolNotFoundError } from '../broker/errors.js';
-import { instrumentOf } from '../broker/instrument.js';
+import { OrderUnconfirmedError, SymbolNotFoundError } from '../broker/errors.js';
 import { executionModeFor } from '../broker/paperAccount.js';
-import type { QuoteSource } from '../broker/quotes.js';
 import { supportedAccounts, type McpRegistry } from '../broker/registry.js';
 import type { AccountRow, Broker, BrokerAccount } from '../broker/types.js';
 import { databaseErrorReason, saveFailure } from '../db/errors.js';
 import {
   UNKNOWN_CALLER,
   allocateFifo,
-  entryMismatch,
   isFullClose,
   liveLots,
   sameOption,
@@ -38,6 +35,7 @@ import { saveSentOrder } from '../sentOrders.js';
 import { cancelStops } from '../stops.js';
 import { callerExitPortion } from './callerExit.js';
 import { REVIEW_MIN } from './decide.js';
+import { checkEntry } from './entryCheck.js';
 import {
   CapitalConstraintError,
   brokerErrorCode,
@@ -75,8 +73,6 @@ export interface PipelineDeps {
   readonly db: TraderDb;
   readonly events: TraderEvents;
   readonly brokers: McpRegistry;
-  /** Prices the entry check, through whichever connected session can quote options. */
-  readonly quotes: QuoteSource;
   /** The deployment's TRADE_EXECUTION_MODE; required so no wiring can forget the kill switch. */
   readonly executionMode: TradeExecutionMode;
   /** Defaults to a registry with FUTURES_CALLER_IDS from config when omitted (tests). */
@@ -267,22 +263,13 @@ async function resolveCallout(
     return { status: 'not_callout', callout: null, parseError: null };
   }
 
-  const mismatch =
-    callout.action === 'buy' && callout.option && callout.ticker
-      ? await entryMismatchReason(callout, envelope.messageId, deps)
-      : null;
-  if (mismatch) {
-    callout = { ...callout, reviewReason: [callout.reviewReason, mismatch].filter(Boolean).join('; ') };
-  }
-
   // Not setDisposition: once an account trades, only this saved verdict keeps a
   // later pass from trading the message again, so without it nothing goes on.
   await deps.db.setMessageDisposition(envelope.messageId, 'callout', callout);
   // The shared book records the Caller's entry or exit once per message,
   // before the per-account fan-out: tracking never depends on anyone trading.
-  // A buy whose contract failed the mismatch check is not tracked.
   const belowBookFloor = callout.engine === 'jev' && callout.confidence < REVIEW_MIN;
-  if (!mismatch && !belowBookFloor) await trackCallout(deps, envelope, callout);
+  if (!belowBookFloor) await trackCallout(deps, envelope, callout);
   return { status: 'callout', callout, parseError: null };
 }
 
@@ -610,17 +597,6 @@ export async function runForAccount(
   const side = callout.action!;
   const { broker } = deps.brokers.for(account);
 
-  // Never parked: approving a contract the broker does not list can only fail.
-  if (callout.reviewReason?.includes('no such contract')) {
-    return finalize(accountId, deps, {
-      ...base,
-      ...identity,
-      kind: 'risk_rejected',
-      code: 'price_mismatch',
-      reason: callout.reviewReason,
-    });
-  }
-
   // Stock needs a quote, and that quote is what rejects a ticker Robinhood
   // cannot trade as stock. An option is checked on the chain. Index underlyings
   // (SPX, XSP, NDX) have no equity: the only order they accept is an options
@@ -728,6 +704,27 @@ export async function runForAccount(
     }
   }
 
+  // ---- 2c. Entry check, at this account's own broker -------------------------
+  let isUnchecked = false;
+  if (side === 'buy' && callout.option) {
+    const check = await checkEntry(broker, { ticker: symbol, option: callout.option, statedPrice: callout.limitPrice });
+    // Never parked: approving a contract the broker does not list can only fail.
+    if (check.kind === 'unknown_contract') {
+      return finalize(accountId, deps, {
+        ...base,
+        ...identity,
+        kind: 'risk_rejected',
+        code: 'price_mismatch',
+        reason: check.reason,
+      });
+    }
+    if (check.kind === 'too_far') {
+      callout = { ...callout, reviewReason: [callout.reviewReason, check.reason].filter(Boolean).join('; ') };
+    } else {
+      isUnchecked = check.isUnchecked;
+    }
+  }
+
   // ---- 3. Size, then submit ------------------------------------------------
   // Sizing runs in both modes: it only reads from the broker, and a parked
   // trade that cannot say how many shares it is worth is not something anyone
@@ -785,6 +782,7 @@ export async function runForAccount(
       ...(links && links.length > 0 ? { lots: links } : {}),
       ...(quotedLimit === null ? {} : { limitFromQuote: true, budgetUsd: tradeBudgetUsd(risk, buyingPower) }),
       ...(isRisky ? { isRisky } : {}),
+      ...(isUnchecked ? { isUnchecked } : {}),
     };
     const sized =
       isRisky && brokerAccount !== null ? withinRiskyLimit(usual, riskyLimitUsd(settings, brokerAccount)) : usual;
@@ -845,9 +843,6 @@ export async function runForAccount(
 // =============================================================================
 // Helpers
 // =============================================================================
-
-// ponytail: one verdict per message, kept for the process. Upgrade path: a TTL.
-const entryVerdicts = new Map<string, string | null>();
 
 function distinctContracts(lots: readonly OpenOptionLot[]): OpenOptionLot[] {
   const seen = new Set<string>();
@@ -924,83 +919,6 @@ async function lotsForExit(
   const mine = hasKnownCaller ? same.filter((lot) => lot.authorId === authorId) : same;
   if (mine.length === 0) return { kind: 'blocked' };
   return { kind: 'sized', held: mine.reduce((sum, lot) => sum + lot.openQty, 0), lots: mine };
-}
-
-/** Contract exists, then strike vs spot, then premium vs mark. Null when no session can look. */
-async function entryMismatchReason(
-  callout: Callout,
-  messageId: string,
-  deps: PipelineDeps
-): Promise<string | null> {
-  const option = callout.option;
-  const ticker = callout.ticker;
-  if (!option || !ticker) return null;
-  const cacheKey = `${messageId}|${ticker}|${option.optionType}|${option.strike}|${option.expiration}`;
-  const cached = entryVerdicts.get(cacheKey);
-  if (cached !== undefined) return cached;
-
-  // Read live, not from the quote source's cache: this price decides whether
-  // the entry is placed or held for approval. Both picks sit outside any try:
-  // the quote source passes over a session that fails, so a pick that rejects
-  // is the account listing failing. That fails the message, not the check:
-  // nothing is written for it yet, and the poller retries it on its next tick.
-  const first = await deps.quotes.broker();
-  if (first === null) return null;
-
-  let reason: string | null;
-  try {
-    reason = await entryMismatchOn(first, ticker, option, callout.limitPrice);
-  } catch (err: unknown) {
-    if (!(err instanceof BrokerUnavailableError)) return entryUnchecked(messageId, err);
-    // That session was ready and then failed a call: its login was revoked
-    // under it. Another account's may be healthy, so pick again without it.
-    // Once only: the pick can wait a ready timeout, and exits queue behind
-    // this check.
-    const second = await deps.quotes.broker(first);
-    if (second === null) return null;
-    try {
-      reason = await entryMismatchOn(second, ticker, option, callout.limitPrice);
-    } catch (retryErr: unknown) {
-      return entryUnchecked(messageId, retryErr);
-    }
-  }
-  entryVerdicts.set(cacheKey, reason);
-  return reason;
-}
-
-/** A session could not answer the check, so the entry goes unchecked. A dead session is routine; anything else is logged. */
-function entryUnchecked(messageId: string, err: unknown): null {
-  if (!(err instanceof BrokerUnavailableError)) {
-    log.warn('entry check skipped', { messageId, error: errMsg(err) });
-  }
-  return null;
-}
-
-/** One pass of the entry check through one session's broker; rejects when that session cannot answer. */
-async function entryMismatchOn(
-  broker: Broker,
-  ticker: string,
-  option: OptionContract,
-  callerPremium: number | null
-): Promise<string | null> {
-  const contract = instrumentOf({ symbol: ticker, assetType: 'option', option });
-  let spot: number | null = null;
-  try {
-    const price = await broker.getMark({ kind: 'equity', symbol: ticker });
-    if (price !== null && price > 0) spot = price;
-  } catch (err) {
-    // No equity quote (SPX, XSP) leaves spot null and the chain check runs.
-    // A dead session fails the chain the same way, so it still aborts here.
-    if (err instanceof BrokerUnavailableError) throw err;
-  }
-  try {
-    await broker.confirmInstrument(contract);
-  } catch (err) {
-    if (err instanceof SymbolNotFoundError) return `no such contract: ${ticker} ${optionLabel(option)}`;
-    throw err;
-  }
-  const mark = await broker.getMark(contract).catch(() => null);
-  return entryMismatch({ ticker, strike: option.strike, spot, callerPremium, mark });
 }
 
 async function loadSettings(accountId: string, deps: PipelineDeps): Promise<ResolvedTradeSettings> {

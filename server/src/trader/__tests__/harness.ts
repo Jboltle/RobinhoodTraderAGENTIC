@@ -25,7 +25,7 @@ import type {
 } from '../broker/types.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import { buildServer } from '../server.js';
-import type { AlpacaHttpClient } from '../alpaca/client.js';
+import type { DeploymentAlpaca } from '../alpaca/deploymentKeys.js';
 import { createFakeDb, type FakeDb } from './fakeDb.js';
 
 // =============================================================================
@@ -142,7 +142,7 @@ export const makeFakeRegistry = (
   adapterIds: readonly BrokerAdapter['id'][] = ['robinhood']
 ): McpRegistry =>
   createMcpRegistry(
-    adapterIds.map((id) => ({ id, quotesOptions: id === 'robinhood', open: (account) => open(account.id) })),
+    adapterIds.map((id) => ({ id, open: (account) => open(account.id) })),
     executionMode,
     undefined,
     { lookupDelaysMs: [0] }
@@ -178,7 +178,7 @@ export interface HarnessOptions {
   /** The adapters this deployment has; the Robinhood one alone unless given. */
   readonly adapters?: readonly BrokerAdapter['id'][];
   /** Alpaca client and optional owner gate for connect routes. */
-  readonly alpaca?: { readonly client: AlpacaHttpClient; readonly ownerEmail: string | null };
+  readonly alpaca?: DeploymentAlpaca & { readonly ownerEmail: string | null };
 }
 
 export function makeHarness(options: HarnessOptions = {}): Harness {

@@ -12,7 +12,6 @@ import { randomUUID } from 'node:crypto';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { createQuoteSource } from '../broker/quotes.js';
 import { createTraderDb, ensureTraderSchema, type TraderDb } from '../db.js';
 import { TraderEvents } from '../events.js';
 import { sweepMaxLoss } from '../maxLoss.js';
@@ -31,10 +30,12 @@ vi.mock('../../shared/config.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../shared/config.js')>();
   return {
     ...actual,
-    config: { ...actual.config, supabaseDbUrl: process.env.STARTUP_SCHEMA_TEST_DATABASE_URL?.trim() ?? '' },
+    config: { ...actual.config, supabaseDbUrl: process.env.STARTUP_SCHEMA_TEST_DATABASE_URL?.trim() ?? '', rhTokensVaultKey: '01234567890123456789012345678901' },
   };
 });
 
+const ALPACA_ACCOUNT = randomUUID();
+const KEYS = { apiKey: 'PKTEST', apiSecret: 'secret-test', paper: true };
 const REGULAR_HOURS = new Date('2026-09-08T14:30:00.000Z');
 
 describe.skipIf(!RUN)('the trader starting before the unpriced callouts migration', () => {
@@ -53,7 +54,7 @@ describe.skipIf(!RUN)('the trader starting before the unpriced callouts migratio
       insert into public.accounts
         (user_id, adapter, institution, external_account_id, label, is_paper, adapter_data, max_loss_pct, cooldown_seconds)
       values
-        (${userId}, 'alpaca', 'alpaca-paper', ${randomUUID()}, 'Alpaca Paper', true, ${sql.json({})}, 50, 77)
+        (${userId}, 'alpaca', 'alpaca-paper', ${ALPACA_ACCOUNT}, 'Alpaca Paper', true, ${sql.json({})}, 50, 77)
       returning id`;
     accountId = paper!.id;
     await sql`alter table public.accounts drop column buy_unpriced_callouts, drop column slippage_pct`;
@@ -77,7 +78,6 @@ describe.skipIf(!RUN)('the trader starting before the unpriced callouts migratio
       {
         db,
         brokers,
-        quotes: createQuoteSource({ db, brokers }),
         events: new TraderEvents(),
         enqueue: (_accountId, scan) => scan(),
         now: () => REGULAR_HOURS,
@@ -102,6 +102,7 @@ describe.skipIf(!RUN)('the trader starting before the unpriced callouts migratio
       buyUnpricedCallouts: false,
       slippagePct: 5,
     });
+    await db.adoptAlpacaKeys(ALPACA_ACCOUNT, KEYS);
     const broker = await sweepLosingPosition();
     expect(broker.placeOrder).toHaveBeenCalledOnce();
     expect(broker.placeOrder.mock.calls[0]![0]).toMatchObject({ side: 'sell', quantity: 10 });

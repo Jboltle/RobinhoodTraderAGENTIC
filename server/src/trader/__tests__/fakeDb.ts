@@ -164,6 +164,8 @@ export interface FakeDb extends TraderDb {
   seedSettings(accountId: string, settings: TradeSettings): void;
   seedDecision(accountId: string, decision: Decision): void;
   seedBrokerTokens(accountId: string, state: PersistedState): void;
+  /** Connect an Alpaca account with keys of its own. */
+  seedAlpacaKeys(accountId: string): void;
   /** Seed an already-judged message row from its feed shape. */
   seedCallout(callout: StoredCallout): void;
   /** Seed a raw messages row (unprocessed unless marks are given). */
@@ -276,11 +278,15 @@ export function createFakeDb(): FakeDb {
     if (!selectedAccounts.has(created.userId)) selectedAccounts.set(created.userId, accountId);
     return created;
   };
-  // Mirrors CONNECTED in db.ts: an Alpaca account stores no credentials.
+  const hasLogin = (accountId: string): boolean => brokerTokens.has(accountId) || alpacaCredentials.has(accountId);
+  const withoutKeys = (): AccountRow[] =>
+    [...accounts.values()].filter(
+      ({ id, adapter, isPaper }) => adapter === 'alpaca' && isPaper && !disconnected.has(id) && !hasLogin(id)
+    );
+  // Mirrors CONNECTED in db.ts.
   const isConnected = (account: AccountRow): boolean =>
     !disconnected.has(account.id) &&
-    !account.needsReconnect &&
-    (account.adapter === 'alpaca' || brokerTokens.has(account.id));
+    !account.needsReconnect && hasLogin(account.id);
   const feedRows = (limit: number): FakeMessageRow[] =>
     [...messages.values()]
       .filter((row) => row.disposition !== null && row.disposition !== 'recap')
@@ -321,6 +327,9 @@ export function createFakeDb(): FakeDb {
     seedBrokerTokens(accountId, state) {
       ensureAccount(accountId);
       brokerTokens.set(accountId, state);
+    },
+    seedAlpacaKeys(accountId) {
+      alpacaCredentials.set(accountId, { apiKey: `key-${accountId}`, apiSecret: `secret-${accountId}`, paper: true });
     },
     seedCallout(callout) {
       messages.set(callout.messageId, {
@@ -472,6 +481,14 @@ export function createFakeDb(): FakeDb {
       if (account?.needsReconnect) accounts.set(accountId, { ...account, needsReconnect: false });
       record('saveBrokerTokens', accountId, undefined);
     },
+    async saveRefreshedLogin(accountId, state) {
+      record('saveRefreshedLogin', accountId, undefined);
+      if (disconnected.has(accountId) || !brokerTokens.has(accountId)) return false;
+      brokerTokens.set(accountId, state);
+      const account = accounts.get(accountId);
+      if (state.tokens && account) accounts.set(accountId, { ...account, needsReconnect: false });
+      return true;
+    },
     async deleteBrokerTokens(accountId) {
       brokerTokens.delete(accountId);
       alpacaCredentials.delete(accountId);
@@ -480,6 +497,14 @@ export function createFakeDb(): FakeDb {
     },
     async getAlpacaCredentials(accountId) {
       return record('getAlpacaCredentials', accountId, alpacaCredentials.get(accountId) ?? null);
+    },
+    async countAlpacaAccountsWithoutKeys() {
+      return withoutKeys().length;
+    },
+    async adoptAlpacaKeys(externalAccountId, keys) {
+      const adopting = withoutKeys().filter((account) => account.externalAccountId === externalAccountId);
+      for (const { id } of adopting) alpacaCredentials.set(id, keys);
+      return adopting.length;
     },
 
     // ---- Shared --------------------------------------------------------------
@@ -767,7 +792,7 @@ export function createFakeDb(): FakeDb {
         expansion: 'options',
       };
       accounts.set(id, row);
-      if (keys) alpacaCredentials.set(id, keys);
+      alpacaCredentials.set(id, keys);
       disconnected.delete(id);
       return row;
     },

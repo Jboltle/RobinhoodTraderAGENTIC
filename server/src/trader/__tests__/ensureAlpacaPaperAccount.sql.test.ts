@@ -28,6 +28,8 @@ vi.mock('../../shared/config.js', async (importOriginal) => {
   };
 });
 
+const KEYS = { apiKey: 'PKTEST', apiSecret: 'secret-test', paper: true };
+
 describe.skipIf(!RUN)('ensureAlpacaPaperAccount when the viewed account is already connected', () => {
   const email = `alpaca-ensure-${randomUUID()}@schema.test`;
   let sql: postgres.Sql;
@@ -61,18 +63,15 @@ describe.skipIf(!RUN)('ensureAlpacaPaperAccount when the viewed account is alrea
     await sql.end();
   });
 
-  it('creates a paper row with credentials and version both null, not taken from the connected account', async () => {
+  it('creates a paper row with the keys it was given, not those of the connected account', async () => {
     const paperExternal = randomUUID();
-    const account = await db.ensureAlpacaPaperAccount(userId, {
-      externalAccountId: paperExternal,
-      accountNumber: 'PA123',
-    });
+    const account = await db.ensureAlpacaPaperAccount(
+      userId,
+      { externalAccountId: paperExternal, accountNumber: 'PA123' },
+      KEYS
+    );
     expect(account.adapter).toBe('alpaca');
-    const [row] = await sql<{ credentials: string | null; credentials_key_version: number | null }[]>`
-      select credentials, credentials_key_version
-      from public.accounts
-      where id = ${account.id}`;
-    expect(row).toMatchObject({ credentials: null, credentials_key_version: null });
+    expect(await db.getAlpacaCredentials(account.id)).toEqual(KEYS);
 
     await sql`delete from public.accounts where id = ${account.id}`;
   });

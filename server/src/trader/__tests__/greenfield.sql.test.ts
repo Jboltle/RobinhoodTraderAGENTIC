@@ -12,18 +12,19 @@ import { randomUUID } from 'node:crypto';
 
 import type { FastifyInstance } from 'fastify';
 import postgres from 'postgres';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Callout, Decision, SubmittedOrder, TradeSettings } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
-import { createQuoteSource } from '../broker/quotes.js';
 import type { Broker, BrokerOrder, OptionInstrument } from '../broker/types.js';
 import { hashPassword } from '../credentials.js';
 import { createTraderDb, ensureTraderSchema, type TraderDb } from '../db.js';
 import { TraderEvents } from '../events.js';
 import { sweepMaxLoss } from '../maxLoss.js';
 import { runForAccount } from '../pipeline/index.js';
+import { createLoginSaver } from '../robinhood/loginSaver.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
+import { SupabaseOAuthProvider } from '../robinhood/oauthProvider.js';
 import { buildServer } from '../server.js';
 import { SETTINGS_RULES } from '../settingsRules.js';
 import { equityPosition, makeFakeBroker, makeFakeRegistry, optionPosition } from './harness.js';
@@ -213,13 +214,78 @@ describe.skipIf(!RUN)('the trader on the RelayDesk tables', () => {
     }
   });
 
+  describe('an Alpaca paper account connected before accounts kept their own keys', () => {
+    const KEYS = { apiKey: 'PKTEST', apiSecret: 'secret-test', paper: true };
+    const addPaper = async (external: string, values: Record<string, unknown> = {}): Promise<string> => {
+      const { id } = await db.ensureAlpacaPaperAccount(userId, { externalAccountId: external, accountNumber: external }, KEYS);
+      await sql`update public.accounts set credentials = null, credentials_key_version = null where id = ${id}`;
+      if (Object.keys(values).length > 0) await sql`update public.accounts set ${sql(values as Record<string, string>)} where id = ${id}`;
+      return id;
+    };
+    const isConnected = async (id: string) => (await db.listConnectedAccounts()).some((account) => account.id === id);
+
+    afterEach(async () => {
+      await db.selectAccount(userId, accountId);
+      await sql`delete from public.accounts where user_id = ${userId} and adapter = 'alpaca'`;
+    });
+
+    it('gets the keys that reach it and is connected again; no other row does', async () => {
+      const [mine, other] = [`alpaca-${randomUUID()}`, `alpaca-${randomUUID()}`];
+      const owned = await addPaper(mine);
+      const foreign = await addPaper(other);
+      expect(await isConnected(owned)).toBe(false);
+      expect(await db.countAlpacaAccountsWithoutKeys()).toBe(2);
+
+      expect(await db.adoptAlpacaKeys(mine, KEYS)).toBe(1);
+
+      expect(await db.getAlpacaCredentials(owned)).toEqual(KEYS);
+      expect(await isConnected(owned)).toBe(true);
+      expect(await db.getAlpacaCredentials(foreign)).toBeNull();
+      expect(await isConnected(foreign)).toBe(false);
+    });
+
+    it('stays disconnected when its owner disconnected it', async () => {
+      const external = `alpaca-${randomUUID()}`;
+      const id = await addPaper(external, { disconnected_at: REGULAR_HOURS.toISOString() });
+
+      expect(await db.countAlpacaAccountsWithoutKeys()).toBe(0);
+      expect(await db.adoptAlpacaKeys(external, KEYS)).toBe(0);
+      expect(await db.getAlpacaCredentials(id)).toBeNull();
+    });
+  });
+
+  describe('a refreshed login', () => {
+    const REFRESHED = { tokens: { access_token: 'refreshed', token_type: 'Bearer' } };
+
+    beforeEach(() => db.saveBrokerTokens(accountId, { tokens: { access_token: 'access', token_type: 'Bearer' } }));
+
+    it('is stored, and shows the account as working again', async () => {
+      await setColumns({ needs_reconnect: true });
+      expect(await db.saveRefreshedLogin(accountId, REFRESHED)).toBe(true);
+      expect(await db.getBrokerTokens(accountId)).toEqual(REFRESHED);
+      expect((await db.listConnectedAccounts()).map(({ id }) => id)).toContain(accountId);
+    });
+
+    it('that was refused does not undo "needs reconnect"', async () => {
+      await setColumns({ needs_reconnect: true });
+      expect(await db.saveRefreshedLogin(accountId, {})).toBe(true);
+      const [row] = await sql`select needs_reconnect from public.accounts where id = ${accountId}`;
+      expect(row).toEqual({ needs_reconnect: true });
+    });
+
+    it('never connects an account that was disconnected', async () => {
+      await db.deleteBrokerTokens(accountId);
+      expect(await db.saveRefreshedLogin(accountId, REFRESHED)).toBe(false);
+      expect(await db.getBrokerTokens(accountId)).toBeNull();
+    });
+  });
+
   describe('Max Loss', () => {
     const sweep = () =>
       sweepMaxLoss(
         {
           db,
           brokers,
-          quotes: createQuoteSource({ db, brokers }),
           events: new TraderEvents(),
           enqueue: (_accountId, scan) => scan(),
           now: () => REGULAR_HOURS,
@@ -244,6 +310,31 @@ describe.skipIf(!RUN)('the trader on the RelayDesk tables', () => {
       expect(rows.map(({ kind }) => kind)).toEqual(['max_loss_exit', 'max_loss_exit']);
       expect(rows.every(({ system_key }) => system_key?.startsWith('max-loss:'))).toBe(true);
     });
+
+    it('sells while the account is locked and its login is refreshed; the login is saved once it is free', async () => {
+      const logins = createLoginSaver(db, { retryDelaysMs: [50] });
+      const provider = new SupabaseOAuthProvider({
+        accountId, logins, clientName: 'test', redirectUri: 'http://127.0.0.1/callback', onAuthorizationUrl: () => undefined,
+      });
+      const readPositions = broker.getPositions.getMockImplementation()!;
+      broker.getPositions.mockImplementation(async (kind) => {
+        await provider.saveTokens({ access_token: 'refreshed', token_type: 'Bearer' });
+        return readPositions(kind);
+      });
+
+      await sql.begin(async (holder) => {
+        await holder`select 1 from public.accounts where id = ${accountId} for no key update`;
+        await sweep();
+        expect(broker.placeOrder).toHaveBeenCalledTimes(2);
+        // Outlasts the save's own wait, so it has to try again.
+        await new Promise((resolve) => setTimeout(resolve, 2_500));
+        expect((await db.getBrokerTokens(accountId))?.tokens?.access_token).toBe('access');
+      });
+
+      await logins.flush();
+      expect((await db.getBrokerTokens(accountId))?.tokens?.access_token).toBe('refreshed');
+      expect(await tradesOf(accountId)).toHaveLength(2);
+    }, 20_000);
 
     it('saves a sale the broker refused, so the page shows it', async () => {
       overrides.placeOrder = async () => Promise.reject(new Error('market closed'));
@@ -342,7 +433,7 @@ describe.skipIf(!RUN)('the trader on the RelayDesk tables', () => {
         { messageId, channelId: 'channel', guildId: null, ...CALLER, authorAvatarUrl: null, content: 'out', timestamp: new Date().toISOString() },
         callerId,
         { status: 'callout', callout, parseError: null },
-        { parser: { parse: vi.fn() }, db, events, brokers, quotes: createQuoteSource({ db, brokers }), executionMode: 'immediate' }
+        { parser: { parse: vi.fn() }, db, events, brokers, executionMode: 'immediate' }
       );
     };
 

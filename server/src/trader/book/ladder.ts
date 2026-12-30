@@ -1,10 +1,10 @@
 /**
- * The tracked-callout book: every Caller entry priced against live marks
- * with a simulated trim ladder, independent of whether anyone traded it.
+ * The tracked-callout book: every Caller entry, with a simulated trim ladder, independent of whether anyone traded it.
  *
- * Pure functions over TrackedPosition. The monitor (book/monitor.ts) feeds
- * marks in, the pipeline feeds Caller exits in, and the API reads the derived
- * numbers out. Nothing here touches the broker or the database.
+ * Pure functions over TrackedPosition. The pipeline feeds Caller exits in, the
+ * monitor (book/monitor.ts) settles what expired, and the API reads the derived
+ * numbers out. Nothing here touches the broker or the database. No mark is fed
+ * in today: a price may only come from the viewer's own broker (book/monitor.ts).
  *
  * The model is Swift's: an entry with no stated size is a nominal $5,000
  * position; the body of the position is sold in four slices at +25/50/75/100%
@@ -273,12 +273,16 @@ export function marketCloseIso(isoDate: string): string {
   return hourEt(daylight) === 16 ? daylight : `${isoDate}T21:00:00.000Z`;
 }
 
-/** An expired contract with no Caller exit: the remainder goes at the last mark, else worthless. */
+/**
+ * An expired contract with no Caller exit: the remainder goes at the last mark.
+ * Without one what it ended at is unknown, so it closes with no sale: taking it
+ * for worthless would put a loss on the Caller's record that nobody saw.
+ */
 export function settle(position: TrackedPosition, at: string): TrackedPosition {
   if (position.closedAt !== null) return position;
   const remaining = remainingQty(position);
-  const price = position.lastMark ?? 0;
-  if (remaining === 0 || position.entryPrice === null) return close(position, at, 'expiry', null);
+  const price = position.lastMark;
+  if (remaining === 0 || position.entryPrice === null || price === null) return close(position, at, 'expiry', null);
   const fill: TrackedFill = {
     at,
     qty: remaining,
