@@ -66,7 +66,8 @@ import type { McpRegistry } from './broker/registry.js';
 import { readEquityMarks } from './broker/equityMarks.js';
 import type { AccountRow, Broker, BrokerPosition, UserBroker } from './broker/types.js';
 import type { TokenState } from './robinhood/types.js';
-import { createAlpaca, type AlpacaHttpClient } from './alpaca/client.js';
+import { createAlpaca } from './alpaca/client.js';
+import type { DeploymentAlpaca } from './alpaca/deploymentKeys.js';
 
 const log = createLogger('trader:server');
 
@@ -183,7 +184,7 @@ export interface ServerDeps {
   /** The deployment's TRADE_EXECUTION_MODE: anything but immediate, for the account, refuses Approve. */
   readonly executionMode: TradeExecutionMode;
   /** Null on a deployment without Alpaca keys. */
-  readonly alpaca: { readonly client: AlpacaHttpClient; readonly ownerEmail: string | null } | null;
+  readonly alpaca: (DeploymentAlpaca & { readonly ownerEmail: string | null }) | null;
   /** False until the database is ready for this version: every route answers 503. Always ready when absent. */
   readonly isReady?: () => boolean;
 }
@@ -380,15 +381,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
     let remote;
     try {
-      remote = await alpaca.getAccount();
+      remote = await alpaca.client.getAccount();
     } catch (err: unknown) {
       log.warn('Alpaca paper account read failed', { error: (err as Error).message });
       return reply.status(502).send({ error: ALPACA_READ_FAILED_ERROR });
     }
-    const added = await deps.db.ensureAlpacaPaperAccount(account.userId, {
-      externalAccountId: remote.id,
-      accountNumber: remote.account_number,
-    });
+    const added = await deps.db.ensureAlpacaPaperAccount(
+      account.userId,
+      { externalAccountId: remote.id, accountNumber: remote.account_number },
+      alpaca.keys
+    );
     deps.brokers.drop(added.id);
     connections.invalidate(added.id);
     const summary = await alpacaSummary(deps, added, remote.id);
@@ -983,13 +985,13 @@ async function alpacaSummary(deps: ServerDeps, added: AccountRow, externalAccoun
   };
 }
 
-const alpacaFor = (deps: ServerDeps, user: AuthUser): AlpacaHttpClient | null => {
+const alpacaFor = (deps: ServerDeps, user: AuthUser): DeploymentAlpaca | null => {
   if (deps.alpaca === null) return null;
   // The account this adds is stored as paper, which paper_only lets trade: a live key must never add one.
   if (!deps.alpaca.client.paper) return null;
   const owner = deps.alpaca.ownerEmail;
   if (owner !== null && user.email?.toLowerCase() !== owner.toLowerCase()) return null;
-  return deps.alpaca.client;
+  return deps.alpaca;
 };
 
 /** The direct Robinhood account of the selected account's owner; every user is created with one. */
@@ -1273,10 +1275,9 @@ interface ConnectionOfRecord {
  * An account's connection of record, by its adapter's own rule.
  *
  * Whatever the adapter, an account its broker refused (needs reconnect) is
- * not connected. Past that, a Robinhood account is its stored tokens. An
- * Alpaca account stores none (the deployment's key reaches it): it is
- * connected exactly when the account list says so (not disconnected), which
- * reads as `valid`.
+ * not connected. Past that, a Robinhood account is its stored tokens, and an
+ * Alpaca account is connected exactly when the account list says so (keys of
+ * its own, not disconnected), which reads as `valid`.
  * ponytail: lists every connected account to test one, as the checks below
  * do. Upgrade path: a per-account existence query.
  */

@@ -1320,6 +1320,7 @@ describe('GET /api/portfolio', () => {
     harness.db.addUser(USER, TOKEN);
     const paper = fakeAlpacaPaperAccount('paper-1', USER.id);
     harness.db.addAccount(paper, { select: true });
+    harness.db.seedAlpacaKeys(paper.id);
     harness.configureBroker(paper.id, {
       overrides: {
         getAccount: vi.fn().mockRejectedValue(new BrokerBusyError()),
@@ -1343,6 +1344,7 @@ describe('GET /api/portfolio', () => {
     harness.db.addUser(USER, TOKEN);
     const paper = fakeAlpacaPaperAccount('paper-1', USER.id);
     harness.db.addAccount(paper, { select: true });
+    harness.db.seedAlpacaKeys(paper.id);
     harness.configureBroker(paper.id, {
       overrides: {
         getAccount: vi.fn().mockRejectedValue(new Error('Alpaca failed the account read (HTTP 500)')),
@@ -1703,6 +1705,7 @@ describe('GET /api/stream', () => {
     harness.db.addUser(USER, TOKEN);
     const paper = fakeAlpacaPaperAccount('paper-1', USER.id);
     harness.db.addAccount(paper, { select: true });
+    harness.db.seedAlpacaKeys(paper.id);
     let reads = 0;
     harness.configureBroker(paper.id, {
       overrides: {

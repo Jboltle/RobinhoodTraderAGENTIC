@@ -1,142 +1,57 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { createFakeDb, fakeTokens, type FakeDb } from '../../__tests__/fakeDb.js';
-import { makeFakeBroker, makeFakeRegistry, type FakeBroker } from '../../__tests__/harness.js';
+import { createFakeDb, type FakeDb } from '../../__tests__/fakeDb.js';
 import { TraderEvents } from '../../events.js';
-import { BrokerUnavailableError } from '../../broker/errors.js';
-import { createQuoteSource, type QuoteSessionState } from '../../broker/quotes.js';
-import type { RobinhoodMcpClient } from '../../robinhood/mcpClient.js';
-import { openPosition } from '../ladder.js';
-import { sweepBook, type BookMonitorDeps } from '../monitor.js';
+import { applyMark, openPosition } from '../ladder.js';
+import { sweepBook } from '../monitor.js';
 
-/** Tuesday 2026-10-20 10:30 ET — inside regular US hours. */
-const RTH = new Date('2026-10-20T14:30:00.000Z');
-/** Same Tuesday, 20:00 ET — after the close. */
-const AFTER_HOURS = new Date('2026-10-21T00:00:00.000Z');
+/** Tuesday 2026-10-20, 20:00 ET: contracts settle at any hour. */
+const NOW = new Date('2026-10-21T00:00:00.000Z');
+const OPENED_AT = '2026-10-16T13:45:00.000Z';
 
-const DEFAULT_MARK = 0.8;
-
-interface StubOptions {
-  readonly unavailable?: boolean;
-  readonly markPrice?: number | null;
-}
-
-interface StubBroker {
-  readonly session: RobinhoodMcpClient;
-  readonly broker: FakeBroker;
-}
-
-function makeBroker(options: StubOptions = {}): StubBroker {
-  const mcp = {
-    ensureReady: options.unavailable
-      ? vi.fn().mockRejectedValue(new BrokerUnavailableError('needs consent'))
-      : vi.fn().mockResolvedValue(undefined),
-  } as unknown as RobinhoodMcpClient;
-  const broker = makeFakeBroker({
-    optionMark: options.markPrice === undefined ? DEFAULT_MARK : options.markPrice,
+const entry = (messageId: string, expiration: string) =>
+  openPosition({
+    messageId,
+    authorId: 'caller-a',
+    ticker: 'SPY',
+    option: { optionType: 'call', strike: 680, expiration },
+    entryPrice: 0.5,
+    sizeHint: null,
+    openedAt: OPENED_AT,
   });
-  return { session: mcp, broker };
-}
 
-function makeDeps(
-  db: FakeDb,
-  brokers: Record<string, StubBroker>,
-  now: Date,
-  state?: QuoteSessionState
-): BookMonitorDeps & { events: TraderEvents } {
-  const registry = makeFakeRegistry((userId) => brokers[userId]!);
-  const quotes = createQuoteSource({ db, brokers: registry }, state);
-  return { db, quotes, events: new TraderEvents(), now: () => now };
+function sweep(db: FakeDb) {
+  const events = new TraderEvents();
+  const onBook = vi.fn();
+  events.subscribeBook(onBook);
+  return { settled: sweepBook({ db, events, now: () => NOW }), onBook };
 }
-
-const seedOpen = (db: FakeDb, messageId: string, expiration = '2026-10-23') =>
-  db.openTrackedCallout(
-    openPosition({
-      messageId,
-      authorId: 'harvey',
-      ticker: 'SPY',
-      option: { optionType: 'call', strike: 680, expiration },
-      entryPrice: 0.5,
-      sizeHint: null,
-      openedAt: '2026-10-20T13:45:00.000Z',
-    })
-  );
 
 describe('sweepBook', () => {
-  it('marks every open position through one connected session and emits once', async () => {
+  it('closes expired entries at their last price, on the day they expired, and says so once', async () => {
     const db = createFakeDb();
-    db.seedBrokerTokens('u1', fakeTokens('t1'));
-    await seedOpen(db, 'm-1');
-    await seedOpen(db, 'm-2');
-    const broker = makeBroker({ markPrice: 0.8 });
-    const deps = makeDeps(db, { u1: broker }, RTH);
-    const onBook = vi.fn();
-    deps.events.subscribeBook(onBook);
+    await db.openTrackedCallout(applyMark(entry('expired', '2026-10-17'), 0.1, OPENED_AT));
+    await db.openTrackedCallout(entry('expired-unpriced', '2026-10-17'));
+    await db.openTrackedCallout(entry('live', '2026-10-23'));
 
-    const result = await sweepBook(deps);
+    const { settled, onBook } = sweep(db);
 
-    expect(result).toEqual({ open: 2, marked: 2, settled: 0 });
-    expect(broker.broker.getMark).toHaveBeenCalledTimes(2);
-    expect(db.getTracked('m-1')!.lastMark).toBe(0.8);
-    expect(db.getTracked('m-1')!.highestPct).toBeCloseTo(60);
-    expect(db.getTracked('m-1')!.fills).toHaveLength(2);
-    expect(onBook).toHaveBeenCalledTimes(1);
-  });
-
-  it('skips a session that needs consent and borrows the next connected one', async () => {
-    const db = createFakeDb();
-    db.seedBrokerTokens('u1', fakeTokens('t1'));
-    db.seedBrokerTokens('u2', fakeTokens('t2'));
-    await seedOpen(db, 'm-1');
-    const dead = makeBroker({ unavailable: true });
-    const live = makeBroker({ markPrice: 0.55 });
-    const state = { preferredAccountId: null };
-
-    await sweepBook(makeDeps(db, { u1: dead, u2: live }, RTH, state));
-
-    expect(dead.broker.getMark).not.toHaveBeenCalled();
-    expect(live.broker.getMark).toHaveBeenCalledTimes(1);
-    expect(state.preferredAccountId).toBe('u2');
-  });
-
-  it('leaves a position untouched when no quote comes back', async () => {
-    const db = createFakeDb();
-    db.seedBrokerTokens('u1', fakeTokens('t1'));
-    await seedOpen(db, 'm-1');
-
-    const result = await sweepBook(makeDeps(db, { u1: makeBroker({ markPrice: null }) }, RTH));
-
-    expect(result.marked).toBe(0);
-    expect(db.getTracked('m-1')!.lastMark).toBeNull();
-  });
-
-  it('settles expired contracts outside regular hours without touching a broker', async () => {
-    const db = createFakeDb();
-    db.seedBrokerTokens('u1', fakeTokens('t1'));
-    await seedOpen(db, 'expired', '2026-10-17');
-    await seedOpen(db, 'live', '2026-10-23');
-    const broker = makeBroker();
-
-    const result = await sweepBook(makeDeps(db, { u1: broker }, AFTER_HOURS));
-
-    expect(result).toEqual({ open: 2, marked: 0, settled: 1 });
-    // Settles at the expiration day's 4 PM ET close, not at the sweep time.
+    expect(await settled).toBe(2);
     expect(db.getTracked('expired')).toMatchObject({
-      closedBy: 'expiry',
-      result: 'loss',
-      exitPrice: 0,
-      closedAt: '2026-10-17T20:00:00.000Z',
+      closedBy: 'expiry', exitPrice: 0.1, result: 'loss', closedAt: '2026-10-17T20:00:00.000Z',
     });
+    expect(db.getTracked('expired-unpriced')).toMatchObject({ closedBy: 'expiry', exitPrice: null, result: 'be' });
     expect(db.getTracked('live')!.closedAt).toBeNull();
-    expect(broker.session.ensureReady).not.toHaveBeenCalled();
+    expect(onBook).toHaveBeenCalledOnce();
   });
 
-  it('does nothing with an empty book', async () => {
+  it('says nothing when nothing expired', async () => {
     const db = createFakeDb();
-    db.seedBrokerTokens('u1', fakeTokens('t1'));
-    const broker = makeBroker();
+    await db.openTrackedCallout(entry('live', '2026-10-23'));
 
-    expect(await sweepBook(makeDeps(db, { u1: broker }, RTH))).toEqual({ open: 0, marked: 0, settled: 0 });
-    expect(broker.session.ensureReady).not.toHaveBeenCalled();
+    const { settled, onBook } = sweep(db);
+
+    expect(await settled).toBe(0);
+    expect(onBook).not.toHaveBeenCalled();
   });
 });

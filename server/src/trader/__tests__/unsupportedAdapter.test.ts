@@ -13,7 +13,6 @@ import {
   type TradeSettings,
 } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
-import { createQuoteSource } from '../broker/quotes.js';
 import { restoreSessions } from '../broker/registry.js';
 import type { OrderRequest } from '../broker/types.js';
 import { TraderEvents, type StageEvent } from '../events.js';
@@ -161,7 +160,6 @@ describe('a callout, with a connected account whose adapter is not deployed', ()
       db,
       events,
       brokers,
-      quotes: createQuoteSource({ db, brokers }),
       executionMode: 'immediate',
     });
 
@@ -269,7 +267,6 @@ describe('the monitors, with a connected account whose adapter is not deployed',
       {
         db,
         brokers,
-        quotes: createQuoteSource({ db, brokers }),
         events,
         enqueue: (accountId, run) => {
           queued.push(accountId);
@@ -292,7 +289,7 @@ describe('the monitors, with a connected account whose adapter is not deployed',
       WINNING_MARK
     );
 
-    expect(await sweepLadders({ now: () => new Date(`${ENTRY_OPTION.expiration}T14:30:00.000Z`), db, brokers, quotes: createQuoteSource({ db, brokers }), events, executionMode: 'immediate' })).toBe(1);
+    expect(await sweepLadders({ now: () => new Date(`${ENTRY_OPTION.expiration}T14:30:00.000Z`), db, brokers, events, executionMode: 'immediate' })).toBe(1);
 
     expect(scopedCalls(db, UNSUPPORTED.id)).toEqual([]);
     expect(opened).toEqual([ROBINHOOD.id]);

@@ -187,7 +187,6 @@ db.seedDecision(ACCOUNT_ID, {
 });
 
 const broker: UserBroker = {
-  quotesOptions: true,
   session: {
     isConnected: () => true,
     getPendingAuthUrl: () => null,

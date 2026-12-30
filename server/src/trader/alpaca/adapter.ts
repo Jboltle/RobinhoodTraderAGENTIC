@@ -7,6 +7,8 @@ import { AlpacaBroker } from './broker.js';
 import type { AlpacaStoredCredentials } from './credentials.js';
 import { createAlpaca, type AlpacaHttpClient } from './client.js';
 
+const NO_USABLE_KEYS = 'This account has no usable Alpaca keys. Connect Alpaca again.';
+
 class AlpacaSession implements BrokerSession {
   async ensureReady(): Promise<void> {}
 
@@ -33,35 +35,19 @@ export interface AlpacaCredentialStore {
   getAlpacaCredentials(accountId: string): Promise<AlpacaStoredCredentials | null>;
 }
 
-export function createAlpacaAdapter(options: {
-  readonly deploymentClient: AlpacaHttpClient | null;
-  readonly credentialsFor: AlpacaCredentialStore['getAlpacaCredentials'];
-}): BrokerAdapter {
+export function createAlpacaAdapter(credentialsFor: AlpacaCredentialStore['getAlpacaCredentials']): BrokerAdapter {
   return {
     id: 'alpaca',
-    quotesOptions: true,
     open(account) {
       if (account.adapter !== 'alpaca') {
         throw new BrokerUnavailableError('this account is not an Alpaca account');
       }
+      // The account's own keys or none: any others would trade someone else's account.
       const clientFor = async (): Promise<AlpacaHttpClient> => {
-        const stored = await options.credentialsFor(account.id);
-        if (stored) {
-          const own = createAlpaca({
-            apiKey: stored.apiKey,
-            apiSecret: stored.apiSecret,
-            paper: stored.paper,
-          });
-          if (own === null) throw new BrokerUnavailableError('stored Alpaca keys could not be used');
-          return own;
-        }
-        // The deployment's keys serve only the account they belong to: a row whose
-        // own keys are missing or unreadable must never trade as someone else.
-        const shared = options.deploymentClient;
-        if (shared?.paper === account.isPaper && (await shared.getAccount()).id === account.externalAccountId) {
-          return shared;
-        }
-        throw new BrokerUnavailableError('no usable Alpaca keys for this account: connect it again');
+        const stored = await credentialsFor(account.id);
+        const own = stored && createAlpaca(stored);
+        if (!own) throw new BrokerUnavailableError(NO_USABLE_KEYS);
+        return own;
       };
       return {
         session: new AlpacaSession(),

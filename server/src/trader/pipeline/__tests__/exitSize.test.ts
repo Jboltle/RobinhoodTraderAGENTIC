@@ -2,7 +2,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { Callout } from '../../../shared/types.js';
-import { createQuoteSource } from '../../broker/quotes.js';
 import type { Broker } from '../../broker/types.js';
 import { TraderEvents } from '../../events.js';
 import type { RobinhoodMcpClient } from '../../robinhood/mcpClient.js';
@@ -107,7 +106,6 @@ function trader(entry: Callout, options: { held?: number; settings?: Parameters<
       db,
       events: new TraderEvents(),
       brokers,
-      quotes: createQuoteSource({ db, brokers }),
       executionMode: 'immediate',
     }).process({
       messageId,

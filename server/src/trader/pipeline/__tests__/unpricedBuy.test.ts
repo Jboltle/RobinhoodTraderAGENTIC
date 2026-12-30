@@ -21,7 +21,6 @@ import {
 import { AlpacaBroker } from '../../alpaca/broker.js';
 import type { AlpacaHttpClient } from '../../alpaca/client.js';
 import { BrokerUnavailableError } from '../../broker/errors.js';
-import { createQuoteSource } from '../../broker/quotes.js';
 import type { Broker } from '../../broker/types.js';
 import { TraderEvents } from '../../events.js';
 import { RobinhoodBroker } from '../../robinhood/broker.js';
@@ -127,7 +126,6 @@ async function runOn(
     db,
     events: new TraderEvents(),
     brokers,
-    quotes: createQuoteSource({ db, brokers }),
     executionMode: 'immediate',
     // Longer than any broker read here, so the account's decision is there once this returns.
     accountsWaitMs: 2 * BROKER_READ_TIMEOUT_MS,

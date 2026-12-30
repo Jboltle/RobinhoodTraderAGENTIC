@@ -47,9 +47,10 @@ One parse serves everyone, which is the cost saving that matters as accounts are
 
 The dashboard's Connect dialog offers **Robinhood** or **Alpaca paper**. Alpaca paper is reached directly through Alpaca's Trading API ([`server/src/trader/alpaca/`](server/src/trader/alpaca/)), opened by the same registry and behind the same write guard as Robinhood.
 
-- **Keys.** Set `ALPACA_API_KEY` and `ALPACA_API_SECRET`; while either is absent the option is off. Only a paper key is ever connected: `ALPACA_PAPER=false` turns the option off. When `ALPACA_OWNER_EMAIL` is set, only that sign-in (case ignored) is offered it.
-- **Route.** `POST /api/alpaca/paper` reads the Alpaca account and adds (or reconnects) one `accounts` row for it. A new account copies no settings: trading is off, it asks before each trade, has no entry amount and follows nobody. It must name the viewed account (`x-viewed-account`) like every other change, and places no order.
-- **Connected.** An Alpaca account stores no credentials: it is connected while it is not disconnected and does not need reconnecting. A Robinhood account is connected while it has stored credentials.
+- **Keys.** Each account trades on keys of its own, stored encrypted on its row, and on no others. `ALPACA_API_KEY` and `ALPACA_API_SECRET` only offer one paper account to connect without typing keys; while either is absent that option is off. Only a paper key is ever connected: `ALPACA_PAPER=false` turns the option off. When `ALPACA_OWNER_EMAIL` is set, only that sign-in (case ignored) is offered it.
+- **Route.** `POST /api/alpaca/paper` reads the Alpaca account behind those two and adds (or reconnects) one `accounts` row for it, with the keys on it. A new account copies no settings: trading is off, it asks before each trade, has no entry amount and follows nobody. It must name the viewed account (`x-viewed-account`) like every other change, and places no order.
+- **Connected.** An account of either broker is connected while it has stored credentials, is not disconnected and does not need reconnecting. Alpaca rows from before accounts kept their own keys get the deployment's at boot, if those keys reach that same Alpaca account; any other has to be connected again.
+- **Prices.** Every price an account trades on comes from its own broker, through its own login. When the broker gives none for a buy the Caller priced, the buy goes out at the Caller's price and the trade says it was not checked.
 - **Legacy SnapTrade rows.** SnapTrade was removed. A row it left behind is kept for its trade history, listed as unusable, never connected and never traded.
 
 ### Schema (`sql/greenfield/`)

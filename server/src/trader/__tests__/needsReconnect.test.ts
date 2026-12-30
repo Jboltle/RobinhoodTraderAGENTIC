@@ -27,7 +27,7 @@ describe.each(ADAPTERS)('a %s account whose login is refused', (_name, row) => {
     const behind = makeFakeBroker();
     behind.getAccount.mockRejectedValue(failure);
     const brokers = createMcpRegistry(
-      [{ id: row.adapter, quotesOptions: true, open: () => ({ session: SESSION, broker: behind }) }],
+      [{ id: row.adapter, open: () => ({ session: SESSION, broker: behind }) }],
       'immediate',
       (account) => db.markNeedsReconnect(account.id)
     );

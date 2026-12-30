@@ -7,8 +7,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { BrokerAuthRefusedError, BrokerUnavailableError } from '../../broker/errors.js';
+import { createLoginSaver } from '../loginSaver.js';
 import { RobinhoodMcpClient } from '../mcpClient.js';
 import type { BrokerTokenStore } from '../types.js';
+
+const NO_STORE = {} as BrokerTokenStore;
 
 type Internals = {
   connect: () => Promise<void>;
@@ -21,7 +24,7 @@ function makeClient(connect: (self: Internals) => Promise<void>): {
   internals: Internals;
   connectSpy: ReturnType<typeof vi.fn>;
 } {
-  const mcp = new RobinhoodMcpClient({ accountId: 'account-1', db: {} as BrokerTokenStore });
+  const mcp = new RobinhoodMcpClient({ accountId: 'account-1', db: NO_STORE, logins: createLoginSaver(NO_STORE) });
   const internals = mcp as unknown as Internals;
   const connectSpy = vi.fn(() => connect(internals));
   internals.connect = connectSpy;

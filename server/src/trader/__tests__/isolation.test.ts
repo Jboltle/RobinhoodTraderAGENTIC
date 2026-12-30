@@ -14,7 +14,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Callout, CalloutParser, Decision, DiscordEnvelope, TradeSettings } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
-import { createQuoteSource } from '../broker/quotes.js';
 import { createMcpRegistry, type McpRegistry } from '../broker/registry.js';
 import type { AccountRow, BrokerAdapter } from '../broker/types.js';
 import type { StoredCallout } from '../db.js';
@@ -433,15 +432,14 @@ describe('two accounts of one user', () => {
       [PAPER.id, brokerHolding(PAPER_CONTRACTS)],
     ]);
     opened = [];
-    const adapter = (id: BrokerAdapter['id'], quotesOptions: boolean): BrokerAdapter => ({
+    const adapter = (id: BrokerAdapter['id']): BrokerAdapter => ({
       id,
-      quotesOptions,
       open(account) {
         opened.push({ adapter: id, accountId: account.id });
         return { session: READY_SESSION, broker: fakes.get(account.id)! };
       },
     });
-    brokers = createMcpRegistry([adapter('robinhood', true), adapter('alpaca', true)], 'immediate');
+    brokers = createMcpRegistry([adapter('robinhood'), adapter('alpaca')], 'immediate');
 
     const parser: CalloutParser = {
       parse: vi.fn(async (envelope) =>
@@ -453,7 +451,6 @@ describe('two accounts of one user', () => {
       db,
       events,
       brokers,
-      quotes: createQuoteSource({ db, brokers }),
       executionMode: 'immediate',
     });
   });
@@ -511,7 +508,6 @@ describe('two accounts of one user', () => {
       db,
       events,
       brokers,
-      quotes: createQuoteSource({ db, brokers }),
       executionMode: 'immediate',
     });
     const limits = (accountId: string) =>

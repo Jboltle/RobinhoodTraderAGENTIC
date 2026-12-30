@@ -27,6 +27,7 @@ import { describe, expect, it } from 'vitest';
 
 import { createLogger } from '../../shared/logger.js';
 import { createTraderDb } from '../db.js';
+import { createLoginSaver } from '../robinhood/loginSaver.js';
 import { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import { RobinhoodTools } from '../robinhood/tools.js';
 
@@ -48,7 +49,7 @@ async function connectTools(): Promise<{ mcp: RobinhoodMcpClient; tools: Robinho
   const db = createTraderDb();
   const account = await db.getSelectedAccount(LIVE_USER_ID);
   if (account?.adapter !== 'robinhood') throw new Error(`user ${LIVE_USER_ID} has no Robinhood account selected`);
-  const mcp = new RobinhoodMcpClient({ accountId: account.id, db });
+  const mcp = new RobinhoodMcpClient({ accountId: account.id, db, logins: createLoginSaver(db) });
   await mcp.ensureConnected();
   log.info('connected to Robinhood MCP', { tools: mcp.getToolNames() });
   return { mcp, tools: new RobinhoodTools(mcp) };

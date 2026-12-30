@@ -52,6 +52,7 @@ vi.mock('../../shared/config.js', async (importOriginal) => {
     config: {
       ...actual.config,
       supabaseDbUrl: process.env.ACCOUNT_OWNERSHIP_TEST_DATABASE_URL?.trim() ?? '',
+      rhTokensVaultKey: '01234567890123456789012345678901',
     },
   };
 });
@@ -210,8 +211,11 @@ describe.skipIf(!RUN)('account ownership, in the real SQL', () => {
     expect(await listed()).toEqual(['skipped-5', 'waiting-2', 'waiting-1']);
   });
 
-  it('an Alpaca account is connected by its row alone, until it is disconnected', async () => {
+  it('an Alpaca account is connected by keys of its own, until it is disconnected', async () => {
     const connected = async () => (await db.listConnectedAccounts()).map((account) => account.id);
+    expect(await connected()).not.toContain(ownerPaperAccountId);
+
+    await db.adoptAlpacaKeys('external-1', { apiKey: 'PKTEST', apiSecret: 'secret-test', paper: true });
     expect(await connected()).toContain(ownerPaperAccountId);
 
     await sql`update public.accounts set disconnected_at = now() where id = ${ownerPaperAccountId}`;
