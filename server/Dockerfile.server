@@ -33,9 +33,11 @@ ENV UV_LINK_MODE=copy
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-# postinstall applies these; without them the image runs the unpatched driver.
+# postinstall applies these but passes when there are none, so check the result:
+# without the patch a dropped connection can end the process.
 COPY patches ./patches
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev \
+  && grep -q "socket.destroyed" node_modules/postgres/src/connection.js
 
 # Everything below runs as the runtime user so uv's managed CPython, cache and
 # the venv land in node's home and `uv run` at startup is a no-op sync.

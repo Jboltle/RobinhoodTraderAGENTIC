@@ -12,6 +12,7 @@ const QUERY = 'Q';
 const PARSE = 'P';
 const READY_FOR_QUERY = message('Z', Buffer.from('I'));
 const HANDSHAKE = Buffer.concat([message('R', Buffer.alloc(4)), READY_FOR_QUERY]);
+const TERMINATED = message('E', Buffer.from('SFATAL\0C57P01\0Mterminating connection\0\0'));
 const TYPE_LOOKUP = 'pg_catalog.pg_type';
 const SETTLE_MS = 50;
 /** Typed as one event so their listeners can be saved and put back alike. */
@@ -20,6 +21,7 @@ const ESCAPE_EVENTS = ['uncaughtException', 'unhandledRejection'] as 'uncaughtEx
 type Drop = (socket: net.Socket) => void;
 const close: Drop = (socket) => socket.destroy();
 const reset: Drop = (socket) => socket.resetAndDestroy();
+const closeWithError: Drop = (socket) => socket.end(TERMINATED);
 
 function message(type: string, body: Buffer): Buffer {
   const header = Buffer.alloc(5);
@@ -91,6 +93,17 @@ describe('a connection dropped by the server', () => {
 
     expect(escaped).toEqual([]);
     for (let i = 0; i < 3; i += 1) await sql.unsafe('select 3');
+  });
+
+  it('closed with an error during a query: the query fails, the next one works', async () => {
+    await sql.unsafe('select 1');
+    dropOn = { text: 'select 2', drop: closeWithError };
+
+    await expect(sql.unsafe('select 2')).rejects.toThrow();
+    await settle();
+
+    expect(escaped).toEqual([]);
+    await sql.unsafe('select 3');
   });
 
   it('reset during a new connection\'s type lookup: the waiting query fails, later ones work', async () => {
