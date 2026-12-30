@@ -331,7 +331,7 @@ Both brokers' terms, as we read them, forbid passing their prices on to other pe
 - The server takes the user from the session, never from the request.
 - What is pushed to everybody carries posted results only. The viewer's part comes from their own request, sent as `private, no-store`, and the browser drops it on sign-out.
 - Logs, alerts and AI prompts never contain these prices or results.
-- **Prices of open callouts come only from the viewer's own brokers**: the one shown on the Dashboard first, then another of theirs with a price under 2 minutes old. An older price is shown with its time and left out of the total. The shared prices in `broker/quotes.ts` are never used for this.
+- **Prices of open callouts come only from the viewer's own brokers**: the one shown on the Dashboard first, then any other they have connected with a price under 2 minutes old. An older price is shown with its time and left out of the total. The shared prices in `broker/quotes.ts` are never used for this.
 
 ## Profit and loss
 
@@ -375,7 +375,8 @@ For each purchase that a sale touched: **(sale price − purchase price) × cont
 | The Caller's price | What happens |
 | --- | --- |
 | Stated | The buy goes out with the Caller's price as its limit, as always. The trade says "Not checked: your broker gave no price." On an account that asks first, it says so before the click |
-| None either | No order, also with buying at the live price on. The code is `no_quote`, or `no_stated_price` where the account skips callouts with no price. One that is already waiting can't be approved until there is a live price |
+| None either, and the account skips callouts with no price | No order, code `no_stated_price` |
+| None either, buying at the live price is on | An account that trades at once sends no order, code `no_quote`. An account that asks first still asks, and Approve stays off until there is a live price |
 
 ### How each case counts
 
@@ -1068,7 +1069,8 @@ Every alert is listed once it has been judged, and falls in exactly one group.
 | A buy that [one of our exits cancelled](#exits-while-a-buy-is-still-open), with nothing or only a part filled | Did not trade, or Trades with a part filled | cancelled, or the order's state | What filled, then why: "Cancelled because your max loss sold this contract.", "Cancelled because you pressed Close.", "Cancelled because your stop sold.", "Cancelled because Avery sold." Max Loss can cancel a buy from another Caller; its text is the same |
 | `execution_failed` | Did not trade | failed | the reason |
 | Skipped: the callout gave no price and the account skips those (`no_stated_price`) | Did not trade | skipped | Badge "No price", then "Riley gave no price." |
-| Skipped: no price, and no live price to buy at (`no_quote`) | Did not trade | skipped | Badge "No live price", then "Riley gave no price, and the broker has no live price." |
+| `pending_approval`, a buy with [no price from the Caller or the broker](#callouts-with-no-price) | Needs attention | needs approval | "Riley gave no price, and the broker has no live price yet. You can approve once it has one." |
+| Skipped: no price, and no live price to buy at (`no_quote`), on an account that trades at once | Did not trade | skipped | Badge "No live price", then "Riley gave no price, and the broker has no live price." |
 | Skipped: a risky callout, and the account skips those (`risky_blocked`) | Did not trade | skipped | Badge "Risky", then "This call is labelled High Risk. You skip risky callouts." For a marked Caller: "You marked Riley as risky." |
 | Skipped: this broker has no entry amount (`entry_size_required`) | Did not trade | skipped | Badge "No entry amount", then "Alpaca Paper buys nothing until you set an entry amount." It wins over "Trading off", because it has to be fixed first |
 | Skipped: one contract costs more than the risky limit (`risky_over_limit`) | Did not trade | skipped | Badge "Risky", then "1 contract costs $300. Your risky limit is $253." |
@@ -1115,9 +1117,10 @@ The first seven rows win over the rest, and a buy that is or was not found wins 
 
 - **Skip** (default): nothing is bought, and the row says "No price". The badge links to the setting.
 - **Buy at the live price:** the trader reads the live price just before ordering and sends a limit order. The limit is never more than the slippage above that price, so it is rounded down to the broker's price step. If the price has moved further, the order can stay unfilled.
-- No live price means no order: "No live price". The same goes for a limit that would round down to below the live price, as in PR #18; the row then says "No price step fits within your 5% slippage."
+- No live price means no order on an account that trades at once: "No live price". The same goes for a limit that would round down to below the live price, as in PR #18; the row then says "No price step fits within your 5% slippage."
 - The size is worked out at that limit, so it stays within the user's percentages.
-- **Approving one later reads the live price again** and resets the limit. The number of contracts can go down, never up. If there is no live price then, nothing is sent and the trade keeps waiting, with the reason beside the buttons. It uses the settings of that moment: if buying without a price has been turned off since, approving ends the trade as "No price".
+- **An account that asks first still asks when there is no live price.** The trade waits under Needs attention without a size or a limit, because both need the price. Approve stays off, and Reject works. While the trade is on screen, the page asks for the price again every 15 s. Once there is one, it shows the size and limit, and Approve turns on.
+- **Approving one later reads the live price again** and resets the limit. The number of contracts can go down from what the screen showed, never up. If there is no live price then, nothing is sent and the trade keeps waiting, with the reason beside the buttons. It uses the settings of that moment: if buying without a price has been turned off since, approving ends the trade as "No price".
 - The drawer shows how the limit came about: "No price from Riley. Live price $1.00, limit $1.05."
 - A callout that has a price, and every exit, is unaffected.
 
@@ -1130,7 +1133,7 @@ Names, as in PR #34:
 | `buyUnpricedCallouts` | On or off, off by default. Off skips the callout |
 | `slippagePct` | 0 to 10, 5 by default |
 | `no_stated_price` | Skipped, because `buyUnpricedCallouts` is off |
-| `no_quote` | `buyUnpricedCallouts` is on, but there is no usable live price, or no price step within the slippage |
+| `no_quote` | `buyUnpricedCallouts` is on, but there is no usable live price on an account that trades at once, or no price step within the slippage |
 
 ### Late exits
 
@@ -1627,7 +1630,7 @@ Needed for the decisions above:
 10. **Two texts in Settings.** Exits says a Caller's full close still closes the rest, which change 4 makes false. Max loss says a stop rests at the broker, which is already false.
 11. **Exits have to be read from messages.** The mapper on PR #21 tells a trim, an exit, an update and an ordinary message apart. What is missing is matching the first three to one of the Caller's open trades, as under [Exits from messages](#exits-from-messages). Today's parser reads "close or trim" as a plain sell.
 12. **Entry size from the user's settings only.** Today a share or contract count in the message replaces the user's percentage, and a dollar amount lowers it. Neither may count for an entry. This is about buying; how much [a Caller's trim](#how-much-a-trim-sells) sells is a separate rule. [PR #35](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/35) does this.
-13. **Callouts with no price.** Today they go out as market orders. They need the [setting](#callouts-with-no-price) and the slippage limit. The mapper on PR #21 passes them on.
+13. **Callouts with no price.** Today they go out as market orders. They need the [setting](#callouts-with-no-price) and the slippage limit. The code on `relaydesk` skips one without a live price also on an account that asks first; it has to wait there instead. The mapper on PR #21 passes them on.
 14. **Rules per broker**, and [Copy settings](#copy-settings): see [What must change for this](#what-must-change-for-this). Exit rules are then looked up in this order: the purchase's own, the Caller's, the broker's.
 15. **"Both" and the [close settings](#close-settings)**: the user's own exits are judged together, once per purchase, plus the highest price and a market calendar. **Max Loss keeps a check of its own**, as today, so that a failure in the others can't stop it.
 16. **[Risky callouts](#risky-callouts)** in place of the lotto settings, sized by their whole cost. Today a trade whose budget is under one contract still buys one; a risky one must not.
@@ -1648,7 +1651,7 @@ Needed for the decisions above:
 31. **Callouts and their steps are saved** for [Caller results](#caller-results), in the same transaction as the verdict, unclear exits included. They must never delay or decide a trade. The mapper also has to return the prices it skips today: the price of each sale, the average of everything sold, the entry on a "sold all" card, and a new average. A price it can't read leaves that field empty and never changes the verdict.
 32. **Closing prices are read per user**, every evening and once after a broker is connected. Prices of open callouts are read with the viewer's own login only.
 33. **The saved capture fills in the past**, into the callout tables only, never into the trader's queue: an old exit there could sell something a user holds. It goes straight into the private database, never into this repository.
-34. **Prices come from the account's own broker only**, by [Whose prices are used](#whose-prices-are-used). Today the check of a new entry asks the first connected login that answers, whoever it belongs to, and uses that answer for everyone. Own targets would do the same on a broker that doesn't price options. A buy that could not be checked keeps a mark, `isUnchecked` in its `order_payload` (our proposal), or the row can't say so after a reload. A contract that Max Loss has no price for is saved in `missing_prices`. All of this changes together with connecting your own Alpaca or Robinhood.
+34. **Prices come from the account's own broker only**, by [Whose prices are used](#whose-prices-are-used). Today the check of a new entry asks the first connected login that answers, whoever it belongs to, and uses that answer for everyone. Own targets would do the same on a broker that doesn't price options. A buy that could not be checked keeps a mark, `isUnchecked` in its `order_payload`, or the row can't say so after a reload. A contract that Max Loss has no price for is saved in `missing_prices`. All of this changes together with connecting your own Alpaca or Robinhood.
 
 ## Rules per broker
 
@@ -1903,6 +1906,7 @@ PR #29 works on today's routes. These replace them. The new version has one clie
 | POST | `/api/positions/sell` | `SellRequest`: Close and Trim |
 | GET | `/api/settings/copy?from=&to=` | `SettingsComparison` |
 | POST | `/api/settings/copy` | `SettingsCopyRequest`; 409 `settings_changed` when either version moved |
+| GET | `/api/trades/:id/live-limit` | For a waiting buy with no stated price: `{ quantity, limitPrice }` from the account's own broker, or null while there is no live price |
 | POST | `/api/trades/:id/use-current-exits` | Clears `exit_rules` on one purchase |
 | GET | `/api/trades?cursor=` | One page of `TradeItem`. Replaces `/api/decisions` |
 | GET | `/api/profit?timeZone=` | `ProfitReport`: closed profit of every broker of the login. `timeZone` is a name such as `America/Los_Angeles`; 400 when it is not one |
@@ -2472,7 +2476,7 @@ A table check sees one row, so the five checks above cover the account's own set
 17. A Buy that arrives too late is `missed`. A late Sell waits for approval for every account that holds something from that Caller and copies their exits, including one set to immediate and one that unfollowed. It opens no notice and is never sold without a click.
 18. Approving a late sale after part of the position closed sells only what is left.
 19. By default a callout with no price places no order, and its row shows the badge "No price" and "no price" in the Caller's price column.
-20. Set to buy at the live price, with 5% slippage and a live price of $1.00, the limit is never above $1.05. With no live price, no order is placed.
+20. Set to buy at the live price, with 5% slippage and a live price of $1.00, the limit is never above $1.05. With no live price, no order is placed. An account that asks first gets the question instead, with Approve off.
 21. A callout that says "100 contracts" buys the same number as one that says none, and "100" appears only in the original message.
 22. A waiting approval from an unfollowed Caller is in Needs attention under every scope.
 23. With 200 rows loaded, a new alert appears without any request and does not move the scroll position.
@@ -2581,7 +2585,7 @@ A table check sees one row, so the five checks above cover the account's own set
 126. A Caller posts "sold 10 of 10" twice, and "Close or trim" updates in between: one callout, one result, and the updates change nothing.
 127. Two users hold the same contract, and only one user's broker gives a price. The other's position says "no price", its open profit says "1 position not counted", and their Max Loss sells nothing. After 2 minutes in market hours that user, and nobody else, sees it under Needs attention, and gets no text message. No request goes out with the first user's login. The same holds for one user with two brokers: the second doesn't fill in for the first.
 128. A new entry is checked separately for each account, with its own broker. No text that one user sees holds a price read with another user's login.
-129. The broker gives no price and the Caller stated $2.45: the buy goes out with a limit of $2.45, and the trade says "Not checked: your broker gave no price.", also after a reload. With no price from the Caller either, nothing is sent and the code is `no_quote`, with buying at the live price on. One that was already waiting can't be approved until there is a live price.
+129. The broker gives no price and the Caller stated $2.45: the buy goes out with a limit of $2.45, and the trade says "Not checked: your broker gave no price.", also after a reload. With no price from the Caller either, and buying at the live price on, an account that trades at once sends nothing and the code is `no_quote`. An account that asks first has it waiting with Approve off, and the server refuses an approval too. Once there is a live price, the size and limit show and Approve works.
 130. Two Callers' positions in one contract without a price make one item, with a Close for each. It goes when a price is back or both are closed. While the broker needs a new login, only the sign-in item shows and counts.
 
 ## Testing Decisions
@@ -2652,7 +2656,7 @@ The owner did not decide these. Each can be changed without redoing other work.
 | Does an exit that closes a purchase cancel what it is still waiting to buy? | Yes, first, the Close button included. Otherwise the user could buy more just after getting out |
 | Which buys does Max Loss cancel? | Every open one our trader placed in that contract, from any Caller. Never one the user placed at the broker |
 | Whose prices do open profit, exits and the check of a new entry use? | Only the account's own broker's, never another user's or the user's other broker's |
-| Is an entry bought when that broker gives no price? | Yes, with the Caller's price as the limit, and marked "Not checked". Without a price from either, no |
+| Is an entry bought when that broker gives no price? | Yes, with the Caller's price as the limit, and marked "Not checked". Without a price from either, no; an account that asks first can approve it once there is a live price |
 | What does Max Loss do without a price? | It tells the user under Needs attention after 2 minutes in market hours, without a text message |
 | When do a Caller's average and P&L appear? | Once the viewer has a closing price for 90% of the unsold callouts in the period |
 | Which Callers does the P&L from callouts list? | All of them, the followed ones first |
