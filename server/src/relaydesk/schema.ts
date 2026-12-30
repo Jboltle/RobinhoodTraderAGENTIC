@@ -10,12 +10,19 @@ import type { GapReason } from './types.js';
 const isoTimestamp = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
 
 /** Whole people: every signal of theirs leads to one row. */
-export const callers = pgTable('callers', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  nameKey: text('name_key').unique(),
-  displayName: text('display_name').notNull(),
-  lastSeenAt: isoTimestamp('last_seen_at').notNull(),
-});
+function callerRoster(table: 'callers' | 'relaydesk_callers') {
+  return pgTable(table, {
+    id: uuid('id').primaryKey().defaultRandom(),
+    nameKey: text('name_key').unique(),
+    displayName: text('display_name').notNull(),
+    lastSeenAt: isoTimestamp('last_seen_at').notNull(),
+  });
+}
+
+export const callers = callerRoster('callers');
+/** Same people, after `callers` was kept for the trader's Discord roster. */
+export const relaydeskCallers = callerRoster('relaydesk_callers');
+export type CallerRosterTable = typeof callers;
 
 /** Which Caller each RelayDesk signal belongs to. Correct a wrong grouping here. */
 export const callerSignals = pgTable('caller_signals', {

@@ -387,11 +387,12 @@ const USD = new Intl.NumberFormat(undefined, {
 })
 
 function PortfolioSummaryBar() {
-  // Polled: totals aren't on the SSE stream, and a minute is fresh enough.
+  // Polled: totals aren't on the SSE stream. A minute is fresh enough while
+  // the read is succeeding. A failed read is tried again in about 10 seconds.
   const portfolio = useQuery<PortfolioSummary>({
     queryKey: ['portfolio'],
     queryFn: fetchPortfolio,
-    refetchInterval: 60_000,
+    refetchInterval: (query) => (query.state.status === 'error' ? 10_000 : 60_000),
     retry: false,
   })
   const data = portfolio.data

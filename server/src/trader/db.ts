@@ -38,6 +38,16 @@
 import { DrizzleQueryError, and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
+
+import {
+  CALLER_ROSTER_PROBE_SQL,
+  callerFromProfile,
+  profileListSql,
+  profileSource as chooseProfileSource,
+  type CallerRosterProbeRow,
+  type ProfileListRow,
+  type ProfileSource,
+} from '../relaydesk/callerRoster.js';
 import { config } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
 import { connectPostgres } from '../shared/postgres.js';
@@ -489,6 +499,11 @@ export function databaseErrorReason(err: unknown): string {
   return reason instanceof Error ? reason.message : 'the query failed';
 }
 
+/** For a query that carries credentials: its error reaches logs, trades and the browser. */
+function refuseWithoutValues(err: unknown): never {
+  throw new Error(databaseErrorReason(err));
+}
+
 /** Apply the additive schema changes in db/startupSchema.ts, on a short-lived connection. */
 export async function ensureTraderSchema(): Promise<void> {
   const client = connectPostgres({ max: 1 });
@@ -516,6 +531,9 @@ export function createTraderDb(): TraderDb {
 // =============================================================================
 
 class DrizzleTraderDb implements TraderDb {
+  /** Discord roster, or the RelayDesk profiles table. Resolved once per process. */
+  private profileTable: ProfileSource | undefined;
+
   constructor(
     private readonly db: PostgresJsDatabase,
     private readonly client: postgres.Sql
@@ -798,7 +816,8 @@ class DrizzleTraderDb implements TraderDb {
         needsReconnect: false,
       })
       .where(eq(accounts.id, accountId))
-      .returning({ id: accounts.id });
+      .returning({ id: accounts.id })
+      .catch(refuseWithoutValues);
     // A refreshed token that reaches no row is lost, and Robinhood has already
     // retired the one before it: fail loudly instead.
     if (saved.length === 0) throw new Error(`no account ${accountId} to store broker credentials on`);
@@ -840,7 +859,8 @@ class DrizzleTraderDb implements TraderDb {
         needsReconnect: false,
       })
       .where(eq(accounts.id, accountId))
-      .returning({ id: accounts.id });
+      .returning({ id: accounts.id })
+      .catch(refuseWithoutValues);
     if (saved.length === 0) throw new Error(`no account ${accountId} to store Alpaca credentials on`);
   }
 
@@ -1048,6 +1068,11 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async listCallers(): Promise<Caller[]> {
+    const source = await this.profileSource();
+    if (source !== 'discord') {
+      const rows = await this.client.unsafe<ProfileListRow[]>(profileListSql(source));
+      return rows.map(callerFromProfile);
+    }
     const rows = await this.db.select().from(callers).orderBy(asc(callers.displayName));
     return rows.map((row) => ({
       authorId: row.authorId,
@@ -1055,6 +1080,13 @@ class DrizzleTraderDb implements TraderDb {
       avatarUrl: row.avatarUrl,
       lastSeenAt: row.lastSeenAt.toISOString(),
     }));
+  }
+
+  private async profileSource(): Promise<ProfileSource> {
+    if (this.profileTable) return this.profileTable;
+    const rows = await this.client.unsafe<CallerRosterProbeRow[]>(CALLER_ROSTER_PROBE_SQL);
+    this.profileTable = chooseProfileSource(rows[0]);
+    return this.profileTable;
   }
 
   async saveRecap(recap: StoredRecap): Promise<void> {

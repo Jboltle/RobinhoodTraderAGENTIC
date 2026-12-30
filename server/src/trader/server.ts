@@ -10,7 +10,7 @@
  */
 import fastifyCors from '@fastify/cors';
 import fastifyEtag from '@fastify/etag';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 
 import { createLogger } from '../shared/logger.js';
@@ -34,7 +34,14 @@ import {
   viewOf,
   type BookPeriod,
 } from './book/ladder.js';
-import type { ApprovalOutcome, AuthUser, StoredCallout, TraderDb, UnusableAccount } from './db.js';
+import {
+  databaseErrorReason,
+  type ApprovalOutcome,
+  type AuthUser,
+  type StoredCallout,
+  type TraderDb,
+  type UnusableAccount,
+} from './db.js';
 import type { TraderEvents } from './events.js';
 import { stillHeld, type OpenOptionLot } from './lots.js';
 import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
@@ -191,6 +198,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (request.method === 'GET' && request.url.startsWith('/api/') && !reply.getHeader('cache-control')) {
       reply.header('cache-control', 'private, no-cache');
     }
+  });
+
+  // Fastify would answer with the error's own message, and a failed query's repeats its values.
+  fastify.setErrorHandler((err: FastifyError, request, reply) => {
+    if (err.statusCode !== undefined && err.statusCode < 500) return reply.send(err);
+    log.error('request failed', { route: request.routeOptions.url, error: databaseErrorReason(err) });
+    return reply.status(500).send({ error: 'Something went wrong. Try again.' });
   });
 
   registerAuth(fastify, deps.db);
@@ -694,19 +708,59 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       'access-control-allow-origin': request.headers.origin ?? '*',
     });
 
-    reply.raw.on('error', (err) => log.warn('live stream write failed', { error: err.message }));
+    // A failed write used to be only a log line. The response then stayed open
+    // with no decisions snapshot, and the page said live updates were down
+    // even though a new stream would work. Closing it is what lets the client
+    // reconnect. One log, then the response ends.
+    let finished = false;
+    const timers: ReturnType<typeof setInterval>[] = [];
+    let busyRetry: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe = (): void => undefined;
+    let unsubscribeBook = (): void => undefined;
+    const stop = (): void => {
+      if (finished) return;
+      finished = true;
+      for (const timer of timers) clearInterval(timer);
+      clearTimeout(busyRetry);
+      unsubscribe();
+      unsubscribeBook();
+      try {
+        reply.raw.end();
+      } catch {
+        // The socket is already gone.
+      }
+    };
+    const failWrite = (err: unknown): void => {
+      if (finished) return;
+      const message = err instanceof Error ? err.message : 'write failed';
+      log.warn('live stream write failed', { error: message });
+      stop();
+    };
+    reply.raw.on('error', failWrite);
+
+    const writeFrame = (frame: string): void => {
+      if (finished) return;
+      try {
+        reply.raw.write(frame);
+      } catch (err) {
+        failWrite(err);
+      }
+    };
 
     const send = (event: string, data: unknown): void => {
-      reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      writeFrame(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
     const pushDecisions = (): void => {
       void deps.db
         .listDecisionsToShow(accountId, DEFAULT_DECISIONS_LIMIT)
         .then((decisions) => send('decisions', decisions))
-        .catch((err: unknown) =>
-          log.warn('could not push decisions frame', { error: (err as Error).message })
-        );
+        .catch((err: unknown) => {
+          // No snapshot is coming on this response. End it so the client opens
+          // another one instead of waiting on a stream that will never say so.
+          log.warn('could not push decisions frame', { error: (err as Error).message });
+          stop();
+        });
     };
 
     // Egress: quotes barely move between 10s ticks (and not at all overnight),
@@ -716,7 +770,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const frame = JSON.stringify(data);
       if (frame === lastPerformanceFrame) return;
       lastPerformanceFrame = frame;
-      reply.raw.write(`event: performance\ndata: ${frame}\n\n`);
+      writeFrame(`event: performance\ndata: ${frame}\n\n`);
     };
 
     // Egress: the connection row, the trade history and the open lots only
@@ -735,7 +789,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return cached === null ? live?.session.isConnected() === true : live?.broker !== cached;
     };
 
-    let busyRetry: ReturnType<typeof setTimeout> | undefined;
     let retriedBusy = false;
     const pushPerformance = async (): Promise<void> => {
       try {
@@ -774,7 +827,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         // trying after that, and a good read clears the notice.
         const message = err instanceof BrokerBusyError ? err.message : (err as Error).message;
         sendPerformance({ positions: null, error: message });
-        if (err instanceof BrokerBusyError && !retriedBusy) {
+        if (err instanceof BrokerBusyError && !retriedBusy && !finished) {
           retriedBusy = true;
           busyRetry = setTimeout(() => {
             busyRetry = undefined;
@@ -786,7 +839,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
     pushDecisions();
     void pushPerformance();
-    const unsubscribe = deps.events.subscribe(accountId, {
+    unsubscribe = deps.events.subscribe(accountId, {
       onDecision: () => {
         pushDecisions();
         connection = undefined;
@@ -797,22 +850,19 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     });
     // The book is shared and the client chooses its own period, so the frame
     // is a change notice (the client refetches GET /api/book), not a snapshot.
-    const unsubscribeBook = deps.events.subscribeBook((event) => send('book', event));
+    unsubscribeBook = deps.events.subscribeBook((event) => send('book', event));
 
     // ponytail: per-connection timers — N clients means N× Robinhood quote
     // traffic. Fine at invite-only scale; upgrade path is one shared broadcast
     // loop per account gated on client count. Zero clients = zero timers either way.
-    const performanceTimer = setInterval(() => void pushPerformance(), SSE_PERFORMANCE_INTERVAL_MS);
-    const heartbeatTimer = setInterval(
-      () => reply.raw.write(': heartbeat\n\n'),
-      SSE_HEARTBEAT_INTERVAL_MS
-    );
+    timers.push(setInterval(() => void pushPerformance(), SSE_PERFORMANCE_INTERVAL_MS));
+    timers.push(setInterval(() => writeFrame(': heartbeat\n\n'), SSE_HEARTBEAT_INTERVAL_MS));
     // A row removed out of process (auth:reset) leaves the registry alone, so
     // an id-only existence check, which never fetches the token blob, backs
     // the in-memory signal up at a slower cadence.
     // ponytail: lists every connected account to test one; fine at
     // invite-only scale. Upgrade path: a per-account existence query.
-    const connectionTimer = setInterval(() => {
+    timers.push(setInterval(() => {
       if (!connection) return;
       void deps.db
         .listConnectedAccounts()
@@ -822,29 +872,22 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         .catch((err: unknown) =>
           log.warn('could not check broker connection', { error: (err as Error).message })
         );
-    }, CONNECTION_CHECK_INTERVAL_MS);
+    }, CONNECTION_CHECK_INTERVAL_MS));
 
     // The auth hook ran once, when the stream opened. Ending it sends the
     // dashboard back through the hook, which answers 401.
     const token = bearerToken(request) ?? '';
-    const sessionTimer = setInterval(() => {
+    timers.push(setInterval(() => {
       void deps.db
         .verifyAccessToken(token)
         .then((session) => {
-          if (!session) reply.raw.end();
+          if (!session) stop();
         })
         .catch((err: unknown) => log.warn('could not check a stream session', { error: (err as Error).message }));
-    }, SSE_SESSION_CHECK_INTERVAL_MS);
+    }, SSE_SESSION_CHECK_INTERVAL_MS));
 
     request.raw.on('close', () => {
-      clearTimeout(busyRetry);
-      clearInterval(sessionTimer);
-      clearInterval(performanceTimer);
-      clearInterval(heartbeatTimer);
-      clearInterval(connectionTimer);
-      unsubscribe();
-      unsubscribeBook();
-      reply.raw.end();
+      stop();
     });
   });
 
