@@ -1,0 +1,18 @@
+{
+  "id": "source:production:source-message:placeholder",
+  "kind": "source_observation",
+  "eventType": "source_message",
+  "occurredAt": "2026-01-05T15:45:00.000Z",
+  "signalId": "placeholder-signal-1",
+  "signalName": "Placeholder Caller",
+  "sourceId": "placeholder-source-1",
+  "symbol": null,
+  "contract": null,
+  "alertId": null,
+  "state": "source_message",
+  "reasonCode": "no_entry_recognized",
+  "reasonCategory": "parser",
+  "suggestedAction": null,
+  "messagePreview": "placeholder message text",
+  "messagePreviewTruncated": false
+}

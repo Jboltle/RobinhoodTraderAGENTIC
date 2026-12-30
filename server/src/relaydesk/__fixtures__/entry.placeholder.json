@@ -1,0 +1,20 @@
+{
+  "id": "signal:placeholder-entry",
+  "kind": "signal",
+  "eventType": "entry",
+  "occurredAt": "2026-01-05T15:30:00.000Z",
+  "signalId": "placeholder-signal-1",
+  "signalName": "Placeholder Caller",
+  "sourceId": null,
+  "symbol": "XYZ",
+  "contract": "XYZ 2027-03-19 100 CALL",
+  "direction": "call",
+  "alertPrice": "1.25",
+  "alertPriceSource": "stated_entry",
+  "alertPriceHigh": null,
+  "alertPriceMissingReason": null,
+  "alertId": "strat-placeholder-1",
+  "state": "no_bots_connected",
+  "reasonCode": null,
+  "reasonCategory": null
+}
