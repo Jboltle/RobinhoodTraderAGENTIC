@@ -23,6 +23,8 @@
  *   RUN_LIVE_TRADE_TEST=1 npm test -- src/trader/__tests__/liveExecution.test.ts
  */
 
+import { randomUUID } from 'node:crypto';
+
 import { describe, expect, it } from 'vitest';
 
 import { createLogger } from '../../shared/logger.js';
@@ -81,6 +83,7 @@ describe('live Robinhood execution (opt-in)', () => {
         orderType: 'limit',
         quantity: LIVE_ORDER.quantity,
         limitPrice: LIVE_ORDER.limitPrice,
+        clientOrderId: randomUUID(),
       });
 
       log.warn('real order submitted — review/cancel in Robinhood', {

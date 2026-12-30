@@ -226,7 +226,8 @@ describe('sweepMaxLoss', () => {
         quantity: 2,
         side: 'sell',
         type: 'market',
-      })
+      }),
+      expect.any(Function)
     );
     expect(placedOrders(broker, 'equity')).toHaveLength(0);
     const rows = await db.listDecisions(USER, 10);
@@ -381,7 +382,8 @@ describe('sweepMaxLoss', () => {
         quantity: 4,
         side: 'sell',
         type: 'market',
-      })
+      }),
+      expect.any(Function)
     );
   });
 
@@ -403,7 +405,8 @@ describe('sweepMaxLoss', () => {
         side: 'sell',
         type: 'market',
         quantity: 10,
-      })
+      }),
+      expect.any(Function)
     );
   });
 
@@ -726,7 +729,8 @@ describe('sweepMaxLoss entry history', () => {
         quantity: 2,
         side: 'sell',
         type: 'market',
-      })
+      }),
+      expect.any(Function)
     );
   });
 
@@ -790,7 +794,8 @@ describe('sweepMaxLoss entry history', () => {
         instrument: expect.objectContaining({ kind: 'option', symbol: 'NVDA', strike: 180 }),
         quantity: 2,
         side: 'sell',
-      })
+      }),
+      expect.any(Function)
     );
   });
 

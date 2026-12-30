@@ -10,6 +10,8 @@ import type {
   BrokerPosition,
   BuyQuote,
   Instrument,
+  OptionInstrument,
+  OrderLookup,
   OrderRequest,
   PlacedOrder,
 } from '../broker/types.js';
@@ -79,14 +81,22 @@ export class RobinhoodBroker implements Broker {
     return history === null ? null : history.orders.map(optionOrder);
   }
 
-  /** ponytail: option orders only, and only where Robinhood's rows carry our id; the MCP lists no stock orders. */
-  async findOrder(clientOrderId: string): Promise<PlacedOrder | null> {
+  /**
+   * Robinhood lists no stock orders, and whether its option rows carry our id
+   * is unconfirmed. An order of the same contract without one may be ours, so
+   * only a list without any such row says that ours is not there.
+   */
+  async findOrder(clientOrderId: string, instrument: Instrument): Promise<OrderLookup> {
+    if (instrument.kind !== 'option') return { kind: 'cannot_tell' };
     const history = await this.tools.getOptionOrders();
-    const order = history?.orders.find((candidate) => candidate.clientOrderId === clientOrderId);
-    return order ? { orderId: order.orderId, status: order.state } : null;
+    if (history === null) return { kind: 'cannot_tell' };
+    const ours = history.orders.find((order) => order.clientOrderId === clientOrderId);
+    if (ours?.orderId) return { kind: 'found', order: { orderId: ours.orderId, status: ours.state } };
+    const mayBeOurs = history.orders.some((order) => !order.clientOrderId && isForContract(order, instrument));
+    return { kind: ours || mayBeOurs || history.hasUnreadableRows ? 'cannot_tell' : 'not_found' };
   }
 
-  async placeOrder(order: OrderRequest): Promise<PlacedOrder> {
+  async placeOrder(order: OrderRequest, beforeSend?: () => void): Promise<PlacedOrder> {
     const { instrument } = order;
     if (instrument.kind === 'equity') {
       if (order.type === 'stop') {
@@ -99,8 +109,8 @@ export class RobinhoodBroker implements Broker {
         quantity: order.quantity,
         ...(order.limitPrice !== undefined ? { limitPrice: order.limitPrice } : {}),
         ...(order.timeInForce !== undefined ? { timeInForce: order.timeInForce } : {}),
-        ...(order.clientOrderId !== undefined ? { clientOrderId: order.clientOrderId } : {}),
-      });
+        clientOrderId: order.clientOrderId,
+      }, beforeSend);
       return { orderId: placed.orderId, status: placed.status };
     }
     const option = optionOnly(instrument);
@@ -115,8 +125,8 @@ export class RobinhoodBroker implements Broker {
       ...(order.limitPrice !== undefined ? { limitPremium: order.limitPrice } : {}),
       ...(order.stopPrice !== undefined ? { stopPrice: order.stopPrice } : {}),
       ...(order.timeInForce !== undefined ? { timeInForce: order.timeInForce } : {}),
-      ...(order.clientOrderId !== undefined ? { clientOrderId: order.clientOrderId } : {}),
-    });
+      clientOrderId: order.clientOrderId,
+    }, beforeSend);
     return { orderId: placed.orderId, status: placed.status };
   }
 
@@ -125,6 +135,15 @@ export class RobinhoodBroker implements Broker {
   async cancelOrder(orderId: string): Promise<void> {
     await this.tools.cancelOptionOrder(orderId);
   }
+}
+
+/** The symbol is left out: SPX contracts are listed as SPX or SPXW. */
+function isForContract(order: OptionOrder, contract: OptionInstrument): boolean {
+  return (
+    order.optionType === contract.optionType &&
+    order.strike === contract.strike &&
+    order.expiration === contract.expiration
+  );
 }
 
 function equityPosition(position: Position): BrokerPosition {

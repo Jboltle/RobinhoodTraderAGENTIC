@@ -8,6 +8,8 @@
  * is what lets the approve endpoint submit a trade that was sized hours ago
  * without re-deriving it.
  */
+import { randomUUID } from 'node:crypto';
+
 import { createLogger } from '../../shared/logger.js';
 import {
   optionLabel,
@@ -362,7 +364,7 @@ async function sizeOptionExit(
 export async function submitOrder(
   order: SubmittedOrder,
   broker: Broker,
-  clientOrderId?: string
+  clientOrderId: string = randomUUID()
 ): Promise<PlacedOrder> {
   if (order.side === 'buy' && (order.orderType !== 'limit' || order.limitPrice === null)) {
     throw new Error(`refusing to buy ${order.symbol} with no limit price: a buy never goes out at market`);
@@ -373,7 +375,7 @@ export async function submitOrder(
     quantity: order.quantity,
     type: order.orderType,
     ...(order.limitPrice !== null ? { limitPrice: order.limitPrice } : {}),
-    ...(clientOrderId !== undefined ? { clientOrderId } : {}),
+    clientOrderId,
   });
 }
 

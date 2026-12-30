@@ -26,6 +26,7 @@ import type {
   BuyQuote,
   Instrument,
   OptionInstrument,
+  OrderLookup,
   OrderRequest,
   PlacedOrder,
   TimeInForce,
@@ -240,22 +241,24 @@ export class AlpacaBroker implements Broker {
     }
   }
 
-  async findOrder(clientOrderId: string): Promise<PlacedOrder | null> {
+  async findOrder(clientOrderId: string): Promise<OrderLookup> {
     const params = new URLSearchParams({ client_order_id: clientOrderId });
     try {
       const row = await (await this.client()).tradingGet<AlpacaOrder>('/v2/orders:by_client_order_id', params);
-      return row.id ? { orderId: row.id, status: portStatus(row.status) } : null;
+      return row.id
+        ? { kind: 'found', order: { orderId: row.id, status: portStatus(row.status) } }
+        : { kind: 'cannot_tell' };
     } catch (err) {
-      if (err instanceof AlpacaHttpError && err.status === NOT_FOUND_HTTP) return null;
+      if (err instanceof AlpacaHttpError && err.status === NOT_FOUND_HTTP) return { kind: 'not_found' };
       throw brokerFailure('the order lookup', err);
     }
   }
 
-  async placeOrder(order: OrderRequest): Promise<PlacedOrder> {
+  async placeOrder(order: OrderRequest, beforeSend: () => void = () => undefined): Promise<PlacedOrder> {
     assertPlaceable(order);
     return order.instrument.kind === 'option'
-      ? this.placeOptionOrder(order, order.instrument)
-      : this.placeEquityOrder(order, order.instrument.symbol);
+      ? this.placeOptionOrder(order, order.instrument, beforeSend)
+      : this.placeEquityOrder(order, order.instrument.symbol, beforeSend);
   }
 
   async cancelOrder(orderId: string): Promise<void> {
@@ -266,21 +269,25 @@ export class AlpacaBroker implements Broker {
     }
   }
 
-  private async placeEquityOrder(order: OrderRequest, symbol: string): Promise<PlacedOrder> {
+  private async placeEquityOrder(order: OrderRequest, symbol: string, beforeSend: () => void): Promise<PlacedOrder> {
     const body: Record<string, unknown> = {
       symbol: symbol.toUpperCase(),
       qty: String(order.quantity),
       side: order.side,
       type: order.type,
       time_in_force: TIME_IN_FORCE[order.timeInForce ?? DEFAULT_TIME_IN_FORCE],
-      ...(order.clientOrderId === undefined ? {} : { client_order_id: order.clientOrderId }),
+      client_order_id: order.clientOrderId,
     };
     if (order.type === 'limit') body.limit_price = String(order.limitPrice);
     if (order.type === 'stop') body.stop_price = String(order.stopPrice);
-    return this.send('equity order', body);
+    return this.send('equity order', body, beforeSend);
   }
 
-  private async placeOptionOrder(order: OrderRequest, contract: OptionInstrument): Promise<PlacedOrder> {
+  private async placeOptionOrder(
+    order: OrderRequest,
+    contract: OptionInstrument,
+    beforeSend: () => void
+  ): Promise<PlacedOrder> {
     const symbol = orderSymbol(contract);
     const body: Record<string, unknown> = {
       symbol,
@@ -288,16 +295,17 @@ export class AlpacaBroker implements Broker {
       side: order.side,
       type: order.type,
       time_in_force: TIME_IN_FORCE[order.timeInForce ?? DEFAULT_TIME_IN_FORCE],
-      ...(order.clientOrderId === undefined ? {} : { client_order_id: order.clientOrderId }),
+      client_order_id: order.clientOrderId,
     };
     if (order.type === 'limit') {
       body.limit_price = String(roundPremiumToTick(order.limitPrice ?? 0, order.side, null));
     }
-    return this.send('option order', body);
+    return this.send('option order', body, beforeSend);
   }
 
-  private async send(what: string, body: Record<string, unknown>): Promise<PlacedOrder> {
+  private async send(what: string, body: Record<string, unknown>, beforeSend: () => void): Promise<PlacedOrder> {
     const client = await this.client();
+    beforeSend();
     let placed: AlpacaOrder;
     try {
       placed = await client.tradingPost<AlpacaOrder>('/v2/orders', body);

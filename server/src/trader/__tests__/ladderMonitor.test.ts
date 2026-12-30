@@ -150,7 +150,7 @@ describe('ladder — one sell per level', () => {
     expect(await sweep(deps)).toBe(0);
     expect(await sweep(deps)).toBe(0);
 
-    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ side: 'sell', quantity: 1 }));
+    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ side: 'sell', quantity: 1 }), expect.any(Function));
     expect(await ladderRows(db)).toHaveLength(1);
   });
 
@@ -193,10 +193,10 @@ describe('ladder — one level per lot per sweep', () => {
     seedLot(db, 'lot-a', '2026-06-11T13:00:00.000Z', 4);
 
     expect(await sweep(deps)).toBe(1);
-    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ quantity: 1, limitPrice: 1.25 }));
+    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ quantity: 1, limitPrice: 1.25 }), expect.any(Function));
 
     expect(await sweep(deps)).toBe(1);
-    expect(place).toHaveBeenLastCalledWith(expect.objectContaining({ quantity: 3, limitPrice: 2 }));
+    expect(place).toHaveBeenLastCalledWith(expect.objectContaining({ quantity: 3, limitPrice: 2 }), expect.any(Function));
     expect(place).toHaveBeenCalledTimes(2);
   });
 });
@@ -268,7 +268,7 @@ describe('ladder — a level whose sells keep dying', () => {
     markPrice = 2.5;
     await sweep(deps);
 
-    expect(place).toHaveBeenLastCalledWith(expect.objectContaining({ quantity: 3, limitPrice: 2 }));
+    expect(place).toHaveBeenLastCalledWith(expect.objectContaining({ quantity: 3, limitPrice: 2 }), expect.any(Function));
     expect(place).toHaveBeenCalledTimes(MAX_LADDER_PLACEMENTS_PER_DAY + 1);
   });
 
@@ -337,7 +337,7 @@ describe('ladder — only contracts the account holds', () => {
 
     expect(await sweep(deps)).toBe(1);
 
-    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ quantity: 1 }));
+    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ quantity: 1 }), expect.any(Function));
     expect((await ladderRows(db))[0]?.order).toMatchObject({
       quantity: 1,
       lots: [{ lotId: 'lot-a', quantity: 1, gainPct: 25 }],
@@ -351,7 +351,7 @@ describe('ladder — only contracts the account holds', () => {
 
     expect(await sweep(deps)).toBe(1);
 
-    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ quantity: 3 }));
+    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ quantity: 3 }), expect.any(Function));
     expect((await ladderRows(db))[0]?.order?.lots).toEqual([{ lotId: 'lot-new', quantity: 3, gainPct: 25 }]);
   });
 
@@ -401,7 +401,8 @@ describe('ladder — over a stop the broker refuses to cancel', () => {
     expect(await sweep(deps)).toBe(1);
 
     expect(place).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ side: 'sell', quantity: 2, type: 'limit', limitPrice: 1.25 })
+      expect.objectContaining({ side: 'sell', quantity: 2, type: 'limit', limitPrice: 1.25 }),
+      expect.any(Function)
     );
     expect(cancel).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
@@ -455,7 +456,8 @@ describe('ladder — over a stop the broker refuses to cancel', () => {
     expect(await sweep(deps)).toBe(1);
 
     expect(place).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ side: 'sell', quantity: 2, type: 'limit', limitPrice: 1.25 })
+      expect.objectContaining({ side: 'sell', quantity: 2, type: 'limit', limitPrice: 1.25 }),
+      expect.any(Function)
     );
     expect(await ladderRows(db)).toHaveLength(1);
     expect((await db.listDecisions(USER, 10)).find((row) => row.messageId === 'lot-a')?.order?.stopOrderId).toBeNull();
@@ -503,7 +505,7 @@ describe('ladder monitor — overlapping ticks', () => {
     await settle();
 
     expect(mark).toHaveBeenCalledOnce();
-    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ quantity: 1 }));
+    expect(place).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ quantity: 1 }), expect.any(Function));
 
     // The guard clears with the sweep: the next tick runs.
     vi.advanceTimersByTime(LADDER_INTERVAL_MS);
@@ -528,7 +530,7 @@ describe('ladder — what a placement asks of the broker and records', () => {
 
     expect(await sweep(deps)).toBe(1);
 
-    expect(place.mock.calls).toEqual([
+    expect(place.mock.calls.map(([order]) => [order])).toEqual([
       [{ instrument: QQQ_CALL, side: 'sell', quantity: 2, type: 'limit', limitPrice: 1.5, clientOrderId: expect.any(String) }],
     ]);
     expect(cancel).not.toHaveBeenCalled();

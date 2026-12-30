@@ -90,7 +90,7 @@ export function makeFakeBroker(options: FakeBrokerOptions = {}): FakeBroker {
       orderId: order.instrument.kind === 'equity' ? 'eq-001' : 'opt-001',
       status: 'queued',
     })),
-    findOrder: vi.fn<Broker['findOrder']>(async () => null),
+    findOrder: vi.fn<Broker['findOrder']>(async () => ({ kind: 'not_found' })),
     cancelOrder: vi.fn<Broker['cancelOrder']>(async () => undefined),
   };
   return { ...fake, ...(options.overrides as Partial<FakeBroker>) };
@@ -115,7 +115,7 @@ export const optionPosition = (
 });
 
 /** The orders placed for stock or for contracts, in order, without the id each one gets for itself. */
-export const placedOrders = (broker: FakeBroker, kind: Instrument['kind']): OrderRequest[] =>
+export const placedOrders = (broker: FakeBroker, kind: Instrument['kind']): Omit<OrderRequest, 'clientOrderId'>[] =>
   broker.placeOrder.mock.calls
     .map(([{ clientOrderId: _, ...order }]) => order)
     .filter((order) => order.instrument.kind === kind);

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { TradeSettingsSchema, type Decision, type SubmittedOrder } from '../../../shared/types.js';
 import { createFakeDb, type FakeDb } from '../../__tests__/fakeDb.js';
-import { SymbolNotFoundError } from '../../broker/errors.js';
+import { OrderNotSentError, OrderUnconfirmedError, SymbolNotFoundError } from '../../broker/errors.js';
 import { roundPremiumToTick } from '../../broker/instrument.js';
 import type { Instrument, OrderRequest } from '../../broker/types.js';
 import { brokerStops } from '../../brokerStops.js';
@@ -29,6 +29,7 @@ const ACCOUNT = 'ACC-0001';
 const OPTION_ID = 'opt-uuid-1';
 /** ref_id is a fresh UUID per order; replaced so two runs can be compared. */
 const REF_ID = '<ref_id>';
+const OURS = '11111111-2222-4333-8444-555555555555';
 
 const SPY_CALL: Instrument = {
   kind: 'option',
@@ -108,6 +109,8 @@ interface Connection {
   readonly tools: RobinhoodTools;
   /** Every MCP tool call made, in order. */
   readonly wire: WireCall[];
+  /** The tools called with the promise never to repeat the call. */
+  readonly calledOnce: string[];
 }
 
 function connect(
@@ -115,6 +118,7 @@ function connect(
   advertised: readonly string[] = Object.values(TOOL_NAMES)
 ): Connection {
   const wire: WireCall[] = [];
+  const calledOnce: string[] = [];
   const responses = { ...RESPONSES, ...overrides };
   const mcp = {
     ensureReady: async () => undefined,
@@ -122,13 +126,18 @@ function connect(
     getToolNames: () => advertised,
     getToolInputSchema: () => undefined,
     getTokenStatus: async () => ({ state: 'valid', hasRefreshToken: true }),
-    callTool: async (name: string, args: Record<string, unknown>): Promise<CallToolResult> => {
+    callTool: async (
+      name: string,
+      args: Record<string, unknown>,
+      options?: { readonly once?: boolean }
+    ): Promise<CallToolResult> => {
+      if (options?.once) calledOnce.push(name);
       if ('ref_id' in args) expect(args.ref_id).toMatch(/^[0-9a-f-]{36}$/);
       wire.push({ name, args: 'ref_id' in args ? { ...args, ref_id: REF_ID } : args });
       return { content: [{ type: 'text', text: JSON.stringify(responses[name]) }] };
     },
   };
-  return { tools: new RobinhoodTools(mcp as unknown as RobinhoodMcpClient), wire };
+  return { tools: new RobinhoodTools(mcp as unknown as RobinhoodMcpClient), wire, calledOnce };
 }
 
 /** The MCP calls one RobinhoodTools call made before the port existed. */
@@ -322,12 +331,102 @@ describe('RobinhoodBroker reads', () => {
   });
 });
 
+describe('RobinhoodBroker findOrder', () => {
+  const row = (overrides: Record<string, unknown> = {}) => ({
+    id: 'ord-1',
+    ref_id: 'someone-elses',
+    chain_symbol: 'SPY',
+    option_type: 'call',
+    strike_price: '772.0000',
+    expiration_date: '2026-10-21',
+    side: 'buy',
+    state: 'queued',
+    ...overrides,
+  });
+  const find = (rows: readonly unknown[], instrument = SPY_CALL) =>
+    new RobinhoodBroker(connect({ [TOOL_NAMES.optionOrders]: { results: rows } }).tools).findOrder(OURS, instrument);
+
+  it('finds the order that carries our id', async () => {
+    expect(await find([row({ id: 'ord-2' }), row({ ref_id: OURS })])).toEqual({
+      kind: 'found',
+      order: { orderId: 'ord-1', status: 'queued' },
+    });
+  });
+
+  it.each([
+    ['no order at all', []],
+    ['orders of the contract with other ids', [row()]],
+    ['an order of another contract without an id', [row({ ref_id: undefined, strike_price: '700.0000' })]],
+  ])('knows ours is not there from %s', async (_name, rows) => {
+    expect(await find(rows)).toEqual({ kind: 'not_found' });
+  });
+
+  it.each([
+    ['an order of the contract without an id', [row({ ref_id: undefined })]],
+    ['the same contract listed as SPXW without an id', [row({ ref_id: undefined, chain_symbol: 'SPXW' })]],
+    ['a row it cannot read', [{ id: 'ord-3' }]],
+    ['our order without an order id', [row({ ref_id: OURS, id: undefined })]],
+  ])('cannot tell from %s', async (_name, rows) => {
+    expect(await find(rows)).toEqual({ kind: 'cannot_tell' });
+  });
+
+  it('cannot tell for stock, which Robinhood does not list, and asks nothing', async () => {
+    const { tools, wire } = connect();
+    expect(await new RobinhoodBroker(tools).findOrder(OURS, AAPL)).toEqual({ kind: 'cannot_tell' });
+    expect(wire).toEqual([]);
+  });
+
+  it('cannot tell when the server offers no order history', async () => {
+    const { tools } = connect({}, Object.values(TOOL_NAMES).filter((name) => name !== TOOL_NAMES.optionOrders));
+    expect(await new RobinhoodBroker(tools).findOrder(OURS, SPY_CALL)).toEqual({ kind: 'cannot_tell' });
+  });
+});
+
+describe('RobinhoodBroker sends an order once', () => {
+  const orders: readonly OrderRequest[] = [
+    { instrument: AAPL, side: 'buy', quantity: 1, type: 'market', clientOrderId: OURS },
+    { instrument: SPY_CALL, side: 'buy', quantity: 1, type: 'limit', limitPrice: 1, clientOrderId: OURS },
+  ];
+
+  it.each(orders)('$instrument.kind: says so right before the one call that places it, which is never repeated', async (order) => {
+    const { tools, wire, calledOnce } = connect();
+    let callsBefore = -1;
+
+    await new RobinhoodBroker(tools).placeOrder(order, () => {
+      callsBefore = wire.length;
+    });
+
+    expect(callsBefore).toBe(wire.length - 1);
+    expect(wire.at(-1)!.name).toMatch(/^place_/);
+    expect(calledOnce).toEqual([wire.at(-1)!.name]);
+  });
+
+  it.each(orders)('$instrument.kind: sends nothing once the order was given up', async (order) => {
+    const { tools, wire } = connect();
+    const givenUp = () => {
+      throw new OrderNotSentError('given up');
+    };
+
+    await expect(new RobinhoodBroker(tools).placeOrder(order, givenUp)).rejects.toThrow('given up');
+    expect(wire.some(({ name }) => name.startsWith('place_'))).toBe(false);
+  });
+
+  it.each(orders)('$instrument.kind: an answer without an order id is unknown, not placed', async (order) => {
+    const { tools } = connect({
+      [TOOL_NAMES.placeOrder]: { client_order_id: OURS },
+      [TOOL_NAMES.placeOptionsOrder]: { client_order_id: OURS },
+    });
+    await expect(new RobinhoodBroker(tools).placeOrder(order)).rejects.toBeInstanceOf(OrderUnconfirmedError);
+  });
+});
+
 describe('RobinhoodBroker writes', () => {
   const optionOrder = (overrides: Partial<OrderRequest>): OrderRequest => ({
     instrument: SPY_CALL,
     side: 'buy',
     quantity: 3,
     type: 'limit',
+    clientOrderId: OURS,
     ...overrides,
   });
   const contract = { symbol: 'SPY', optionType: 'call' as const, strike: 772, expiration: '2026-10-21' };
@@ -362,7 +461,7 @@ describe('RobinhoodBroker writes', () => {
     ]);
     expect(wire).toStrictEqual(
       await legacyWire((t) =>
-        t.placeOptionsOrder({ ...contract, contracts: 3, side: 'buy', orderType: 'limit', limitPremium: 0.195 })
+        t.placeOptionsOrder({ clientOrderId: OURS, ...contract, contracts: 3, side: 'buy', orderType: 'limit', limitPremium: 0.195 })
       )
     );
   });
@@ -394,7 +493,7 @@ describe('RobinhoodBroker writes', () => {
     expect(wire).toStrictEqual(
       await legacyWire(
         (t) =>
-          t.placeOptionsOrder({ ...contract, contracts: 2, side: 'sell', orderType: 'limit', limitPremium: 3.38 }),
+          t.placeOptionsOrder({ clientOrderId: OURS, ...contract, contracts: 2, side: 'sell', orderType: 'limit', limitPremium: 3.38 }),
         nickelAboveThree
       )
     );
@@ -417,7 +516,7 @@ describe('RobinhoodBroker writes', () => {
       },
     });
     expect(wire).toStrictEqual(
-      await legacyWire((t) => t.placeOptionsOrder({ ...contract, contracts: 2, side: 'sell', orderType: 'market' }))
+      await legacyWire((t) => t.placeOptionsOrder({ clientOrderId: OURS, ...contract, contracts: 2, side: 'sell', orderType: 'market' }))
     );
   });
 
@@ -429,7 +528,7 @@ describe('RobinhoodBroker writes', () => {
     expect(wire.at(-1)!.args).not.toHaveProperty('price');
     expect(wire).toStrictEqual(
       await legacyWire((t) =>
-        t.placeOptionsOrder({ ...contract, contracts: 3, side: 'buy', orderType: 'market', limitPremium: 0.97 })
+        t.placeOptionsOrder({ clientOrderId: OURS, ...contract, contracts: 3, side: 'buy', orderType: 'market', limitPremium: 0.97 })
       )
     );
   });
@@ -456,6 +555,7 @@ describe('RobinhoodBroker writes', () => {
     expect(wire).toStrictEqual(
       await legacyWire((t) =>
         t.placeOptionsOrder({
+          clientOrderId: OURS,
           ...contract,
           contracts: 2,
           side: 'sell',
@@ -471,6 +571,7 @@ describe('RobinhoodBroker writes', () => {
     const { tools, wire } = connect();
 
     const placed = await new RobinhoodBroker(tools).placeOrder({
+      clientOrderId: OURS,
       instrument: AAPL,
       side: 'buy',
       quantity: 4,
@@ -494,7 +595,7 @@ describe('RobinhoodBroker writes', () => {
       },
     ]);
     expect(wire).toStrictEqual(
-      await legacyWire((t) => t.placeOrder({ symbol: 'AAPL', side: 'buy', orderType: 'market', quantity: 4 }))
+      await legacyWire((t) => t.placeOrder({ clientOrderId: OURS, symbol: 'AAPL', side: 'buy', orderType: 'market', quantity: 4 }))
     );
   });
 
@@ -502,6 +603,7 @@ describe('RobinhoodBroker writes', () => {
     const { tools, wire } = connect();
 
     await new RobinhoodBroker(tools).placeOrder({
+      clientOrderId: OURS,
       instrument: AAPL,
       side: 'sell',
       quantity: 5,
@@ -524,7 +626,7 @@ describe('RobinhoodBroker writes', () => {
     });
     expect(wire).toStrictEqual(
       await legacyWire((t) =>
-        t.placeOrder({ symbol: 'AAPL', side: 'sell', orderType: 'limit', quantity: 5, limitPrice: 160.5 })
+        t.placeOrder({ clientOrderId: OURS, symbol: 'AAPL', side: 'sell', orderType: 'limit', quantity: 5, limitPrice: 160.5 })
       )
     );
   });
@@ -534,6 +636,7 @@ describe('RobinhoodBroker writes', () => {
 
     await expect(
       new RobinhoodBroker(tools).placeOrder({
+        clientOrderId: OURS,
         instrument: AAPL,
         side: 'sell',
         quantity: 5,
@@ -616,6 +719,7 @@ describe("the trader's write paths over RobinhoodBroker", () => {
     expect(wire).toStrictEqual(
       await legacyWire((t) =>
         t.placeOptionsOrder({
+          clientOrderId: OURS,
           symbol: 'SPY',
           ...CONTRACT,
           contracts: 3,
@@ -641,6 +745,7 @@ describe("the trader's write paths over RobinhoodBroker", () => {
     expect(wire).toStrictEqual(
       await legacyWire((t) =>
         t.placeOptionsOrder({
+          clientOrderId: OURS,
           symbol: 'SPY',
           ...CONTRACT,
           contracts: 2,
@@ -662,7 +767,7 @@ describe("the trader's write paths over RobinhoodBroker", () => {
     expect(wire.at(-1)!.name).toBe('place_equity_order');
     expect(wire).toStrictEqual(
       await legacyWire((t) =>
-        t.placeOrder({ symbol: 'AAPL', side: 'buy', orderType: 'limit', quantity: 4, limitPrice: 150.25 })
+        t.placeOrder({ clientOrderId: OURS, symbol: 'AAPL', side: 'buy', orderType: 'limit', quantity: 4, limitPrice: 150.25 })
       )
     );
   });
@@ -697,6 +802,7 @@ describe("the trader's write paths over RobinhoodBroker", () => {
       await legacyWire(async (t) => {
         await t.getOptionPositions();
         await t.placeOptionsOrder({
+          clientOrderId: OURS,
           symbol: 'SPY',
           ...CONTRACT,
           contracts: LOT_CONTRACTS,

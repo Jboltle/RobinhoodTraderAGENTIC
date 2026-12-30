@@ -98,13 +98,20 @@ export interface OrderRequest {
    * order sent again under the same id cannot be placed twice, and it can be
    * found by this id when its answer is lost (findOrder).
    */
-  readonly clientOrderId?: string;
+  readonly clientOrderId: string;
 }
 
 export interface PlacedOrder {
   readonly orderId: string | null;
   readonly status: string | null;
 }
+
+export type OrderLookup =
+  | { readonly kind: 'found'; readonly order: PlacedOrder }
+  /** The broker's list is complete and the order is not on it. It can still arrive late. */
+  | { readonly kind: 'not_found' }
+  /** This broker cannot answer: it lists no such orders, or not with our id. */
+  | { readonly kind: 'cannot_tell' };
 
 /**
  * The project's own broker interface. The pipeline and the monitors call only
@@ -138,13 +145,16 @@ export interface Broker {
    * since a broker that cannot narrows nothing.
    */
   getOrders(orderId?: string): Promise<readonly BrokerOrder[] | null>;
-  /** The order sent under our own id. Null when the broker shows none, which does not prove it never arrived. */
-  findOrder(clientOrderId: string): Promise<PlacedOrder | null>;
+  /** The order for `instrument` sent under our own id. */
+  findOrder(clientOrderId: string, instrument: Instrument): Promise<OrderLookup>;
   /**
    * Sends the order once. Rejects with OrderUnconfirmedError when it may have
    * arrived all the same; any other error means the broker did not take it.
+   * The adapter calls `beforeSend` right before the one request that sends the
+   * order, with nothing awaited in between. It throws when the order was given
+   * up while the adapter was still preparing it.
    */
-  placeOrder(order: OrderRequest): Promise<PlacedOrder>;
+  placeOrder(order: OrderRequest, beforeSend?: () => void): Promise<PlacedOrder>;
   cancelOrder(orderId: string): Promise<void>;
 }
 

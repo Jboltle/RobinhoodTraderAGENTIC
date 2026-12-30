@@ -92,6 +92,8 @@ export interface OptionOrder extends OptionContract {
 
 export interface OptionOrdersResult {
   readonly orders: readonly OptionOrder[];
+  /** Some row could not be read as a single-leg option order, so `orders` may lack one. */
+  readonly hasUnreadableRows: boolean;
   readonly raw: unknown;
 }
 
@@ -123,8 +125,8 @@ export interface PlaceOrderArgs {
   readonly quantity: number;
   readonly limitPrice?: number;
   readonly timeInForce?: TimeInForce;
-  /** Sent as ref_id; a new one when absent. */
-  readonly clientOrderId?: string;
+  /** Sent as ref_id. */
+  readonly clientOrderId: string;
 }
 
 /** Broker acknowledgement of a placed order — equity and options alike. */
@@ -144,8 +146,8 @@ export interface PlaceOptionsOrderArgs extends OptionContract {
   /** Trigger for a stop_market sell. Required when orderType is stop_market. */
   readonly stopPrice?: number;
   readonly timeInForce?: TimeInForce;
-  /** Sent as ref_id; a new one when absent. */
-  readonly clientOrderId?: string;
+  /** Sent as ref_id. */
+  readonly clientOrderId: string;
 }
 
 // ---- OAuth persistence -------------------------------------------------------
