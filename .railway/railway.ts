@@ -69,12 +69,21 @@ export default defineRailway((ctx) => {
       // Only production can place a real-money order: elsewhere only a paper account
       // trades (server/src/trader/broker/paperAccount.ts). Production's kill switch
       // stays a value held in Railway so it can be flipped there without a file change.
-      TRADE_EXECUTION_MODE: isProd ? preserve() : "paper_only",
+      // callout-trader allows Robinhood OAuth (approval parks orders); staging stays paper_only.
+      TRADE_EXECUTION_MODE: isProd ? preserve() : isCalloutTrader ? "approval" : "paper_only",
       // No Discord token outside production: a Listener cannot run there.
       ...(isProd ? { DISCORD_USER_TOKEN: preserve() } : {}),
       // callout-trader gets no broker, Discord or parser keys, so none can be the live ones.
       ...(isCalloutTrader
-        ? { PORT: CALLOUT_TRADER_PORT, DECISION_ENGINE: "parser" }
+        ? {
+            PORT: CALLOUT_TRADER_PORT,
+            DECISION_ENGINE: "parser",
+            // Shared Alpaca paper keys; without them Connect Alpaca stays off.
+            ALPACA_API_KEY: preserve(),
+            ALPACA_API_SECRET: preserve(),
+            ALPACA_PAPER: preserve(),
+            ALPACA_OWNER_EMAIL: preserve(),
+          }
         : {
             // Shared Alpaca paper keys (deployment-level). Under paper_only only the
             // paper account trades; production can still use the same keys for testing.

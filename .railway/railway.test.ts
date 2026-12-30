@@ -47,3 +47,13 @@ test("Staging trades on paper only", async () => {
   const trader = resources.flat().find((resource) => resource.name === "RobinhoodTradingServer");
   assert.deepEqual((trader as { variables?: Record<string, unknown> }).variables?.TRADE_EXECUTION_MODE, PAPER_ONLY);
 });
+
+const APPROVAL = { type: "literal", value: "approval" };
+
+test("callout-trader allows Robinhood connect and Alpaca paper", async () => {
+  const { resources = [] } = await evaluate("callout-trader", "plan");
+  const trader = resources.flat().find((resource) => resource.name === "RobinhoodTradingServer");
+  const variables = (trader as { variables?: Record<string, unknown> }).variables ?? {};
+  assert.deepEqual(variables.TRADE_EXECUTION_MODE, APPROVAL);
+  assert.equal(variables.ALPACA_API_KEY?.type, "preserve");
+});
