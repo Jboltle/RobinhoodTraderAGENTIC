@@ -48,25 +48,28 @@ One parse serves everyone, which is the cost saving that matters as accounts are
 The dashboard's Connect dialog offers **Robinhood** or **Alpaca paper**. Alpaca paper is reached directly through Alpaca's Trading API ([`server/src/trader/alpaca/`](server/src/trader/alpaca/)), opened by the same registry and behind the same write guard as Robinhood.
 
 - **Keys.** Set `ALPACA_API_KEY` and `ALPACA_API_SECRET`; while either is absent the option is off. Only a paper key is ever connected: `ALPACA_PAPER=false` turns the option off. When `ALPACA_OWNER_EMAIL` is set, only that sign-in (case ignored) is offered it.
-- **Route.** `POST /api/alpaca/paper` reads the Alpaca account and adds (or reconnects) one `accounts` row for it, copying the viewed account's settings. It must name the viewed account (`x-viewed-account`) like every other change, and places no order.
+- **Route.** `POST /api/alpaca/paper` reads the Alpaca account and adds (or reconnects) one `accounts` row for it. A new account copies no settings: trading is off, it asks before each trade, has no entry amount and follows nobody. It must name the viewed account (`x-viewed-account`) like every other change, and places no order.
 - **Connected.** An Alpaca account stores no credentials: it is connected while it is not disconnected and does not need reconnecting. A Robinhood account is connected while it has stored credentials.
 - **Legacy SnapTrade rows.** SnapTrade was removed. A row it left behind is kept for its trade history, listed as unusable, never connected and never traded.
 
-### Schema (`supabase/migrations/`)
+### Schema (`sql/greenfield/`)
+
+On `relaydesk`, sign-in, accounts and trades run on the tables in [`sql/greenfield/`](sql/greenfield/README.md). A database made from `supabase/migrations/` no longer works with this trader: `/health` answers 503 and the log says why. Those files stay for the version on `main`.
 
 | Table | Scope | Holds |
 | --- | --- | --- |
-| `messages` | shared | The raw Discord archive (Listener-written) + the trader's verdict: `disposition`, `parse`, `processed_at`. The poller's work queue, the idempotency ledger, and the feed source, all in one table. |
 | `users` | per-user | One row per person: `id`, `email`, and `selected_account_id`, the account the dashboard and Settings show. |
-| `accounts` | per-account | One row per brokerage account, owned by a user: how it is reached (`adapter`, `institution`, `adapter_data`), its trade settings as typed columns (authoritative; no env or file layer behind them), and its broker tokens in `credentials`, AES-256-GCM encrypted under `RH_TOKENS_VAULT_KEY`, so the database only ever holds ciphertext. Every user has one direct Robinhood account from the start. |
-| `trades` | per-account | One decision row per callout per account. Denormalized so it reads standalone. |
+| `accounts` | per-account | One row per brokerage account, owned by a user: how it is reached (`adapter`, `institution`, `adapter_data`), its trade settings as typed columns (authoritative; no env or file layer behind them), and its broker tokens in `credentials`, AES-256-GCM encrypted under `RH_TOKENS_VAULT_KEY`, so the database only ever holds ciphertext. |
+| `callers` | shared | Everyone who can be followed, by a uuid. Following holds these ids, not Discord ones. |
+| `trades` | per-account | One decision row per callout per account, and one per Max Loss sale. Denormalized so it reads standalone. |
 | `user_passwords` | per-user | One salted password hash per user; no row, no sign-in. Replacing it deletes the user's `sessions`. |
 | `allowed_emails` | shared | Who may be given an account. |
-| `user_emails` | view | `user_id` + `email` from `auth.users`. The join for identifying a User. |
+
+The Discord queue and feed still read `messages`, `recaps`, `recap_insights` and `tracked_callouts`, which `sql/greenfield/` does not have. On `callout-trader` they were added by hand. The RelayDesk tables replace them in later changes. Until then, a trader on the plain tables signs people in and saves settings, and its feed says it cannot be read.
 
 Daily trade counts and per-ticker cooldowns are **derived** from `trades` with two count queries rather than stored, so a restart no longer resets the daily cap.
 
-Deletes are soft (`deleted_at`): a retracted alert is itself a signal, so the archive shows that it existed and was withdrawn. Edits update the row; on recap channels they also reset the processing marks so corrected P/L numbers re-ingest, while callout-channel edits never re-trigger trades.
+In `messages`, deletes are soft (`deleted_at`): a retracted alert is itself a signal, so the archive shows that it existed and was withdrawn. Edits update the row; on recap channels they also reset the processing marks so corrected P/L numbers re-ingest, while callout-channel edits never re-trigger trades.
 
 ## Setup
 
@@ -87,15 +90,14 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 That's the whole Python setup — `uv run` provisions CPython and syncs the Listener's locked dependencies automatically on first start.
 
-### 2. Start local Supabase
+### 2. Make a local database
 
-From the **repo root**. The CLI is not installed globally on purpose — `npx` fetches it:
+Any PostgreSQL 15 or later. From the **repo root**:
 
 ```bash
-npx supabase start
+createdb trader_dev
+for f in sql/greenfield/*.sql; do psql trader_dev -X -1 -v ON_ERROR_STOP=1 -f "$f" || break; done
 ```
-
-First run pulls the Docker images and applies everything in `supabase/migrations/`, which takes a few minutes. Locally the stack is only a Postgres for the trader; its auth service is unused. Ports are shifted off the CLI defaults in `supabase/config.toml` so this stack can run beside another local Supabase: API `54331`, DB `54332`, Studio `54333`.
 
 ### 3. Configure
 
@@ -113,7 +115,7 @@ Fill in:
 | `DISCORD_ALLOWED_AUTHOR_IDS` | authors captured in callout channels (empty = everyone) |
 | `LLM_MODEL` | Model id. Backend is inferred (`qwen3:8b` → Ollama, `gpt-4o` → OpenAI, `claude-*` → Anthropic). Optional `openai/` / `anthropic/` / `ollama/` prefix. Startup fails if unset. |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` | only for the matching cloud provider |
-| `SUPABASE_DB_URL` | Postgres connection string; both the trader and the Listener write over it. Local stack: `postgresql://postgres:postgres@127.0.0.1:54332/postgres`. Railway: `${{Postgres.DATABASE_URL}}` |
+| `SUPABASE_DB_URL` | Postgres connection string; both the trader and the Listener write over it. Local: `postgresql://127.0.0.1:5432/trader_dev`, with your Postgres user. Railway: `${{Postgres.DATABASE_URL}}` |
 | `RH_TOKENS_VAULT_KEY` | any long random string (e.g. from a password manager, or `openssl rand -hex 32`). Encrypts Robinhood tokens at rest; losing it means everyone reconnects. |
 
 The trader refuses to boot without `SUPABASE_DB_URL` and `RH_TOKENS_VAULT_KEY`; the Listener refuses without the user token and `SUPABASE_DB_URL`.
@@ -128,13 +130,13 @@ cp client/.env.example client/.env
 
 ### 4. Invite yourself
 
-An email can be given a password once it has an account or is on the `allowed_emails` invite list, and the list starts empty. Add yourself — locally in Studio's SQL editor at http://127.0.0.1:54333, in production with `psql` against the Railway Postgres service:
+An email can be given a password once it has an account or is on the `allowed_emails` invite list, and the list starts empty. Add yourself — locally with `psql trader_dev`, in production with `psql` against the Railway Postgres service:
 
 ```sql
 insert into public.allowed_emails (email) values ('you@example.com');
 ```
 
-The email must be lowercase (there is a check constraint). To have the invite survive a `npx supabase db reset`, put the same statement in `supabase/seed.sql`; `[db.seed]` in `config.toml` is already enabled and pointed at that path.
+The email must be lowercase (there is a check constraint).
 
 Then set the password. The command asks for it twice without showing it, and signs that user out everywhere; run it again to reset one.
 
@@ -147,14 +149,14 @@ railway ssh --service RobinhoodTradingServer --environment production -- node di
 
 ## Run
 
-Local Supabase needs to be up first (`npx supabase start`). Then the backend, from `server/`:
+The database needs to be up first. Then the trader, from `server/`:
 
 ```bash
 cd server
-npm run dev
+npm run trader
 ```
 
-`dev` starts the trader first, waits for `GET /health`, then starts the Listener (`uv run python -m listener` — first run installs its locked deps automatically). Both processes read the same root `.env`. The Listener only captures messages whose channel is in `DISCORD_ALLOWED_CHANNEL_IDS` / `DISCORD_RECAP_CHANNEL_IDS`; `DISCORD_ALLOWED_AUTHOR_IDS` remains an optional author allowlist on the callout channels.
+`npm run dev` starts the Listener as well, which needs the `messages` table. It starts the trader first, waits for `GET /health`, then starts the Listener (`uv run python -m listener` — first run installs its locked deps automatically). Both processes read the same root `.env`. The Listener only captures messages whose channel is in `DISCORD_ALLOWED_CHANNEL_IDS` / `DISCORD_RECAP_CHANNEL_IDS`; `DISCORD_ALLOWED_AUTHOR_IDS` remains an optional author allowlist on the callout channels.
 
 And the dashboard, from `client/`:
 
@@ -169,16 +171,9 @@ On restart the trader reconnects every account that already had stored tokens, s
 
 `GET /health` is public and returns `{ ok }` — it is a liveness signal, not an auth report. Per-user Robinhood state is at `GET /api/broker/status`.
 
-You can still run components separately when debugging:
-
-```bash
-npm run trader
-npm run listener
-```
-
 ### RelayDesk ingest worker (not deployed)
 
-`server/src/relaydesk/` copies RelayDesk activity into `ingest_events` and does nothing else. It writes to the greenfield schema, not this repo's database, so `npm run dev` does not start it.
+`server/src/relaydesk/` copies RelayDesk activity into `ingest_events` and does nothing else. `npm run dev` does not start it, and nothing trades on `ingest_events` yet.
 
 ```bash
 npm run relaydesk:dry-run    # logs what it would store; needs no database
@@ -480,26 +475,30 @@ cd server && SUPABASE_DB_URL=postgresql://postgres@127.0.0.1:54342/staging TRADE
 
 ## Risk controls
 
-Per user, not per environment. Each user owns one row in `settings`, edited from the dashboard's Settings page (whom it follows can also be changed on the Callers page, so a settings save that leaves the followed list out keeps it); the defaults below live in `TradeSettingsSchema` ([`server/src/shared/types.ts`](server/src/shared/types.ts)) and are the only source. There is no env or file layer behind them.
+Per account, not per environment. Each account has its own settings in its `accounts` row, edited from the dashboard's Settings page (whom it follows can also be changed on the Callers page, so a settings save that leaves the followed list out keeps it); the defaults below live in `TradeSettingsSchema` ([`server/src/shared/types.ts`](server/src/shared/types.ts)) and are the only source. There is no env or file layer behind them.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `equitySmallPct` / `equityMediumPct` / `equityFullPct` | 1.25 / 2.5 / 5 | What a stock callout deploys, as % of buying power, per size keyword |
-| `optionsSmallPct` / `optionsMediumPct` / `optionsFullPct` | 0.5 / 1 / 2 | Same, for options |
-| `optionsLottoPct` | 0.25 | What a lotto entry deploys once `allowLottoTrades` is on; the lotto label outranks any size word in the message |
+| `tradingEnabled` | `false` | Whether the account buys. A switch with its own route (`POST /api/settings/trading`), not part of a settings save. Off never stops a sale. Turning it on needs `entryPct`, `closeOrTrimPct` when a Caller's exits are copied, and a Max Loss on a live account |
+| `entryPct` | none | What one trade may use, as % of buying power, for stock and options alike. Until it is set, buys are skipped as `entry_size_required`. It cannot be emptied while trading is on |
 | `maxSingleContractPct` | 5 | Skip options trades where even 1 contract exceeds this % of buying power |
 | `maxTradesPerDay` | 10 | Total daily submitted trades across all tickers |
 | `cooldownSeconds` | 300 | Minimum gap between two trades on the same ticker |
 | `allowedTickers` / `blockedTickers` | `[]` / `[]` | Symbol allow/block lists; empty allowlist means allow everything |
 | `minConfidence` | 0.7 | Drop callouts the LLM rates below this confidence |
 | `regularHoursOnly` | `true` | Reject orders outside US/Eastern 09:30–16:00 weekdays |
-| `allowLottoTrades` | `false` | Take entries the Caller labels a lotto. Off skips them as `lotto_blocked`; exits of a lotto already held always go through |
+| `allowRiskyTrades` | `false` | Buy callouts marked risky, such as lottos. Off skips them as `risky_blocked`; exits always go through |
+| `riskyMaxPct` / `riskyMaxUsd` | none | The most one risky trade may cost, as % of the account's total value or in dollars. Allowing risky trades needs at least one; the lower counts. When not even one share or contract fits, the buy is skipped as `risky_over_limit` |
 | `buyUnpricedCallouts` | `false` | Buy callouts that state no price, at the live price. Off skips them as `no_stated_price`; exits always go through |
 | `slippagePct` | 5 | How far above the live price a buy with no stated price may go, from 0 to 10%. Priced buys never use it |
-| `followedCallerIds` | `[]` | Which Callers to copy. Empty means nobody, so a new account trades nothing until its owner picks some |
-| `executionMode` | `approval` | This user's own switch: `approval` sizes and parks each trade for a per-row Approve/Reject in the dashboard, `immediate` submits as soon as risk checks pass |
+| `exitMode` | `caller` | How positions are sold: `caller` copies each Caller's exits, `ladder` uses the account's own targets, `both` does whichever comes first. `ladder` and `both` need a Max Loss |
+| `closeOrTrimPct` | none | How much of what is left each copied trim sells, in % |
+| `followedCallerIds` | `[]` | Which Callers to copy, by `callers.id`. Empty means nobody, so a new account trades nothing until its owner picks some |
+| `executionMode` | `approval` | This account's own switch: `approval` sizes and parks each trade for a per-row Approve/Reject in the dashboard, `immediate` submits as soon as risk checks pass |
 
-**Sizing has one layer, not two.** Each percentage above is taken directly off buying power — a `medium size` stock callout deploys 2.5%, full stop, with nothing multiplied by anything else. A callout that names no size uses Medium for stock and Small for options. A share count, contract count or dollar amount the Caller states on an entry is ignored: only your settings and the size word decide. An exit never sells more than the account holds: it sells the same fraction of your position as the Caller sells of theirs, so 5 of their 10 contracts is half of yours, rounded down. `full` is the per-trade ceiling, and a Small or Medium set above it is trimmed to it. The one exception is an option whose single contract costs more than its size: one contract is still bought if `maxSingleContractPct` allows it.
+**Every buy uses the same amount.** `entryPct` is taken directly off buying power, for stock and options. A size word, share count, contract count or dollar amount the Caller states is ignored. The quantity is rounded down. The one exception is an option whose single contract costs more than the amount: one contract is still bought if `maxSingleContractPct` allows it. For a risky callout the risky limit comes on top and is never exceeded.
+
+**A copied trim sells `closeOrTrimPct` of what is left**, whatever share the Caller states: at least one, but never the last one. Only the Caller's full close sells that.
 
 **A buy with no stated price is skipped unless you turn it on, and is never a market order.** With `buyUnpricedCallouts` off, the default, it is recorded as `no_stated_price` and nothing is sent. With it on, the trader reads a live quote from the account's own broker and places a limit at most `slippagePct` above it, rounded down to a price the broker accepts for that contract ([`server/src/trader/pipeline/unpricedBuy.ts`](server/src/trader/pipeline/unpricedBuy.ts)). Size limits are checked at that limit price. A live quote is a current bid and ask, or the broker's mark when it reports neither: never a last trade, a previous close, a quote with no bid, or one more than 2 minutes old. Without one the buy is skipped as `no_quote`, and so is a buy where no accepted price fits between the live price and your slippage limit; the reason says which. A held one uses your settings as they are when you approve it: it is quoted again, its quantity can shrink to fit the trade's own budget and your size limits at the new price but never grows, the receipt says what changed from the trade you saw, and if you have since turned `buyUnpricedCallouts` off it is not bought. If the quote or your account cannot be read at that moment, nothing is sent and the trade stays pending, so you can approve it again. Exits are unaffected.
 
@@ -533,8 +532,8 @@ server/
 │       └── robinhood/ MCP client, OAuth, token crypto, tool wrappers
 supabase/
 ├── config.toml        local stack config (ports shifted off the CLI defaults)
-└── migrations/        the schema; portable to a hosted project with `db push`
-sql/greenfield/        starting schema for the RelayDesk-only repo; nothing here applies it
+└── migrations/        the schema of the version on `main`
+sql/greenfield/        the schema the trader runs on; applied by hand to an empty database
 client/                web dashboard (TanStack Start)
 ```
 
