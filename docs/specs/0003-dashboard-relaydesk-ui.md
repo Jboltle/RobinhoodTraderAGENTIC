@@ -77,7 +77,7 @@ Made by the owner on 2026-12-29, in our words.
 | A late exit always asks first. An exit that needs the user's answer is also sent as a text message | See [Late exits](#late-exits). The message comes later, with the SMS work. Here: where the user [enters a phone number](#settings-phone-number), which is optional |
 | A buy that seems never to have arrived is not sent again, and we keep looking for it. If it shows up, the user's exits and Max Loss apply, and if the Caller has already sold, the user is asked whether to sell | See [A buy that shows up late](#a-buy-that-shows-up-late) |
 | Users connect their own Robinhood, their own Alpaca, or both, and switch between them | See [Rules per broker](#rules-per-broker) |
-| Both brokers are connected in a popup with the broker's own page. Robinhood keeps today's steps, including copying the address back. Alpaca uses its own sign-in page, and nobody types in keys | Neither broker's page loads inside ours. "Open in a tab instead" is there for blocked popups. See [Connecting a broker](#connecting-a-broker) |
+| Both brokers are connected from the same popup, Connect a broker. For Robinhood it opens Robinhood's own page in a window and keeps today's steps, including copying the address back. For Alpaca paper the user enters their paper keys in it | Robinhood's page doesn't load inside ours. "Open in a tab instead" is there for blocked windows. See [Connecting a broker](#connecting-a-broker) |
 | Each connected broker has its own full set of rules | The same section |
 | A user can copy settings from one broker to another, after comparing them | Like syncing variables between two environments on Railway. See [Copy settings](#copy-settings) |
 
@@ -615,8 +615,8 @@ The existing `ConnectDialog`, opened from Settings, the banner or the account me
 |   Robinhood     LIVE                                       [Continue]   |
 |   Alpaca        PAPER                                      [Continue]   |
 |                                                                         |
-| You sign in on the broker's own page, in a small window. This app never |
-| sees your password.                                                     |
+| Robinhood: you sign in on its own page. We never see your password.      |
+| Alpaca: you enter the keys of your paper account.                       |
 +-------------------------------------------------------------------------+
 ```
 
@@ -637,22 +637,26 @@ Then, for Robinhood:
 +-------------------------------------------------------------------------+
 ```
 
-And for Alpaca, where nothing is copied:
+And for Alpaca paper:
 
 ```text
 +-------------------------------------------------------------------------+
 | CONNECT ALPACA PAPER                                                [x] |
 |                                                                         |
-| Sign in and approve in the Alpaca window. It closes by itself.          |
+| Create paper keys in your Alpaca paper dashboard, then enter them here. |
+| [Open Alpaca paper dashboard]                                           |
 |                                                                         |
-| Waiting for you in the Alpaca window.                                   |
-| [Open again]   Open in a tab instead                          [Cancel]  |
+|    API key ID  [                                            ]           |
+|    Secret key  [                                            ]           |
+|                                                                         |
+| They are stored encrypted, for your account only.                       |
+|                                               [Cancel]  [Connect paper] |
 +-------------------------------------------------------------------------+
 ```
 
 - After it, the panel says "Connected", the account's label, PAPER or LIVE, and "Trading is off." It then leads to the [entry amount](#settings-entry-amount) and offers "Copy settings".
 - Today's warning that Robinhood gives the app its one agent slot stays, before "Continue".
-- "Alpaca LIVE" is not listed until Alpaca has approved the app for other people.
+- "Alpaca LIVE" is not listed yet, and no screen takes live keys. It comes later, through [Alpaca's own sign-in page](#connecting-a-broker).
 
 ### Settings, entry amount
 
@@ -937,6 +941,20 @@ New. It is the first thing on the Dashboard while there is any, and the same blo
 - It names the reason, in words, and lists only the positions the message could be about.
 - The header of every page shows "1 exit to check" and links here. For the other broker, that is in the account menu.
 
+A [Close that could not finish](#a-close-that-could-not-finish) stands in the same block:
+
+```text
++-----------------------------------------------------------------------------+
+| EXITS TO CHECK  1                                            Robinhood LIVE |
+|                                                                             |
+| (o) Avery    NVDA $150 call 1/15      2 held      $2.90      +18%           |
+| You pressed Close, but these are still held. A buy you placed at Robinhood  |
+| yourself was in the way until the market closed. We stopped trying.         |
+|                                                                             |
+|                                                                  [Close 2]  |
++-----------------------------------------------------------------------------+
+```
+
 ### Dashboard, open position
 
 New. A row in Positions opens to its purchases, because two Callers can hold the same contract.
@@ -1010,8 +1028,8 @@ These replace the `ActivityCard` and `CallerAvatarRow` of the first draft.
 | `BrokerStatusStrip` | `components/BrokerStatusStrip.tsx` | new: which brokers are trading, in the header of every page |
 | `BrokersSection` | `components/settings/BrokersSection.tsx` | new: connect, disconnect, show, trading on or off |
 | `PhoneNumberSection` | `components/settings/PhoneNumberSection.tsx` | new, with the SMS work: enter, replace or remove the number |
-| `ConnectDialog` | `components/ConnectDialog.tsx` | existing. One panel for both brokers, with a popup in place of the new tab |
-| `BrokerCallback` | `components/BrokerCallback.tsx` | new: the page Alpaca returns to. It hands over the code and closes |
+| `ConnectDialog` | `components/ConnectDialog.tsx` | existing. One panel for both brokers. Robinhood's page opens in a window in place of the new tab, and the form for Alpaca paper keys is already there |
+| `BrokerCallback` | `components/BrokerCallback.tsx` | new, with live Alpaca: the page Alpaca returns to. It hands over the code and closes |
 | `SavedRulesDialog` | `components/settings/SavedRulesDialog.tsx` | new: the positions an exit change does not reach |
 | `ExitsToCheck` | `components/ExitsToCheck.tsx` | new: the flagged messages with their positions and buttons, on the Dashboard and in the drawer |
 | `ProfitPanel` | `components/ProfitPanel.tsx` | new: closed and open profit per broker, and the list of what is not counted |
@@ -1100,9 +1118,10 @@ The first seven rows win over the rest, and a buy that is or was not found wins 
 - When an entry gives no price, the "Caller $" column says "no price", never a dash or $0, whatever the account did with it. A dash means the message is not an entry: RelayDesk gives no price for an exit.
 - **Sizes shown are always this account's own.** A count such as "100 shares" appears only inside the original message. It is not in the table, the order box or the API.
 - **An order to check stays until the trader finds out what happened to it.** It can't be dismissed, because the order may exist and still holds its contracts. An exit that waits for that order is shown with it.
+- **A Max Loss sale that was not sent on purpose is not shown as failed.** It has the code `never_sent`, because the contracts were already being sold. If Max Loss is still due, the next check sends it under the same id, and it is still one line.
 - **Sending a sale again is the same sale**, under the same order id, as in PR #18. Its contracts stay taken while it waits. Reject says before the click: "This sends nothing, but the first order may still arrive. Until we know, only max loss can sell these contracts from here."
-- **Needs attention also lists what has no alert of its own**: a notice opened by a [gap](#exits-to-check), a sale by the user's own rules that needs checking, a sale that makes up for a Caller's Sell after [a late buy](#a-buy-that-shows-up-late), a closing sale that is blocked by the user's own buy at the broker, a contract that Max Loss has no price for, and a broker that needs a new login. Activity has no row for these.
-- **A blocked closing sale says what to do**, whichever exit it is: "Your max loss can't get out of NVDA $150 call 1/15 yet. A buy you placed at Robinhood yourself is in the way, and we never cancel those. Cancel it in the Robinhood app to free the sale." If a limit sale is waiting beside that buy, it adds: "Until then a sale at $2.50 or more is waiting." There is one item for each purchase, or for each contract with no recorded purchase, however often we try. It is there while the latest try has the code `blocked_by_user_buy`. The user and the operator are alerted once per purchase and trading day. My trades shows all tries as one line.
+- **Needs attention also lists what has no alert of its own**: a notice opened by a [gap](#exits-to-check), a sale by the user's own rules that needs checking, a sale that makes up for a Caller's Sell after [a late buy](#a-buy-that-shows-up-late), a closing sale that is blocked by the user's own buy at the broker, a [Close that could not finish](#a-close-that-could-not-finish) because of one, a contract that Max Loss has no price for, and a broker that needs a new login. Activity has no row for these.
+- **A blocked closing sale says what to do**, whichever exit it is: "Your max loss can't get out of NVDA $150 call 1/15 yet. A buy you placed at Robinhood yourself is in the way, and we never cancel those. Cancel it in the Robinhood app to free the sale." If a limit sale is waiting beside that buy, it adds: "Until then a sale at $2.50 or more is waiting." There is one item for each purchase, or for each contract with no recorded purchase, however often we try. It is there while the latest try has the code `blocked_by_user_buy`. That ends when the buy has ended and the market sale for the rest is saved, when nothing is left to sell, when a refused exit is no longer due, or when the market closes. The user and the operator are alerted once per purchase and trading day. My trades shows all tries as one line.
 - **A Max Loss without a price is listed too**, after 2 minutes without one in market hours: "Robinhood has given no price for NVDA $150 call 1/15 since 10:02, so your max loss can't watch it." There is one item per contract, with Close beside each position in it: "Avery, 2 held" and "Jordan, 1 held". Close sells at the market price and needs no price from us. The item goes when a price is back, nothing is held any more, or Max Loss no longer watches the contract. No text message is sent.
 - **If the broker needs a new login, the list shows that instead**, as one item: "Robinhood needs you to sign in again. Trading is stopped." with Reconnect. The items for missing prices stay hidden until the login works.
 - A call that two followed Callers post has a row for each, and each is bought.
@@ -1148,7 +1167,7 @@ An exit is late when it is more than two minutes old. **It always asks first** (
 - With the broker disconnected the sale still waits, and says "Reconnect your broker first."
 - It waits until the user acts or the position closes. When the position closes first, the row moves to Did not trade: "You no longer hold this."
 - **What a Sell on time has not sold after two minutes becomes a waiting sale too**, whatever the reason, such as a refusal or no buyer. There is one for each purchase. Contracts in a sale without an answer stay taken until that is settled.
-- **Stock at Robinhood whose fill we can't read gets no waiting sale**, because the database refuses a sale from an unknown fill. A notice under [Exits to check](#exits-to-check) asks the user to use Close: "Avery sold. We can't tell how many of these shares came from that trade, so we sold nothing." Until stock orders at Robinhood are allowed, it says "Sell it in the Robinhood app" instead.
+- **Stock at Robinhood whose fill we can't read gets no waiting sale**, because the database refuses a sale from an unknown fill. A notice under [Exits to check](#exits-to-check) asks the user to use Close: "Avery sold. We can't tell how many of these shares came from that trade, so we sold nothing." Close sells what the account holds of the stock and our other purchases don't. The trader saves this notice itself, because the message was understood and its verdict is not `failed`. Until stock orders at Robinhood are allowed, Close is greyed out and the notice says "Sell it in the Robinhood app."
 - With own exits, or nothing held from that Caller, nothing is sold, the same as for an exit on time.
 - **An exit that needs the user's answer is also sent as a text message**, if the user has [entered a phone number](#settings-phone-number). As in PR #18, that is any sale for a Caller's exit that starts waiting, late or not, any sale that seems never to have reached the broker and waits for approval, the user's own exits included, and a new notice under [Exits to check](#exits-to-check). A notice opened only because of a [gap](#exits-to-check) sends none. It is built later with the SMS work, which also sets its text. Until then only the dashboard shows it.
 
@@ -1200,6 +1219,22 @@ An exit we can't match to one trade is never sold by itself and never dropped. I
 - Notices are stored when the message is judged, never worked out while loading a page.
 
 Until notices exist, PR #29's rule stays: every unreadable message is under Needs attention.
+
+#### A Close that could not finish
+
+When a buy the user placed at the broker [blocks a sale](#exits-while-a-buy-is-still-open), the Close button and a Sell the user approved stop trying when the market closes. The contracts are then still held, so an item stays under Exits to check. This is PR #18's rule.
+
+- **It is read from `trades`, not from `missed_exit_notices`**, because a row there needs a Caller and a message or gap. The last sale has the code `close_not_finished`, and its `exit_reason` says which of the two it was:
+
+| `exit_reason` | The item says |
+| --- | --- |
+| `manual` | "You pressed Close, but these are still held. A buy you placed at Robinhood yourself was in the way until the market closed. We stopped trying." |
+| `caller` | "You approved Avery's Sell, but these are still held." The rest is the same |
+
+- There is one item for each purchase, or for each contract with no recorded purchase, with **Close** beside it. It has no "Nothing to sell", because something is held.
+- **It goes when the user presses Close again, or when nothing is held any more.** The code then becomes `was_blocked_by_user_buy`.
+- **Nothing is sold by itself the next morning because of it.** A stop or Max Loss still sells when it is due.
+- It counts under Needs attention and in the number in the header. It sends no text message, because the user was already alerted when the buy got in the way.
 
 ### Skip reasons that link to a setting
 
@@ -1370,11 +1405,12 @@ That a Caller's Sell cancels their own buys is the owner's decision. The rest of
 | --- | --- |
 | Max Loss | While the loss is over the limit |
 | A stop, the time and end-of-day closes | While it is still due |
-| The Close button, a Sell the user approved | Until the contracts are sold or the market closes that day |
+| The Close button, a Sell the user approved | Until the contracts are sold or the market closes that day. If any are left then, that is under [Exits to check](#a-close-that-could-not-finish) |
 | A Caller's Sell | Until it is two minutes old. Then its limit sale is cancelled, and the rest becomes a [waiting sale](#late-exits) |
 
 - **A limit sale that a stop or Max Loss has already placed stays when the price recovers.** The exit has triggered, so the user wants out. Only new tries after a refusal need it to be still due.
 - **Closing exits leave each other's limit sale beside the user's buy alone**, Max Loss too. Otherwise a stop and a Sell would keep cancelling each other's.
+- **The next session starts afresh.** Nothing is sold in it only because the exit was blocked the day before. An exit that is still due then sells as usual.
 - A trim or a target sells beside the buy with the 10-second limit sale. A refused trim is over; a target fires again at the next check.
 - [Needs attention](#activity-rules) lists the blocked sale and says what to do.
 
@@ -1490,6 +1526,8 @@ Further:
 - **Close** sells all that is left of a purchase. **Trim** offers 25%, 50%, 75% or a number, rounded down but at least 1.
 - One confirmation names the broker, PAPER or LIVE, the quantity and the price now. It does not wait for approval; the click is the approval.
 - They work with every exit choice, with trading off, and after an unfollow. For a position with no recorded purchase, they sell only what is free of it: what the account holds, less what our purchases still hold, less what working sales could still sell, less our own saved sales that have no answer yet. Each sale is subtracted once. Without the last one, the button could sell another Caller's contracts.
+- **For such a position, what is read first matters**, so the trader follows PR #18's fixed order. A buy that fills in between can only make the sale too small. The rest stays on screen, and the user can press again.
+- If another sale of the same contracts turns up just before a button's sale goes out, such as Max Loss, the button sends nothing and says "Already being sold."
 - They sell only while the market is open. Otherwise: "The market is closed."
 - A second click, or the same click sent twice, sells once: each carries an id that is stored with the sale.
 - A trade closed this way ignores the Caller's later exits, like any closed trade.
@@ -1669,8 +1707,8 @@ Needed for the decisions above:
 27. **A sale's fill is saved with its real price and time.** `filledAt` is set today only when an order filled completely, and to the time we noticed. A sale that filled in part needs it too, with the broker's time where it gives one. Every adapter gives only a real fill price, or none. The Robinhood reader takes the order's `price` when there is none, which must stop.
 28. **A buy that was found late stays recognizable.** `not_found_at` is cleared once it is found, so the trader also saves `foundLateAt` in `order_payload`: the time on our clock when we found it, not when it filled. Without it, "This buy went through after all" can't be shown after a reload. The orders that could be a buy are kept in memory from the trader's last check, about 15 seconds apart, and pushed to the account when they change.
 29. **Exits deal with buys that are still open**, by the [rules above](#exits-while-a-buy-is-still-open): what each exit cancels, a limit sale beside a buy that stays open, and how long a blocked exit keeps trying. The trader never cancels an order it didn't place. What a Sell has not sold after two minutes becomes a waiting sale for each purchase.
-30. **A buy that we cancelled at the broker keeps the reason**, as `cancelledFor` in its `order_payload`, saved before the cancel is sent: `{ reason, purchaseId }`. `reason` is an `exit_reason` such as `max_loss` or `manual`, or `caller_exited`, `unfollowed`, `trading_off` or `found_late`. `purchaseId` is the purchase that is being closed, empty if there is none. The first reason stays. Max Loss never waits to save it. Without it the row can only say "Order cancelled". It is shown only if the buy ended with something unfilled. Later broker answers are added to `order_payload` and must not remove it. A closing sale blocked by the user's own buy has the code `blocked_by_user_buy`, so that Needs attention can list and count it.
-31. **Callouts and their steps are saved** for [Caller results](#caller-results), in the same transaction as the verdict, unclear exits included. They must never delay or decide a trade. The mapper also has to return the prices it skips today: the price of each sale, the average of everything sold, the entry on a "sold all" card, and a new average. A price it can't read leaves that field empty and never changes the verdict.
+30. **A buy that we cancelled at the broker keeps the reason**, as `cancelledFor` in its `order_payload`, saved before the cancel is sent: `{ reason, purchaseId }`. `reason` is an `exit_reason` such as `max_loss` or `manual`, or `caller_exited`, `unfollowed`, `trading_off` or `found_late`. `purchaseId` is the purchase that is being closed, empty if there is none. The first reason stays. Max Loss never waits to save it. Without it the row can only say "Order cancelled". It is shown only if the buy ended with something unfilled. Later broker answers are added to `order_payload` and must not remove it. They never overwrite `quantity` or `limitPrice` either, and both stay on an `execution_failed` buy, or the fill of a buy that is found later can't be saved. A closing sale blocked by the user's own buy has the code `blocked_by_user_buy`, so that Needs attention can list and count it, and `close_not_finished` when Close or an approved Sell [stops at the close](#a-close-that-could-not-finish).
+31. **Callouts and their steps are saved** for [Caller results](#caller-results), in the same transaction as the verdict, unclear exits included. They must never delay or decide a trade. If saving them fails, the verdict is kept with `results_failed_at` set, and they are tried again later from the raw message, which is not deleted before that. The mapper also has to return the prices it skips today: the price of each sale, the average of everything sold, the entry on a "sold all" card, and a new average. A price it can't read leaves that field empty and never changes the verdict.
 32. **Closing prices are read per user**, every evening and once after a broker is connected. Prices of open callouts are read with the viewer's own login only.
 33. **The saved capture fills in the past**, into the callout tables only, never into the trader's queue: an old exit there could sell something a user holds. It goes straight into the private database, never into this repository.
 34. **Prices come from the account's own broker only**, by [Whose prices are used](#whose-prices-are-used). Today the check of a new entry asks the first connected login that answers, whoever it belongs to, and uses that answer for everyone. Own targets would do the same on a broker that doesn't price options. A buy that could not be checked keeps a mark, `isUnchecked: true` in its `order_payload`, absent on every other trade, or the row can't say so after a reload. A contract that Max Loss has no price for is saved in `missing_prices`. All of this changes together with connecting your own Alpaca or Robinhood.
@@ -1690,7 +1728,7 @@ Most of this is already there:
 
 ### What must change for this
 
-1. **Users connect their own Alpaca, paper or live.** Today Alpaca is reached with one key that belongs to the deployment, only a paper account can be added, it can be limited to one owner's email, and a live key is refused. Each account gets its own login through [Alpaca's sign-in page](#connecting-a-broker) and its own client. The deployment's own key goes.
+1. **Users connect their own Alpaca, paper or live.** Today Alpaca is reached with one key that belongs to the deployment, only a paper account can be added, it can be limited to one owner's email, and a live key is refused. Each account gets its own login and its own client: on paper the [keys the user enters](#connecting-a-broker), later on live a sign-in at Alpaca. An account without usable keys of its own shows as not connected, and never falls back to the deployment's key, which goes. On `relaydesk` the form for paper keys and its route exist.
 2. **Connecting a broker must not copy rules by itself.** `ensureAlpacaPaperAccount` copies every setting of the account on screen into the new one, Following and automatic buying included, and says nothing. A new broker must start with the defaults: trading off, no entry amount, ask before trading, follow nobody. The user is then offered "Copy settings".
 3. **Per-Caller settings belong to a broker and a Caller**, never to a login and a Caller.
 4. **Trades waiting on the other broker must be visible.** The live stream and Needs attention cover only the broker on screen, so a late exit on another could wait unseen. The account menu shows each broker's status and the number waiting on it, and its button shows a dot when another one has any.
@@ -1702,47 +1740,55 @@ A user can have one Robinhood account, as today, and any number of Alpaca accoun
 
 ### Connecting a broker
 
-**The broker's own page opens in a popup, for both brokers.** Neither can be shown inside our page: both send `X-Frame-Options: SAMEORIGIN`, and Chrome refused to show them in a frame. The panel is under [Connect a broker](#connect-a-broker).
+**Everything happens in one popup of ours, [Connect a broker](#connect-a-broker).** Alpaca paper is connected with keys entered there. Robinhood's own page opens in a window beside it, because it can't be shown inside our page: it sends `X-Frame-Options: SAMEORIGIN`, and Chrome refused to show it in a frame.
 
-| | Robinhood | Alpaca |
-| --- | --- | --- |
-| Sign-in | Robinhood's page, as today | Alpaca's page (Alpaca Connect, OAuth) |
-| Coming back | As today: the window ends on an address that doesn't load. The user copies it and clicks back on the dashboard, which reads it from the clipboard, or they paste it | The window returns to our own page, which finishes and closes it |
-| What we store | Its login, encrypted | A token for the environment they approved, encrypted. Never a key or secret |
-| Paper or live | Live | The one chosen in the panel, confirmed by Alpaca |
-| Asked for | As today | Trading, and market data (`data`), which Alpaca lists as a permission of its own. [Closing prices](#closing-prices) need it |
+| | Robinhood | Alpaca paper | Alpaca live, later |
+| --- | --- | --- | --- |
+| How | Robinhood's page, as today | The user enters the API key ID and the secret key of their paper account | Alpaca's page (Alpaca Connect, OAuth). It blocks framing too, so it opens in a window |
+| Finishing | As today: the window ends on an address that doesn't load. The user copies it and clicks back on the dashboard, which reads it from the clipboard, or they paste it | The server reads the account with the keys, and answers at once | The window returns to our own page, which finishes and closes it |
+| What we store | Its login, encrypted | Both keys, encrypted | A token, encrypted |
+| Paper or live | Live | Paper. The keys are only ever sent to Alpaca's paper address, so live keys are refused | Live, confirmed by Alpaca |
+| Asked for | As today | Nothing more: the keys cover trading and market data | Trading, and market data (`data`), which Alpaca lists as a permission of its own. [Closing prices](#closing-prices) need it |
+
+**Alpaca paper keys:**
+
+- Both fields hide what is typed, and the browser is told not to remember it. They are emptied after connecting and when the popup closes.
+- **The keys never come back out**: no route returns them, no screen shows them again, and no log or error message contains them.
+- **The account the keys belong to decides what is connected.** If the user has already connected that paper account, its keys are replaced and its settings stay. Otherwise it becomes a new broker, with the defaults.
+- Keys that Alpaca refuses change nothing. The form stays open and says "Alpaca refused these keys. Use the keys of your paper account."
+- If saved keys stop working, the broker needs a new login, like any other, and the user enters new ones.
 
 **What the panel shows:**
 
 | State | Panel |
 | --- | --- |
-| Waiting | "Waiting for you in the Alpaca window." Open again, Open in a tab instead, Cancel |
+| Waiting, with a broker's window open | "Waiting for you in the Robinhood window." Open again, Open in a tab instead, Cancel |
 | Popup blocked | "Your browser blocked the window." with "Open in a tab instead" as the main button |
 | Finishing | "Finishing the connection." |
 | Connected | The label and PAPER or LIVE. For a new broker also "Trading is off." A reconnect leaves the switch as it was |
 | Failed | The reason and "Try again": you declined, it took too long, the broker is not available, this is a different account, or the login check failed |
-| Needs reconnect | "Alpaca needs you to sign in again. Trading is stopped." |
+| Needs reconnect | "Robinhood needs you to sign in again. Trading is stopped." For Alpaca paper: "Your Alpaca paper keys no longer work. Enter new ones. Trading is stopped." |
 | Robinhood on a paper-only deployment | "Robinhood can't be connected here yet." |
 
 - **"Open in a tab instead" is always there** while waiting, as a normal link. The steps are the same in a tab.
-- A closed popup is a hint, not a failure. The panel keeps waiting and offers "Open again".
-- The dashboard can't read the clipboard while the popup is in front. So the text says "Copy its whole address, then click back here."
+- A closed broker window is a hint, not a failure. The panel keeps waiting and offers "Open again".
+- The dashboard can't read the clipboard while Robinhood's window is in front. So the text says "Copy its whole address, then click back here."
 - **Nothing is connected until the server has checked the login.** An abandoned first login leaves no broker behind. A failed or abandoned reconnect leaves a working connection as it was.
-- **The broker says which account it is, and whether it is paper or live.** The user's choice is never enough, because `paper_only` lets a paper account trade. A reconnect to a different account is refused.
-- **Disconnect** asks first and names the open positions, because nothing can sell them afterwards. It deletes the login and cancels logins in progress. Settings, trades and saved [closing prices](#closing-prices) stay. If we can't end the access at the broker, the panel says how to do it in the broker's app.
+- **The broker says which account it is, and whether it is paper or live.** The user's choice is never enough, because `paper_only` lets a paper account trade. A reconnect of Robinhood to a different account is refused.
+- **Disconnect** asks first and names the open positions, because nothing can sell them afterwards. It deletes the login and cancels logins in progress. Settings, trades and saved [closing prices](#closing-prices) stay. If we can't end the access at the broker, the panel says how to do it there. For Alpaca paper that means deleting the keys in the Alpaca dashboard.
 
-**Security:**
+**Security.** All but the last point are about a broker's own page:
 
 - `state` is random, stored only as a hash, valid for 10 minutes and used once. It is tied to the login, the session, the broker, the account and the environment.
 - **The session that started a login has to finish it.** Otherwise somebody could send a user a link that attaches that user's broker to another login.
-- PKCE stays for Robinhood, and is used for Alpaca if it accepts it. The client secret stays on the server.
+- PKCE stays for Robinhood, and is used for live Alpaca if it accepts it. The client secret stays on the server.
 - The return address is fixed in the server's settings, never taken from a request. A returned `iss` is checked.
-- The popup is opened by the click itself, and loses its link to our page (`opener = null`) before it goes to the broker.
+- The broker's window is opened by the click itself, and loses its link to our page (`opener = null`) before it goes to the broker.
 - Our return page sends the panel only `{ attemptId, status }`, over a channel that only our own origin can use. That makes the panel ask the server, which decides. The panel also asks every 2 s, so a lost message does no harm.
 - The return page removes the code from the address bar at once. It is sent with `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and `frame-ancestors 'none'`, and loads nothing from elsewhere.
-- Codes, `state`, tokens and full return addresses are never logged.
+- Codes, `state`, tokens, keys and full return addresses are never logged.
 
-**Before anyone can connect Alpaca,** the owner has to register the app with Alpaca, with the exact public address of the dashboard, and put its client id and secret in Railway. Paper then works for every user. **Live for other people waits until Alpaca approves the app.**
+**Alpaca paper needs nothing from the owner first.** Before live Alpaca, he has to register the app with Alpaca, with the exact public address of the dashboard, and put its client id and secret in Railway. **Live for other people waits until Alpaca approves the app.**
 
 ### Trading on and off
 
@@ -1921,7 +1967,8 @@ PR #29 works on today's routes. These replace them. The new version has one clie
 | PATCH | `/api/callers/behavior` | `{ callerIds, patch, settingsVersion, savedRules }`: one Caller or a group, all or none |
 | PUT | `/api/settings` | Existing. Gains `settingsVersion` and `savedRules` |
 | POST | `/api/broker-connections/:broker/start` | `{ environment, accountId }`, with an account for a reconnect. Returns a `ConnectAttempt` |
-| POST | `/api/broker-connections/:broker/callback` | The code and `state` from Alpaca, or the address copied from Robinhood |
+| POST | `/api/broker-connections/:broker/callback` | The address copied from Robinhood, or later the code and `state` from live Alpaca |
+| POST | `/api/alpaca/connect` | Existing on `relaydesk`. `{ apiKey, apiSecret }` of a paper account. 403 when Alpaca refuses them |
 | GET | `/api/broker-connections/attempts/:id` | The `ConnectAttempt`, asked every 2 s while the panel waits |
 | POST | `/api/accounts/:id/disconnect` | Deletes the login and cancels logins in progress |
 | PUT | `/api/accounts/:id/trading` | `{ isOn, isNotOnLiveTrader }`; 409 with `TradingBlocker[]` when the entry amount or the trim % is missing, or a [live check](#before-trading-live) fails |
@@ -1937,7 +1984,7 @@ PR #29 works on today's routes. These replace them. The new version has one clie
 | GET | `/api/caller-results/:callerId/callouts?period=&cursor=` | One page of `CalloutItem`, newest first |
 | GET | `/api/caller-results/open?accountId=` | Open callouts with a price from the user's own brokers, at most every 15 s while the block is on screen |
 
-The four connection routes replace `/api/broker/connect`, `/api/broker/callback` and `/api/alpaca/paper`. The first three belong to the login, not to the account on screen.
+The three `/api/broker-connections` routes replace `/api/broker/connect` and `/api/broker/callback`, and `/api/alpaca/connect` replaces `/api/alpaca/paper`, which adds the deployment's own account. All four belong to the login, not to the account on screen.
 
 `/api/callouts` goes once Activity and the Dashboard feed read `/api/activity`. No page calls `/api/book` and `/api/recaps/performance` any more, and both are deleted with the book. Approve, reject, settings, portfolio and accounts keep their current routes; approve and reject take the id of the trade, because a waiting sale can have no alert of its own. Approving a buy with no stated price also sends `{ quantity }`, the size the screen showed. As today, the session names the user, and a write carries the account it was rendered for so a stale tab is refused. A copy names both accounts itself, and works whichever is on screen. `/api/accounts` gains `isTradingOn`, `needsEntryAmount` and the number waiting on each account.
 
@@ -2021,10 +2068,21 @@ interface AttentionList {
   buysToMatch: { trade: TradeItem; orders: PossibleOrder[] }[]
   /** Closing sales that a buy the user placed at the broker is blocking: the latest try for each purchase, or for each contract with no recorded purchase. */
   blockedSales: TradeItem[]
+  /** Under Exits to check, beside `notices`: sales with the code `close_not_finished`. */
+  unfinishedCloses: UnfinishedClose[]
   /** Contracts Max Loss can't watch, because the broker gives no price. Empty while needsSignIn is true. */
   missingPrices: MissingPrice[]
   /** The broker needs a new login. Counts as one. */
   needsSignIn: boolean
+}
+
+interface UnfinishedClose {
+  /** The last sale of that purchase, or of the contract with no recorded purchase. */
+  sale: TradeItem
+  /** `manual`: the user pressed Close. `caller`: a Caller's Sell that the user approved. */
+  exitReason: 'manual' | 'caller'
+  /** What is still held. */
+  quantity: number
 }
 
 interface MissingPrice {
@@ -2252,7 +2310,7 @@ interface ConnectAttempt {
   broker: 'robinhood' | 'alpaca'
   environment: 'paper' | 'live'
   status: 'waiting' | 'finishing' | 'connected' | 'failed' | 'cancelled'
-  /** The broker's page, for the popup or the tab. */
+  /** The broker's page, for the window or the tab. */
   authUrl: string | null
   error: 'denied' | 'timed_out' | 'broker_unavailable' | 'wrong_account' | 'check_failed' | null
   /** Set once connected. */
@@ -2315,7 +2373,7 @@ The existing stream ([`client/src/lib/stream.ts`](../../client/src/lib/stream.ts
 - The client opens the stream first, then loads the first page, so nothing falls in between. After that it loads a page only for "Load older", a change of "Whose activity", or a reconnect.
 - **Everyone** reads 100 rows from an index on `(listed_at, id)`. **Following** and one Caller read at most 100 rows per Caller in scope from an index on `(caller_id, listed_at, id)`, then keep the newest 100. Neither depends on how much history there is. `listed_at` is a stored column.
 - The account's outcomes for those 100 alerts come from one lookup on the unique key `(account_id, ingest_event_id)`.
-- **Only Needs attention is counted on the server**, from five partial indexes: approvals waiting, open notices, orders still `sending`, of which it counts those that need checking, sales with the code `blocked_by_user_buy`, once per purchase, and rows of `missing_prices` with `told_at` set. While the broker needs a new login, that login counts as one in place of the missing prices. The other tabs count the rows the browser holds.
+- **Only Needs attention is counted on the server**, from six partial indexes: approvals waiting, open notices, sales with the code `close_not_finished`, orders still `sending`, of which it counts those that need checking, sales with the code `blocked_by_user_buy`, once per purchase, and rows of `missing_prices` with `told_at` set. While the broker needs a new login, that login counts as one in place of the missing prices. The other tabs count the rows the browser holds.
 - After a lost connection the client waits a random 1 to 10 s, doubling up to 60 s. Otherwise a deploy would bring every dashboard back in the same second. No data for 45 s, two missed heartbeats, counts as lost.
 - While the stream is down the client polls the first page every 60 s, give or take 20%. While it is up, it does not poll. `@fastify/etag` keeps answering 304 when nothing changed. `feedVersion`, which hashes 100 rows on each poll, goes away with `/api/callouts`.
 
@@ -2411,7 +2469,7 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 4. **API.** Activity, attention, callers, following, trades and closed profit, the pushed events and `FeedStatus`. From here Settings no longer writes Following, and loses its Callers section.
 5. **Per-Caller settings.** Storage and merge (change 7), then the settings drawer and group edit. Then Copy settings, with `settings_version`, `settings_copies`, `exit_rules` and the offers for [later edits](#later-edits).
 6. **Trading rules.** Changes 1 to 6, 8 to 10, 11 to 13 and 16 to 30, "both", and Max Loss required with own exits and on live brokers, with the new unfollow text, the waiting late exits and the notices. The gate and open purchases are best written while step 3 ports the pipeline.
-7. **Connect accounts.** [Connecting](#connecting-a-broker) and the trading switch (change 14), and prices from the account's own broker only (change 34). Alpaca paper first. It can be built against a fake Alpaca until the app is registered. Then Robinhood in the same panel. While `TRADE_EXECUTION_MODE=paper_only`, Robinhood can't be connected. Live accounts of either broker wait for [Before trading live](#before-trading-live).
+7. **Connect accounts.** [Connecting](#connecting-a-broker) and the trading switch (change 14), and prices from the account's own broker only (change 34). Alpaca paper first, with the user's own paper keys. Then Robinhood in the same panel. While `TRADE_EXECUTION_MODE=paper_only`, Robinhood can't be connected. Live accounts of either broker wait for [Before trading live](#before-trading-live).
 8. **Close settings**, one at a time, in [this order](#order-to-build-them) (change 15). The Close button can come with step 6.
 9. **Fixed-dollar and contract sizing.**
 10. **Caller results.** Callouts and steps are saved from step 3 on (change 31), because raw messages are deleted after 90 days. The block with posted results can follow step 4, and says "At least". Closing prices and open callouts need connected brokers, so they come after step 7 (change 32).
@@ -2420,7 +2478,7 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 
 ### What the schema needs
 
-The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them as of `30ef105`, except the three tables for [Caller results](#caller-results). Those come in a separate schema PR after it, before step 10 of the [build order](#build-order). `callouts` and `callout_steps` are needed sooner, when step 3 starts saving callouts (change 31). PR #23 has no tables for the simulated book or for recaps, and needs none.
+The database starts empty, so these belong in the first migrations, not in later ones. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) has all of them except the ones for [Caller results](#caller-results), which are in [PR #54](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/54), and one index, marked below as missing. Both PRs are merged into `relaydesk`. `callouts` and `callout_steps` are needed first, when step 3 of the [build order](#build-order) starts saving callouts (change 31). PR #23 has no tables for the simulated book or for recaps, and needs none.
 
 | Addition | For |
 | --- | --- |
@@ -2440,6 +2498,7 @@ The database starts empty, so these belong in the first migrations, not in later
 | `not_found_at`, `resent_at` and `resend_declined_at` on `trades` | [A sale the broker has no trace of](#activity-rules) |
 | `not_found_at` on buys, `orders_not_ours` and `missed_sell_event_id` on `trades` | [A buy that shows up late](#a-buy-that-shows-up-late) |
 | `exit_contract` on `ingest_verdicts` | The contract a notice names, in [Exits to check](#exits-to-check) |
+| `callouts`, `callout_steps`, `viewer_closing_prices`, and `results_failed_at` on `ingest_verdicts` | [Caller results](#caller-results) |
 | `broker_connect_attempts`, one row per login in progress | [Connecting a broker](#connecting-a-broker) |
 | `entry_pct` on `accounts` and `caller_settings`, in place of the small, medium and full columns | [Entry amount](#entry-amount) |
 | Close settings on `accounts` and `caller_settings`; `peak_price` and `exit_reason` on `trades` | [Close settings](#close-settings) |
@@ -2447,11 +2506,11 @@ The database starts empty, so these belong in the first migrations, not in later
 | Risky settings in place of the two lotto columns | [Risky callouts](#risky-callouts) |
 | `exit_rules` on `trades`, for buys, empty by default | [Open positions after a copy](#positions-already-open-on-the-destination) |
 
-Names and columns, the same as PR #23's at that commit:
+Names and columns, the same as on `relaydesk`:
 
 | Table | Columns |
 | --- | --- |
-| `accounts` | adds `trading_enabled boolean not null default false`, `settings_version integer not null default 1`, and from PR #34 `buy_unpriced_callouts boolean not null default false` and `slippage_pct numeric not null default 5`, checked to be 0 to 10. `credentials` also holds Alpaca's token, encrypted together with the account id and the broker so that a value copied to another row can't be read |
+| `accounts` | adds `trading_enabled boolean not null default false`, `settings_version integer not null default 1`, and from PR #34 `buy_unpriced_callouts boolean not null default false` and `slippage_pct numeric not null default 5`, checked to be 0 to 10. `credentials` also holds Alpaca's paper keys, and later its live token, encrypted together with the account id and the broker so that a value copied to another row can't be read |
 | `accounts`, entry | drops the six `equity_` and `options_` columns for small, medium and full. Adds `entry_pct numeric` (above 0, up to 100), **null by default, which means not set** |
 | `accounts`, entry, check | `accounts_trading_needs_entry`: `not trading_enabled or entry_pct is not null` |
 | `accounts`, trims | adds `close_or_trim_pct numeric` (above 0, up to 100), **null by default, which means not set** |
@@ -2465,13 +2524,15 @@ Names and columns, the same as PR #23's at that commit:
 | `settings_copies` | `id`, `user_id`, `source_account_id`, `destination_account_id`, `source_version`, `destination_version`, `changes jsonb`, `created_at` |
 | `caller_signals` | `signal_id` (the primary key), `signal_name`, `risk_label` (`High Risk`, `Speculative`, or null for none), `is_test`, `caller_id` (null only when `is_test` is true; a feed renamed to a test name has both), `last_seen_at` |
 | `caller_positions` | `id`, `account_id`, `caller_id`, `symbol`, `option`, unique together, and `trim_fraction`: the part of a contract kept for the next trim |
-| `caller_trims` | one row per event and account (`ingest_event_id`, `account_id`): `position_id`, `share_pct`, `quantity`, `fraction_kept`, `held_before`, `sale_id`. A waiting trim's row is saved when the message arrives, with `held_before`, and gets `quantity` and `fraction_kept` on approval. `held_before` is required on every row: what the position held when the trim was worked out, filled and not taken by another sale or an earlier trim. 0 means nothing was held, 1 that only the last contract was left. Working it out again can lower it, never raise it. Without it a trim that sold nothing looks the same whether nothing had filled or one contract was left, and "25% of the 4" can't be shown after a reload |
-| `callouts`, in the later schema PR | Shared by all users: Caller, risk label, contract, opened and closed times, state, the reason it isn't counted, entry, posted exit and return, what the posted sales add to the exit, and the share never sold. No broker's price, and no result made with one |
-| `callout_steps`, in the later schema PR | Shared: one row per message and callout, with its kind, amounts and stated prices. It has to outlive the event it came from |
-| `viewer_closing_prices`, in the later schema PR | Private: `user_id`, `account_id`, `symbol`, `kind` (`stock`, `index`), `trading_day`, `price`, `basis` (`official_close`, `last_regular_trade`, `index_value`), `source_id`, `read_at`. One row per user, symbol and day, and the account must belong to that user |
+| `caller_trims` | one row per event and account (`ingest_event_id`, `account_id`): `position_id`, `share_pct`, `quantity`, `fraction_kept`, `held_before`, `sale_id`. A waiting trim's row is saved when the message arrives, with `held_before`, and gets `quantity` and `fraction_kept` on approval. `held_before` is required on every row: what was open when the trim was worked out. If the trim has to wait, it is that less what the waiting trims before it ask for. One that sells at once subtracts nothing for them. 0 means nothing was held, 1 that only the last contract was left. Working it out again can lower it, never raise it. Without it a trim that sold nothing looks the same whether nothing had filled or one contract was left, and "25% of the 4" can't be shown after a reload |
+| `callouts` | Shared by all users: Caller, the feed of its first entry, risk label, contract, `underlying` and `underlying_kind` (`stock`, `index`), which say what the contract settles on, such as SPX for SPXW, opened and closed times, state, the reason it isn't counted, entry, posted exit and return, what the posted sales add to the exit, and the share never sold. No broker's price, and no result made with one |
+| `callout_steps` | Shared: one row per message and callout, with its kind, amounts and stated prices. It has to outlive the event it came from |
+| `viewer_closing_prices` | Private: `user_id`, `account_id`, `symbol` and `kind`, which match `underlying` and `underlying_kind` on `callouts`, `trading_day`, `price`, `basis` (`official_close`, `last_regular_trade`, `index_value`), `source_id`, `read_at`. One row per user, kind, symbol and day, and the account must belong to that user. A price read before 16:00 New York time on its day is refused |
+| `ingest_verdicts` | adds `results_failed_at timestamptz`, set when saving a callout's steps failed, with a partial index. The trade goes on, and saving is tried again later. The event and its raw message are kept until that works |
 | `missing_prices` | One row per account and contract that Max Loss has no price for: `id`, `account_id`, `symbol`, `option`, `since`, `told_at`. `since` is the first check without a price, moved to today's open if it is older. `told_at` is set 2 minutes after it. Only rows that have it are listed and counted, and none while the broker needs a new login; they are kept meanwhile. The row goes when a price is back, nothing is held, or Max Loss no longer watches the contract |
 | `trades`, copied buys, checks | `trades_copied_buy_has_limit`: a limit above 0, except that [a buy waiting for a live price](#callouts-with-no-price) may have a null `limitPrice` while it is `pending_approval` with `limitFromQuote` true. `trades_copied_buy_has_size`: `sending` and `submitted` need a `quantity` above 0 |
-| `trades`, code | `blocked_by_user_buy` on the latest try of a closing sale, Max Loss included, that a buy the user placed at the broker is blocking. Once that is over it becomes `was_blocked_by_user_buy`. Neither says whether anything was sold |
+| `trades`, code | `blocked_by_user_buy` on the latest try of a closing sale, Max Loss included, that a buy the user placed at the broker is blocking. Once that is over it becomes `was_blocked_by_user_buy`. If the market closes on a Close, or on a Sell the user approved, it becomes `close_not_finished` on the last sale instead, until the user presses Close again or nothing is held. `exit_reason` tells the two apart: `manual` or `caller`. None of these says whether anything was sold. `never_sent` is on an `execution_failed` Max Loss sale that was saved but on purpose not sent, because the contracts were already being sold |
+| `trades`, index | **Still missing:** a partial index on `(account_id, "timestamp" desc)` where `code = 'close_not_finished'`, like the one for `blocked_by_user_buy` |
 | `broker_connect_attempts` | `id`, `user_id`, `session_hash`, `account_id` (null for a new one until it is connected), `broker`, `environment`, `state_hash`, `secrets` (encrypted: the PKCE verifier and client details), `status`, `error_code`, `created_at`, `expires_at`, `used_at` |
 | `missed_exit_notices` | `id`, `account_id`, `caller_id`, `latest_event_id`, `ingest_gap_id`, `message_count`, `opened_at`, `closed_at`; an open one has an event, a gap or both; unique on `(account_id, caller_id)` while `closed_at` is null |
 | `trades`, buys only | adds `open_quantity numeric`, `peak_price numeric` (the highest price seen since the fill), and `exit_rules jsonb`, null by default, holding a complete `ExitRules` with off written as 0 |
@@ -2522,7 +2583,7 @@ A table check sees one row, so the five checks above cover the account's own set
 39. From paper to live, no change that raises risk is ticked when the page opens.
 40. Another login's account can be neither the source nor the destination.
 41. Turning trading off on one broker stops its buys and cancels its waiting ones, and leaves its exits and the other broker as they were. Changing which broker is shown changes no trade.
-42. A live Alpaca key entered as paper is stored as live, and under `paper_only` it places no order.
+42. Live Alpaca keys entered in the form for paper keys are refused. Nothing is stored, and they are never sent to Alpaca's live address.
 43. Trading can't be turned on for a live broker, Alpaca or Robinhood, while its settings have no Max Loss, for any exit choice, or while one open purchase has none, even if the settings have one. On paper, "Copy their exits" works without one.
 44. Own exits or both can't be saved without a Max Loss: not in Settings, for a Caller, for a group, or by a copy. Turning off the account's Max Loss is refused while a Caller with own exits inherits it.
 45. The table under [Both, whichever comes first](#both-whichever-comes-first) and the one under [Several stops at once](#several-stops-at-once) are tests, line by line.
@@ -2556,8 +2617,8 @@ A table check sees one row, so the five checks above cover the account's own set
 73. Trading can't be turned on while exits are copied and the trim % is not set, for the broker or for one followed Caller. With own exits it isn't asked for. The setting names both kinds of trims, "what's left", the up to 53 messages, and the contract that stays.
 74. On a broker that asks first, ten trims on one position, updates and the Caller's own mixed, leave one waiting sale. At 25% of 10, the second asks for 4. A "fully out" ends it, and approving a replaced row sells nothing.
 75. Following a Caller with three feeds shows one card and buys from all three, except risky callouts the account skips. Nothing from a test feed is shown or traded, except as in 98.
-76. Both brokers open in a popup. With popups blocked, "Open in a tab instead" connects them too.
-77. Robinhood connects with the address copied back, read from the clipboard or pasted. Alpaca connects with nothing copied, and no screen or route takes an Alpaca key.
+76. Robinhood's page opens in a window. With popups blocked, "Open in a tab instead" connects it too.
+77. Robinhood connects with the address copied back, read from the clipboard or pasted. Alpaca paper connects with the two keys entered in Connect a broker. They are stored encrypted, and no screen, route, log or error shows them again. Refused keys change nothing. Entering new keys for an account that is already connected keeps its settings.
 78. An abandoned first login shows no broker as connected. A failed, abandoned or cancelled reconnect leaves the old login working. After a server restart in the middle, the login can be finished or started again.
 79. A `state` that is wrong, used or older than 10 minutes is refused, as is one finished by another login or session, and a message from another origin does nothing.
 80. PAPER or LIVE comes from the broker, a reconnect to a different account is refused, and no code, `state` or token is in a log.
@@ -2596,7 +2657,7 @@ A table check sees one row, so the five checks above cover the account's own set
 113. A broker that refuses market sales beside an open buy still trims: with our buy open at $2.45 and a price step of $0.05, an update sells with a limit of $2.50. If nobody pays that within 10 seconds, the sale is cancelled, Activity says "Not sold" with the reason, the buy stays open, and the next update counts those contracts again.
 114. With 4 of 10 filled, a stop, the time and end-of-day closes, the Close button and Max Loss each cancel the other 6 before selling the 4. Close says so before the click, and the buy's row says why it was cancelled, also after a reload.
 115. Each exit that closes Avery's purchase, Max Loss and Avery's Sell included, first cancels our open buy of the same contract from Jordan. It sells only Avery's contracts, and what Jordan's buy had filled stays. Jordan's row says which exit did it. A trim, a target, and a Sell with nothing to sell leave Jordan's buy open. If Jordan's buy fills completely during the cancel, no reason is shown.
-116. A buy the user placed at the broker is never cancelled. When it blocks a closing sale, of any exit, Needs attention says so and what to do, once per purchase however often we try, also after a reload, and it counts in the number. The user and the operator are alerted once that day. Once the buy has ended, the rest is sold at the market and the item goes.
+116. A buy the user placed at the broker is never cancelled. When it blocks a closing sale, of any exit, Needs attention says so and what to do, once per purchase however often we try, also after a reload, and it counts in the number. The user and the operator are alerted once that day. Once the buy has ended and the market sale for the rest is saved, the item goes. A restart between the two still sells the rest.
 117. Settings and a Caller's settings say, before anything is saved, that every exit that closes a trade cancels this app's open buys in the contract, from any Caller. Settings adds that it never cancels a buy the user placed at the broker.
 118. The examples under [How a result is worked out](#how-a-result-is-worked-out) give +45%, +45%, −75% and +32%.
 119. Without a broker, a rated Caller with 96 counted callouts, 38 of them unsold, shows "At least 33 of 96" and "Incomplete", with no average, median, best or P&L. With closing prices for all 38, the same Caller shows "41 of 96" and every figure, and says "38 valued with your Robinhood".
@@ -2611,9 +2672,11 @@ A table check sees one row, so the five checks above cover the account's own set
 128. A new entry is checked separately for each account, with its own broker. No text that one user sees holds a price read with another user's login.
 129. The broker gives no price and the Caller stated $2.45: the buy goes out with a limit of $2.45, and the trade says "Not checked: your broker gave no price.", also after a reload. With no price from the Caller either, and buying at the live price on, an account that trades at once sends nothing and the code is `no_quote`. An account that asks first has it waiting with Approve off, and the server refuses an approval too. Once there is a live price, the size and limit show and Approve works. If the price rises before the click arrives, the limit rises within the slippage, and it buys no more contracts than shown and spends no more than `budgetUsd`. An approval without a size is refused.
 130. Two Callers' positions in one contract without a price make one item, with a Close for each. It goes when a price is back or both are closed. While the broker needs a new login, only the sign-in item shows and counts. The rows are still there when the login works again.
-131. While the user's own buy blocks it, a stop that is no longer due and a Max Loss back under its limit send no new sale. A limit sale they had already placed stays. Close stops trying when the market closes.
+131. While the user's own buy blocks it, a stop that is no longer due and a Max Loss back under its limit send no new sale. A limit sale they had already placed stays. Close, and a Sell the user approved, stop trying when the market closes. The next morning nothing is sold only because of the day before.
 132. A Sell sells 1 of 3 from one purchase and none of 2 from another. Two minutes after it was posted there are two waiting sales, for 2 and for 2, and nothing more is sold without a click.
-133. A Sell for Robinhood stock whose fill can't be read sells nothing and makes no waiting sale. The user is asked to use Close, or to sell in the Robinhood app while Close is greyed out for stock.
+133. A Sell for Robinhood stock whose fill can't be read sells nothing and makes no waiting sale. A notice under Exits to check asks the user to use Close, or to sell in the Robinhood app while Close is greyed out for stock.
+134. The user's own buy blocks Close until the market closes. Exits to check then says that the contracts are still held and why, also after a reload, and it counts in the header. It goes when the user presses Close again or sells in the broker's app. After an approved Sell of Avery's it says "You approved Avery's Sell" instead. No `missed_exit_notices` row is made in either case.
+135. Saving a callout's steps fails: the trade goes on, and the callout appears after a later try. Its message is not deleted before that, also after 90 days.
 
 ## Testing Decisions
 
@@ -2627,7 +2690,7 @@ A table check sees one row, so the five checks above cover the account's own set
 - **Caller results are one pure function**: a callout's steps in, a result or a reason out. A second one adds a closing price. Neither imports anything from a broker or RelayDesk. One test per row of the rules, with invented callouts. One shared test suite runs against every adapter's closing prices.
 - The stop, the choice between exits and the risky size are pure functions: rules, purchase and price in, one sale or none out.
 - Trim sizes are one pure function: the contracts left, the part kept and the % in; contracts to sell and the part kept out. The table in this spec is its test. A second one picks the buys that count, the % and the buys to sell from, oldest first.
-- Connecting is tested against a fake Robinhood and a fake Alpaca, with the popup, the tab, and a popup closed early.
+- Connecting is tested against a fake Robinhood, with the window, the tab, and a window closed early, and against a fake Alpaca, with good, refused and live keys.
 - The load tests run against a fake broker and a seeded database, never production.
 - Component tests use the current Vitest and Testing Library setup.
 
@@ -2651,8 +2714,9 @@ A table check sees one row, so the five checks above cover the account's own set
 - **Whether a risk label can be trusted.** It is part of a feed's name, so it can change or go when RelayDesk renames the feed, and says nothing about one trade.
 - **Which feeds belong to one Caller.** Feeds of one person share the start of their name, and no field links them. [PR #23](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/23) gives each Caller our own id, and Following is stored by it. The list of feeds has to be checked by hand before anyone follows a Caller.
 - **What a real exit looks like for each Caller.** The matching was tested on captured messages. A Caller who changes how they write can be flagged more often.
-- **What Alpaca's documents leave open:** how long a token lasts and whether it can be renewed, whether PKCE is accepted, and whether we can end access from our side. To check on paper with the registered app.
-- **The popup in Safari, Firefox and on phones.** Copying Robinhood's address from it was tried in Chrome on Linux only, with an invented address.
+- **What Alpaca's documents leave open, for live:** how long a token lasts and whether it can be renewed, whether PKCE is accepted, and whether we can end access from our side. To check on paper with the registered app.
+- **Whether Alpaca accepts an app that holds other people's paper keys.** It points apps to its own sign-in page. We haven't asked.
+- **Robinhood's window in Safari, Firefox and on phones.** Copying Robinhood's address from it was tried in Chrome on Linux only, with an invented address.
 - **What Robinhood reports about a fill.** Our reader takes the order's `price` when there is no average price, and on a limit order that is normally the limit. Whether its orders carry the time of a fill has not been checked, nor whether they show a sale that Robinhood itself makes just before a contract expires.
 - **How often "Is this ours?" is asked.** Alpaca can look up an order by our id. Whether Robinhood's order list returns that id has not been tested. If it doesn't, every late buy there needs the question.
 - **Whether the brokers allow showing and storing their prices this way.** Showing users prices from their own login fits both terms far better than sharing them, but neither clearly allows it for an app like this one. Both have to be asked before launch, also about what must happen on a disconnect.
@@ -2681,7 +2745,7 @@ The owner did not decide these. Each can be changed without redoing other work.
 | In "both", if a target and a Caller's trim react to the same rise? | Both sell, each its own share |
 | With own exits, does the Caller's sell cancel a buy that has not filled? | Yes. It sells nothing that has filled |
 | Which buys does an exit that closes a purchase cancel? | Every open one our trader placed in that contract, from any Caller, first. It sells only its own purchase. Any of those buys can block the sale, and the user could buy more just after getting out |
-| What if a buy the user placed at the broker blocks the sale? | It is never cancelled. The exit keeps trying while its reason holds, and the user is alerted once |
+| What if a buy the user placed at the broker blocks the sale? | It is never cancelled. The exit keeps trying while its reason holds, and the user is alerted once. If Close is still blocked when the market closes, that is under Exits to check |
 | Whose prices do open profit, exits and the check of a new entry use? | Only the account's own broker's, never another user's or the user's other broker's |
 | Is an entry bought when that broker gives no price? | Yes, with the Caller's price as the limit, and marked "Not checked". Without a price from either, no; an account that asks first can approve it once there is a live price |
 | What does Max Loss do without a price? | It tells the user under Needs attention after 2 minutes in market hours, without a text message |
