@@ -93,6 +93,12 @@ export interface OrderRequest {
   /** Trigger price; required for a stop order. */
   readonly stopPrice?: number;
   readonly timeInForce?: TimeInForce;
+  /**
+   * Our own id for the order, a uuid. The broker takes each one once, so an
+   * order sent again under the same id cannot be placed twice, and it can be
+   * found by this id when its answer is lost (findOrder).
+   */
+  readonly clientOrderId?: string;
 }
 
 export interface PlacedOrder {
@@ -132,6 +138,12 @@ export interface Broker {
    * since a broker that cannot narrows nothing.
    */
   getOrders(orderId?: string): Promise<readonly BrokerOrder[] | null>;
+  /** The order sent under our own id. Null when the broker shows none, which does not prove it never arrived. */
+  findOrder(clientOrderId: string): Promise<PlacedOrder | null>;
+  /**
+   * Sends the order once. Rejects with OrderUnconfirmedError when it may have
+   * arrived all the same; any other error means the broker did not take it.
+   */
   placeOrder(order: OrderRequest): Promise<PlacedOrder>;
   cancelOrder(orderId: string): Promise<void>;
 }

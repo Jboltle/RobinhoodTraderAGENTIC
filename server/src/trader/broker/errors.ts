@@ -30,6 +30,20 @@ export class BrokerAuthRefusedError extends BrokerUnavailableError {
   override readonly name = 'BrokerAuthRefusedError';
 }
 
+/** The broker did not answer a call in time. It may still act on it. */
+export class BrokerTimeoutError extends BrokerUnavailableError {
+  override readonly name = 'BrokerTimeoutError';
+}
+
+/**
+ * An order was sent and nothing says whether the broker took it: the answer
+ * was lost, late or unreadable. Never read this as "no order": sending it
+ * again under another id could buy or sell twice.
+ */
+export class OrderUnconfirmedError extends Error {
+  override readonly name = 'OrderUnconfirmedError';
+}
+
 /**
  * The broker was reached and has no usable quote for the symbol — the one
  * failure that really means "not a tradable ticker".

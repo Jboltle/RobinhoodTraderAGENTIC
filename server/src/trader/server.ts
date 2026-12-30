@@ -10,13 +10,14 @@
  */
 import fastifyCors from '@fastify/cors';
 import fastifyEtag from '@fastify/etag';
-import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 
-import { createLogger } from '../shared/logger.js';
+import { createLogger, errorFields } from '../shared/logger.js';
 import {
   FollowingSaveSchema,
   SettingsSaveSchema,
+  TradingSwitchSchema,
   type AssetType,
   type Decision,
   type ExecutionMode,
@@ -34,20 +35,21 @@ import {
   viewOf,
   type BookPeriod,
 } from './book/ladder.js';
-import {
-  databaseErrorReason,
-  type ApprovalOutcome,
-  type AuthUser,
-  type StoredCallout,
-  type TraderDb,
-  type UnusableAccount,
-} from './db.js';
+import { unknownOrder, type ApprovalOutcome, type AuthUser, type StoredCallout, type TraderDb, type UnusableAccount } from './db.js';
+import { DatabaseError } from './db/errors.js';
 import type { TraderEvents } from './events.js';
 import { stillHeld, type OpenOptionLot } from './lots.js';
 import { resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
-import { CapitalConstraintError, sharesHeld, submitOrder, tradeFailure } from './pipeline/execute.js';
+import {
+  CapitalConstraintError,
+  riskyLimitUsd,
+  sharesHeld,
+  submitOrder,
+  tradeFailure,
+  withinRiskyLimit,
+} from './pipeline/execute.js';
 import { summarize, summarizeApprovalChanges } from './pipeline/summarize.js';
-import { UNPRICED_BUYS_OFF } from './pipeline/riskFilter.js';
+import { UNPRICED_BUYS_OFF, entryRefusal } from './pipeline/riskFilter.js';
 import { needsFreshQuote, requoteHeldBuy } from './pipeline/unpricedBuy.js';
 import {
   DEFAULT_RECAP_WINDOW_DAYS,
@@ -56,10 +58,12 @@ import {
   isoDateDaysAgo,
 } from './recaps/analytics.js';
 import { readTokenStatus } from './robinhood/mcpClient.js';
+import { saveSentOrder } from './sentOrders.js';
+import { SettingsRuleError } from './settingsRules.js';
 import { executionModeFor } from './broker/paperAccount.js';
+import { BrokerBusyError, BrokerUnavailableError, OrderUnconfirmedError } from './broker/errors.js';
 import type { McpRegistry } from './broker/registry.js';
 import { readEquityMarks } from './broker/equityMarks.js';
-import { BrokerBusyError } from './broker/errors.js';
 import type { AccountRow, Broker, BrokerPosition, UserBroker } from './broker/types.js';
 import type { TokenState } from './robinhood/types.js';
 import { createAlpaca, type AlpacaHttpClient } from './alpaca/client.js';
@@ -114,6 +118,10 @@ const ALPACA_UNAVAILABLE_ERROR = 'Alpaca paper is not available for this sign-in
 const ALPACA_READ_FAILED_ERROR = 'Alpaca could not be read. Nothing was changed. Try again.';
 const ALPACA_KEYS_REJECTED_ERROR = 'those Alpaca keys were refused or could not be read';
 const ALPACA_LIVE_KEYS_ERROR = 'only Alpaca paper keys may be connected here';
+const STARTING_ERROR = 'The trader is starting and cannot answer yet. Try again in a moment.';
+const UNEXPECTED_ERROR = 'That did not work. Reload the page to see what was saved, then try again.';
+/** Statuses below this are the request's own fault, and their message says what is wrong with it. */
+const SERVER_ERROR_STATUS = 500;
 const UNUSABLE_ACCOUNT_ERROR =
   'that account cannot be used: its saved connection details cannot be read. Nothing was changed.';
 
@@ -138,7 +146,6 @@ export interface AccountSummary {
   readonly connected: boolean;
   readonly needsReconnect: boolean;
   readonly executionMode: ExecutionMode;
-  /** An account that follows every Caller counts the whole roster. */
   readonly followedCallerCount: number;
 }
 
@@ -177,6 +184,8 @@ export interface ServerDeps {
   readonly executionMode: TradeExecutionMode;
   /** Null on a deployment without Alpaca keys. */
   readonly alpaca: { readonly client: AlpacaHttpClient; readonly ownerEmail: string | null } | null;
+  /** False until the database is ready for this version: every route answers 503. Always ready when absent. */
+  readonly isReady?: () => boolean;
 }
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
@@ -200,12 +209,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     }
   });
 
-  // Fastify would answer with the error's own message, and a failed query's repeats its values.
-  fastify.setErrorHandler((err: FastifyError, request, reply) => {
-    if (err.statusCode !== undefined && err.statusCode < 500) return reply.send(err);
-    log.error('request failed', { route: request.routeOptions.url, error: databaseErrorReason(err) });
-    return reply.status(500).send({ error: 'Something went wrong. Try again.' });
+  fastify.addHook('onRequest', async (_request, reply) => {
+    if (deps.isReady?.() === false) return reply.status(503).send({ error: STARTING_ERROR });
   });
+  answerErrorsPlainly(fastify);
 
   registerAuth(fastify, deps.db);
 
@@ -378,25 +385,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       log.warn('Alpaca paper account read failed', { error: (err as Error).message });
       return reply.status(502).send({ error: ALPACA_READ_FAILED_ERROR });
     }
-    const added = await deps.db.ensureAlpacaPaperAccount(account.userId, account.id, {
+    const added = await deps.db.ensureAlpacaPaperAccount(account.userId, {
       externalAccountId: remote.id,
       accountNumber: remote.account_number,
     });
     deps.brokers.drop(added.id);
     connections.invalidate(added.id);
-    const { accounts: listings } = await deps.db.listAccounts(account.userId);
-    const listing = listings.find(({ account: row }) => row.id === added.id);
-    const summary: AlpacaAccountSummary = {
-      id: added.id,
-      label: added.label,
-      institution: added.institution,
-      isPaper: added.isPaper,
-      connected: listing?.connected ?? true,
-      needsReconnect: added.needsReconnect,
-      executionMode: listing?.executionMode ?? 'approval',
-      followedCallerCount: 0,
-      externalAccountId: added.externalAccountId ?? remote.id,
-    };
+    const summary = await alpacaSummary(deps, added, remote.id);
     log.info('Alpaca paper account provisioned', { userId: account.userId, accountId: added.id });
     return reply.send({ account: summary });
   });
@@ -422,30 +417,14 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       log.warn('Alpaca key validation failed', { error: (err as Error).message });
       return reply.status(403).send({ error: ALPACA_KEYS_REJECTED_ERROR });
     }
-    const added = await deps.db.ensureAlpacaPaperAccount(account.userId, account.id, {
-      externalAccountId: remote.id,
-      accountNumber: remote.account_number,
-    });
-    await deps.db.saveAlpacaCredentials(added.id, {
-      apiKey: parsed.data.apiKey,
-      apiSecret: parsed.data.apiSecret,
-      paper: true,
-    });
+    const added = await deps.db.ensureAlpacaPaperAccount(
+      account.userId,
+      { externalAccountId: remote.id, accountNumber: remote.account_number },
+      { apiKey: parsed.data.apiKey, apiSecret: parsed.data.apiSecret, paper: true }
+    );
     deps.brokers.drop(added.id);
     connections.invalidate(added.id);
-    const { accounts: listings } = await deps.db.listAccounts(account.userId);
-    const listing = listings.find(({ account: row }) => row.id === added.id);
-    const summary: AlpacaAccountSummary = {
-      id: added.id,
-      label: added.label,
-      institution: added.institution,
-      isPaper: added.isPaper,
-      connected: listing?.connected ?? true,
-      needsReconnect: added.needsReconnect,
-      executionMode: listing?.executionMode ?? 'approval',
-      followedCallerCount: 0,
-      externalAccountId: added.externalAccountId ?? remote.id,
-    };
+    const summary = await alpacaSummary(deps, added, remote.id);
     log.info('Alpaca paper account connected with user keys', { userId: account.userId, accountId: added.id });
     return reply.send({ account: summary });
   });
@@ -515,6 +494,15 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const broker = await connectedBrokerTools(deps, account);
     if (broker === null) {
       return reply.status(409).send({ error: notConnectedError(deps, account) });
+    }
+
+    // The settings may have changed while it waited. It goes on waiting: the
+    // user is one setting away from being able to approve it.
+    if (pending.order.side === 'buy') {
+      const refusal = await buyRefusal(deps, account.id, pending.order);
+      if (refusal !== null) {
+        return reply.status(409).send({ error: `${refusal}. ${APPROVE_AGAIN}`, code: STILL_PENDING_CODE });
+      }
     }
 
     const result = needsFreshQuote(pending.order)
@@ -638,11 +626,21 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     const account = requireAccount(request);
     const parsed = FollowingSaveSchema.safeParse(request.body);
     if (!parsed.success) {
-      return reply.status(400).send({ error: 'body must be { followedCallerIds: string[] | null }' });
+      return reply.status(400).send({ error: 'body must be { followedCallerIds: string[] }, each the id of a Caller' });
     }
     return reply.send({
       settings: await deps.db.saveFollowing(account.id, parsed.data.followedCallerIds),
     });
+  });
+
+  // The trading switch alone: it works without a save, and a save never moves it.
+  fastify.post('/api/settings/trading', async (request, reply) => {
+    const account = requireAccount(request);
+    const parsed = TradingSwitchSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'body must be { enabled: boolean }' });
+    }
+    return reply.send({ settings: await deps.db.setTradingEnabled(account.id, parsed.data.enabled) });
   });
 
   // ---- Portfolio ------------------------------------------------------------------
@@ -825,8 +823,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         // and carries no positions, so the page does not zero the card or
         // blame Robinhood. One sooner read follows; the regular tick keeps
         // trying after that, and a good read clears the notice.
-        const message = err instanceof BrokerBusyError ? err.message : (err as Error).message;
-        sendPerformance({ positions: null, error: message });
+        sendPerformance({ positions: null, error: readFailure(account, err) });
         if (err instanceof BrokerBusyError && !retriedBusy && !finished) {
           retriedBusy = true;
           busyRetry = setTimeout(() => {
@@ -895,6 +892,32 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 }
 
 // =============================================================================
+// Errors
+// =============================================================================
+
+/** Whatever a route throws reaches the page as a sentence. What went wrong inside goes to the log alone. */
+function answerErrorsPlainly(fastify: FastifyInstance): void {
+  fastify.setErrorHandler((err: Error & { readonly statusCode?: number }, request, reply) => {
+    if (err instanceof SettingsRuleError) return reply.status(400).send({ error: err.message });
+    if (err instanceof DatabaseError) return reply.status(503).send({ error: err.message });
+    if (err.statusCode !== undefined && err.statusCode < SERVER_ERROR_STATUS) {
+      return reply.status(err.statusCode).send({ error: err.message });
+    }
+    log.error('request failed', { method: request.method, route: request.routeOptions.url, ...errorFields(err) });
+    return reply.status(SERVER_ERROR_STATUS).send({ error: UNEXPECTED_ERROR });
+  });
+}
+
+/** Why an account's figures could not be read, for the page. A broker's raw answer stays in the log. */
+function readFailure(account: AccountRow, err: unknown): string {
+  if (err instanceof DatabaseError || err instanceof BrokerUnavailableError || err instanceof BrokerBusyError) {
+    return err.message;
+  }
+  log.warn('account could not be read', { accountId: account.id, error: errorText(err) });
+  return `${account.label} did not answer. Its figures come back on their own once it does.`;
+}
+
+// =============================================================================
 // Accounts
 // =============================================================================
 
@@ -904,8 +927,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
  */
 async function listAccounts(deps: ServerDeps, user: AuthUser, selected: AccountRow): Promise<AccountsResponse> {
   const { accounts: listings, unusable } = await deps.db.listAccounts(selected.userId);
-  const followsEveryone = listings.some((listing) => listing.followedCallerIds === null);
-  const rosterSize = followsEveryone ? (await deps.db.listCallers()).length : 0;
 
   const brokers: BrokerEntry[] = [];
   const alpacaAccounts: Record<string, AlpacaAccountSummary> = {};
@@ -920,7 +941,7 @@ async function listAccounts(deps: ServerDeps, user: AuthUser, selected: AccountR
       connected,
       needsReconnect: account.needsReconnect,
       executionMode,
-      followedCallerCount: followedCallerIds?.length ?? rosterSize,
+      followedCallerCount: followedCallerIds.length,
     };
     switch (account.adapter) {
       case 'robinhood':
@@ -942,6 +963,23 @@ async function listAccounts(deps: ServerDeps, user: AuthUser, selected: AccountR
     brokers,
     ...(unusable.length > 0 ? { unusableAccounts: unusable } : {}),
     canConnectAlpacaPaper: alpacaFor(deps, user) !== null,
+  };
+}
+
+/** What an Alpaca account that was just added or connected again looks like in the account list. */
+async function alpacaSummary(deps: ServerDeps, added: AccountRow, externalAccountId: string): Promise<AlpacaAccountSummary> {
+  const { accounts } = await deps.db.listAccounts(added.userId);
+  const listing = accounts.find(({ account }) => account.id === added.id);
+  return {
+    id: added.id,
+    label: added.label,
+    institution: added.institution,
+    isPaper: added.isPaper,
+    connected: listing?.connected ?? true,
+    needsReconnect: added.needsReconnect,
+    executionMode: listing?.executionMode ?? 'approval',
+    followedCallerCount: listing?.followedCallerIds.length ?? 0,
+    externalAccountId: added.externalAccountId ?? externalAccountId,
   };
 }
 
@@ -973,21 +1011,9 @@ const notConnectedError = (deps: ServerDeps, account: AccountRow): string =>
     ? `${account.label} is not connected`
     : `${account.label} is not available on this deployment`;
 
-/** What a portfolio or positions read answers when the broker call failed. */
-function brokerReadFailure(
-  account: AccountRow,
-  err: unknown
-): { statusCode: number; body: { error: string; detail?: string } } {
-  // A 429 is a pause. Naming Robinhood here is how an Alpaca paper account
-  // was left saying Robinhood was down after the positions read had moved on.
-  if (err instanceof BrokerBusyError) return { statusCode: 429, body: { error: err.message } };
-  return {
-    statusCode: 503,
-    body: {
-      error: account.adapter === 'robinhood' ? 'robinhood unavailable' : 'broker unavailable',
-      detail: err instanceof Error ? err.message : String(err),
-    },
-  };
+/** What a portfolio or positions read answers when the broker call failed. A 429 is a pause, and the page reads again. */
+function brokerReadFailure(account: AccountRow, err: unknown): { statusCode: number; body: { error: string } } {
+  return { statusCode: err instanceof BrokerBusyError ? 429 : 503, body: { error: readFailure(account, err) } };
 }
 
 // =============================================================================
@@ -1027,6 +1053,27 @@ async function parkedOrderStillHeld(
   return quantity < 1 ? null : { ...order, quantity, lots };
 }
 
+/** Why the account's settings, as they are now, do not allow this held buy, or why they could not be read. */
+async function buyRefusal(deps: ServerDeps, accountId: string, held: SubmittedOrder): Promise<string | null> {
+  try {
+    return entryRefusal(await deps.db.getSettings(accountId), held.isRisky === true)?.reason ?? null;
+  } catch (err) {
+    return errorText(err).replace(/\.$/, '');
+  }
+}
+
+/** A held buy at its stated price. One from a risky callout is cut to the account's risky limit as it is now. */
+async function buyWithinLimits(
+  deps: ServerDeps,
+  accountId: string,
+  held: SubmittedOrder,
+  broker: Broker
+): Promise<SubmittedOrder> {
+  if (held.isRisky !== true) return held;
+  const [settings, account] = await Promise.all([deps.db.getSettings(accountId), broker.getAccount()]);
+  return withinRiskyLimit(held, riskyLimitUsd(settings, account));
+}
+
 /** Null when the trade was already approved or rejected by the time this got to it. */
 type ApprovalResult = { readonly decision: Decision } | null;
 
@@ -1040,8 +1087,19 @@ async function approveAsHeld(
 ): Promise<ApprovalResult | { readonly stillPending: string }> {
   let order: SubmittedOrder | null;
   try {
-    order = await parkedOrderStillHeld(deps, accountId, held, broker);
+    order =
+      held.side === 'buy'
+        ? await buyWithinLimits(deps, accountId, held, broker)
+        : await parkedOrderStillHeld(deps, accountId, held, broker);
   } catch (err) {
+    if (err instanceof CapitalConstraintError) {
+      return closeWithoutSending(deps, accountId, pending, {
+        ...tradeFailure(err),
+        reason: err.message,
+        order: held,
+        approvedAt: new Date().toISOString(),
+      });
+    }
     return { stillPending: `${errorText(err)}. ${APPROVE_AGAIN}` };
   }
   if (order === null) {
@@ -1118,18 +1176,13 @@ async function claimAndSubmit(
   if (!(await deps.db.claimPendingApproval(accountId, messageId, toSubmit, approvedAt))) return null;
 
   const outcome = await submitClaimed(deps, accountId, held, toSubmit, broker, approvedAt);
-  try {
-    await deps.db.settleClaimedApproval(accountId, messageId, outcome);
-  } catch (err) {
-    log.error('approved trade could not be saved; its row says the order state is unknown', {
-      accountId,
-      messageId,
-      outcome: outcome.kind,
-      orderId: outcome.order?.orderId,
-    });
-    throw err;
-  }
-  return announce(deps, accountId, pending, outcome);
+  const isSaved = await saveSentOrder(
+    () => deps.db.settleClaimedApproval(accountId, messageId, outcome),
+    { accountId, messageId, orderId: outcome.order?.orderId },
+    () => announce(deps, accountId, pending, outcome)
+  );
+  // Until it is saved the row says the order's state is unknown, and so does the page.
+  return announce(deps, accountId, pending, isSaved ? outcome : unknownOrder(toSubmit, approvedAt));
 }
 
 async function submitClaimed(
@@ -1155,7 +1208,8 @@ async function submitClaimed(
       approvedAt,
     };
   } catch (err) {
-    return { ...tradeFailure(err), reason: errorText(err), order: held, approvedAt };
+    const order = err instanceof OrderUnconfirmedError ? toSubmit : held;
+    return { ...tradeFailure(err), reason: errorText(err), order, approvedAt };
   }
 }
 

@@ -20,10 +20,10 @@ import {
   type RiskCheck,
   type SubmittedOrder,
 } from '../../shared/types.js';
-import { BrokerUnavailableError } from '../broker/errors.js';
+import { BrokerUnavailableError, OrderUnconfirmedError } from '../broker/errors.js';
 import { instrumentOf } from '../broker/instrument.js';
-import type { Broker, BrokerPosition, PlacedOrder } from '../broker/types.js';
-import { openOptionPosition } from '../lots.js';
+import type { Broker, BrokerAccount, BrokerPosition, PlacedOrder } from '../broker/types.js';
+import { isFullClose, openOptionPosition } from '../lots.js';
 
 const log = createLogger('trader:pipeline');
 
@@ -55,6 +55,14 @@ export class ParseInconsistencyError extends Error {
   }
 }
 
+/** Not even one share or contract fits what the account allows a risky trade to cost. */
+export class RiskyOverLimitError extends CapitalConstraintError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RiskyOverLimitError';
+  }
+}
+
 /** Thrown when a buy has neither a stated price nor a usable quote to set one from. */
 export class NoQuoteError extends Error {
   constructor(message: string) {
@@ -63,14 +71,17 @@ export class NoQuoteError extends Error {
   }
 }
 
-export const brokerErrorCode = (err: unknown): 'broker_unavailable' | 'execution_error' =>
-  err instanceof BrokerUnavailableError ? 'broker_unavailable' : 'execution_error';
+export function brokerErrorCode(err: unknown): 'broker_unavailable' | 'order_unknown' | 'execution_error' {
+  if (err instanceof OrderUnconfirmedError) return 'order_unknown';
+  return err instanceof BrokerUnavailableError ? 'broker_unavailable' : 'execution_error';
+}
 
 /** How an error from sizing, pricing or placing an order is recorded on the trade. */
 export function tradeFailure(err: unknown): {
   readonly kind: Extract<Decision['kind'], 'risk_rejected' | 'execution_failed'>;
   readonly code: NonNullable<Decision['code']>;
 } {
+  if (err instanceof RiskyOverLimitError) return { kind: 'risk_rejected', code: 'risky_over_limit' };
   if (err instanceof CapitalConstraintError) return { kind: 'risk_rejected', code: 'insufficient_capital' };
   if (err instanceof ParseInconsistencyError) return { kind: 'risk_rejected', code: 'parse_inconsistent' };
   if (err instanceof NoQuoteError) return { kind: 'risk_rejected', code: 'no_quote' };
@@ -188,41 +199,57 @@ function requireOneShare(symbol: string, shares: number, price: number, buyingPo
   );
 }
 
-type ContractCaps = Pick<ResolvedTradeSettings, 'maxSingleContractPct' | 'optionsFullPct'>;
+type RiskyLimits = Pick<ResolvedTradeSettings, 'riskyMaxPct' | 'riskyMaxUsd'>;
+
+/** The most one risky trade may cost on this account: the lower of its two limits. */
+export function riskyLimitUsd({ riskyMaxPct, riskyMaxUsd }: RiskyLimits, account: BrokerAccount): number {
+  const accountValueUsd = account.portfolioValueUsd || account.buyingPowerUsd;
+  // Neither limit set buys nothing: the settings do not allow that together with risky trades.
+  if (riskyMaxPct === null) return riskyMaxUsd ?? 0;
+  return Math.min((accountValueUsd * riskyMaxPct) / 100, riskyMaxUsd ?? Infinity);
+}
 
 /**
- * Cut a contract count to the options ceiling (optionsFullPct) and to
- * `budgetUsd` when that is lower. Either one still
- * allows a single contract. Throws when one contract alone breaks the single-contract
- * cap: that prevents tiny but over-weighted positions (e.g. a $3 premium on a
- * $5,000 account = 6% per contract).
+ * A risky buy cut to what fits in `limitUsd`. Unlike an ordinary buy it is
+ * never rounded up to one contract: throws when not even one fits.
+ */
+export function withinRiskyLimit(order: SubmittedOrder, limitUsd: number): SubmittedOrder {
+  const isOption = order.assetType === 'option';
+  const unitCostUsd = (order.limitPrice ?? Infinity) * (isOption ? SHARES_PER_CONTRACT : 1);
+  const fits = Math.floor(limitUsd / unitCostUsd);
+  if (fits < 1) {
+    throw new RiskyOverLimitError(
+      `1 ${isOption ? 'contract' : 'share'} of ${order.symbol} costs $${unitCostUsd.toFixed(2)}. ` +
+        `Your risky limit is $${limitUsd.toFixed(2)}`
+    );
+  }
+  return fits < order.quantity ? { ...order, quantity: fits } : order;
+}
+
+/**
+ * Cut a contract count to `budgetUsd`, which always allows a single contract.
+ * Throws when one contract alone breaks the single-contract cap: that prevents
+ * tiny but over-weighted positions (e.g. a $3 premium on a $5,000 account = 6%
+ * per contract).
  */
 export function capContracts(
   symbol: string,
   contracts: number,
   premium: number,
   buyingPower: number,
-  caps: ContractCaps,
-  budgetUsd = Infinity
+  maxSingleContractPct: number,
+  budgetUsd: number
 ): number {
   const contractCost = premium * SHARES_PER_CONTRACT;
   const singleContractPct = (contractCost / buyingPower) * 100;
-  if (singleContractPct > caps.maxSingleContractPct) {
+  if (singleContractPct > maxSingleContractPct) {
     throw new CapitalConstraintError(
       `1 ${symbol} contract costs $${contractCost.toFixed(2)} ` +
       `(${singleContractPct.toFixed(1)}% of $${buyingPower.toFixed(0)} buying power), ` +
-      `exceeds MAX_SINGLE_CONTRACT_PCT (${caps.maxSingleContractPct}%) — trade skipped`
+      `more than your ${maxSingleContractPct}% limit for a single contract — trade skipped`
     );
   }
-
-  const maxUsd = Math.min(budgetUsd, (buyingPower * caps.optionsFullPct) / 100);
-  const hardMax = Math.max(1, Math.floor(maxUsd / contractCost));
-  if (contracts <= hardMax) return contracts;
-  log.warn('capping contracts to hard max', {
-    symbol, requested: contracts, capped: hardMax,
-    maxUsd: `$${maxUsd.toFixed(2)}`,
-  });
-  return hardMax;
+  return Math.min(contracts, Math.max(1, Math.floor(budgetUsd / contractCost)));
 }
 
 /** Resolve the contract count for an options order. Read-only broker calls. */
@@ -239,7 +266,7 @@ export async function sizeOptionsOrder(
   const option = callout.option!;
 
   if (side === 'sell') {
-    return sizeOptionExit(symbol, callout, broker, heldContracts);
+    return sizeOptionExit(symbol, callout, broker, risk.closeOrTrimPct, heldContracts);
   }
 
   // Adds ("averaging down") extend a position; with none held there is
@@ -260,17 +287,16 @@ export async function sizeOptionsOrder(
   if (premium === null) {
     throw new NoQuoteError(`no price to size ${symbol} ${optionLabel(option)} from — buy skipped`);
   }
-  const contractCost = premium * SHARES_PER_CONTRACT;
-
   const contracts = capContracts(
     symbol,
-    budgetedContracts(symbol, option, risk, buyingPower, contractCost),
+    Infinity,
     premium,
     buyingPower,
-    risk
+    risk.maxSingleContractPct,
+    tradeBudgetUsd(risk, buyingPower)
   );
 
-  const actualCost = contracts * contractCost;
+  const actualCost = contracts * premium * SHARES_PER_CONTRACT;
   const actualPct = (actualCost / buyingPower * 100).toFixed(2);
   log.info('options position sized', {
     symbol,
@@ -284,34 +310,11 @@ export async function sizeOptionsOrder(
   return contracts;
 }
 
-/**
- * Contracts the size percentage buys. A budget below one contract still buys
- * one: capContracts decides whether a single contract is too much.
- */
-function budgetedContracts(
-  symbol: string,
-  option: OptionContract,
-  risk: RiskAllow,
-  buyingPower: number,
-  contractCost: number
-): number {
-  const notionalBudget = buyingPower * risk.portfolioPct / 100;
-  const contracts = Math.floor(notionalBudget / contractCost);
-  if (contracts >= 1) return contracts;
-  log.info('target budget sub-threshold: falling back to 1 contract', {
-    symbol,
-    strike: option.strike,
-    notionalBudget: `$${notionalBudget.toFixed(2)}`,
-    contractCost: `$${contractCost.toFixed(2)}`,
-    portfolioPct: `${risk.portfolioPct.toFixed(2)}%`,
-  });
-  return 1;
-}
-
 async function sizeOptionExit(
   symbol: string,
   callout: Callout,
   broker: Broker,
+  closeOrTrimPct: number | null,
   callerHeld?: number
 ): Promise<number> {
   const option = callout.option!;
@@ -326,7 +329,7 @@ async function sizeOptionExit(
     );
   }
 
-  const requested = resolveExitContracts(callout, heldContracts);
+  const requested = resolveExitContracts(callout, heldContracts, closeOrTrimPct);
   const contracts = Math.min(requested, heldContracts);
 
   if (contracts < 1) {
@@ -356,7 +359,11 @@ async function sizeOptionExit(
  * not here; `approval` is a gate on how a trade reaches this function, not on
  * the write.
  */
-export async function submitOrder(order: SubmittedOrder, broker: Broker): Promise<PlacedOrder> {
+export async function submitOrder(
+  order: SubmittedOrder,
+  broker: Broker,
+  clientOrderId?: string
+): Promise<PlacedOrder> {
   if (order.side === 'buy' && (order.orderType !== 'limit' || order.limitPrice === null)) {
     throw new Error(`refusing to buy ${order.symbol} with no limit price: a buy never goes out at market`);
   }
@@ -366,6 +373,7 @@ export async function submitOrder(order: SubmittedOrder, broker: Broker): Promis
     quantity: order.quantity,
     type: order.orderType,
     ...(order.limitPrice !== null ? { limitPrice: order.limitPrice } : {}),
+    ...(clientOrderId !== undefined ? { clientOrderId } : {}),
   });
 }
 
@@ -377,7 +385,10 @@ async function findOpenOptionPosition(
   return openOptionPosition(await broker.getPositions('option'), symbol, option);
 }
 
-function resolveExitContracts(callout: Callout, heldContracts: number): number {
+function resolveExitContracts(callout: Callout, heldContracts: number, closeOrTrimPct: number | null): number {
+  if (closeOrTrimPct !== null && !isFullClose(callout.exitPortion, callout.tickerOnlyExit)) {
+    return trimContracts(heldContracts, closeOrTrimPct);
+  }
   if (callout.exitPortion) return unitsForPortion(callout.exitPortion, heldContracts);
   // "Out of NBIS" is a full exit, whatever count the model also extracted.
   if (callout.tickerOnlyExit) return heldContracts;
@@ -390,6 +401,16 @@ function resolveExitContracts(callout: Callout, heldContracts: number): number {
     case null:
       return 1;
   }
+}
+
+/**
+ * What a trim sells at the account's own percentage: at least one contract, and
+ * never the last one, which stays until the Caller is fully out.
+ * ponytail: the fraction rounded away is not carried to the next trim. Upgrade
+ * path: keep it on the position once caller_positions is written.
+ */
+export function trimContracts(held: number, closeOrTrimPct: number): number {
+  return Math.min(Math.max(1, unitsForPortion({ kind: 'fraction', value: closeOrTrimPct / 100 }, held)), held - 1);
 }
 
 /** Absorbs float error: 3 × (1/3) must sell 1, not 0. */

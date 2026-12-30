@@ -65,6 +65,8 @@ export interface OptionPositionsResult {
 
 export interface OptionOrder extends OptionContract {
   readonly orderId: string | null;
+  /** The ref_id we sent with it; null when the row does not carry one. */
+  readonly clientOrderId?: string | null;
   readonly symbol: string;
   readonly side: OrderSide;
   /** Robinhood order state: 'filled', 'cancelled', 'queued', … */
@@ -120,6 +122,8 @@ export interface PlaceOrderArgs {
   readonly quantity: number;
   readonly limitPrice?: number;
   readonly timeInForce?: TimeInForce;
+  /** Sent as ref_id; a new one when absent. */
+  readonly clientOrderId?: string;
 }
 
 /** Broker acknowledgement of a placed order — equity and options alike. */
@@ -139,6 +143,8 @@ export interface PlaceOptionsOrderArgs extends OptionContract {
   /** Trigger for a stop_market sell. Required when orderType is stop_market. */
   readonly stopPrice?: number;
   readonly timeInForce?: TimeInForce;
+  /** Sent as ref_id; a new one when absent. */
+  readonly clientOrderId?: string;
 }
 
 // ---- OAuth persistence -------------------------------------------------------

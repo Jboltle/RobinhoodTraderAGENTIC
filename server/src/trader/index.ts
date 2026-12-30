@@ -27,8 +27,10 @@ const log = createLogger('trader');
 async function main(): Promise<void> {
   assertConfigValid();
 
-  // Additive columns this code reads (db/startupSchema.ts), before any read.
-  await ensureTraderSchema();
+  // Without this a rejection nobody waits for (a dropped connection in the
+  // background) ends the process, and Max Loss with it.
+  process.on('unhandledRejection', (reason) => log.error('unhandled rejection', errorFields(reason)));
+
   const db = createTraderDb();
   const events = new TraderEvents();
   const alpacaClient = createAlpaca({
@@ -68,7 +70,9 @@ async function main(): Promise<void> {
     futuresCallers: expansions.futuresCallersConfigured(),
   });
 
+  let isReady = false;
   const fastify = buildServer({
+    isReady: () => isReady,
     db,
     events,
     brokers,
@@ -88,6 +92,12 @@ async function main(): Promise<void> {
     port: config.traderPort,
     instanceId: INSTANCE_ID,
   });
+
+  // Additive columns this code reads (db/startupSchema.ts), before any read.
+  // Until it is through, every route answers that the trader is starting.
+  await ensureTraderSchema();
+  isReady = true;
+  log.info('trader ready');
 
   // Warm every connected account's session before the first callout arrives.
   // Contained: a bad first query must not take the already-listening process

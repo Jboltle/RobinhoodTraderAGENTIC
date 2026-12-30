@@ -2,6 +2,7 @@ import { flattenEnvelope } from '../../shared/embedText.js';
 import { checkDailyLoss, dailyLossEnabled, dailyLossLimitUsd, DayStartBuyingPower } from '../dailyLoss.js';
 import { createLogger } from '../../shared/logger.js';
 import {
+  isRiskyCallout,
   optionLabel,
   type Callout,
   type CalloutParser,
@@ -15,12 +16,12 @@ import {
 import { trackCallout } from '../book/track.js';
 import type { MessageDisposition, TraderDb } from '../db.js';
 import type { TraderEvents } from '../events.js';
-import { BrokerUnavailableError, SymbolNotFoundError } from '../broker/errors.js';
+import { BrokerUnavailableError, OrderUnconfirmedError, SymbolNotFoundError } from '../broker/errors.js';
 import { instrumentOf } from '../broker/instrument.js';
 import { executionModeFor } from '../broker/paperAccount.js';
 import type { QuoteSource } from '../broker/quotes.js';
 import { supportedAccounts, type McpRegistry } from '../broker/registry.js';
-import type { AccountRow, Broker } from '../broker/types.js';
+import type { AccountRow, Broker, BrokerAccount } from '../broker/types.js';
 import {
   allocateFifo,
   entryMismatch,
@@ -31,17 +32,20 @@ import {
 } from '../lots.js';
 import { stubFuturesDecisionReason } from '../expansion/futures/module.js';
 import { createExpansionRegistry, type ExpansionRegistry } from '../expansion/registry.js';
+import { saveSentOrder } from '../sentOrders.js';
 import { cancelStops } from '../stops.js';
 import { callerExitPortion } from './callerExit.js';
 import { REVIEW_MIN } from './decide.js';
 import {
   CapitalConstraintError,
   brokerErrorCode,
+  riskyLimitUsd,
   tradeBudgetUsd,
   sizeEquityOrder,
   sizeOptionsOrder,
   submitOrder,
   tradeFailure,
+  withinRiskyLimit,
   type RiskAllow,
 } from './execute.js';
 import { stripMarkdown } from './parseCallout.js';
@@ -58,6 +62,12 @@ const OPTION_CONTEXT = /\bcalls?\b|\bputs?\b|\b\d+(?:\.\d+)?\s?[cp]\b/i;
 /** First buying power each account showed today: the base of a percent daily loss limit. */
 const dayStartBuyingPower = new DayStartBuyingPower();
 
+/**
+ * How long the next callout waits for this one's accounts. One that takes
+ * longer (a broker that does not answer) finishes on its own queue meanwhile.
+ */
+const ACCOUNTS_WAIT_MS = 5_000;
+
 export interface PipelineDeps {
   readonly parser: CalloutParser;
   readonly db: TraderDb;
@@ -69,6 +79,8 @@ export interface PipelineDeps {
   readonly executionMode: TradeExecutionMode;
   /** Defaults to a registry with FUTURES_CALLER_IDS from config when omitted (tests). */
   readonly expansions?: ExpansionRegistry;
+  /** Defaults to ACCOUNTS_WAIT_MS; injected in tests. */
+  readonly accountsWaitMs?: number;
 }
 
 export interface ProcessOptions {
@@ -131,17 +143,15 @@ export function createMessageProcessor(deps: PipelineDeps): MessageProcessor {
       }
 
       // Roster upsert at ingest, once globally: the Caller's identity rides
-      // every envelope, so the picker stays current without maintenance.
-      await deps.db
-        .upsertCaller({
-          authorId: envelope.authorId,
-          displayName: envelope.authorName,
-          avatarUrl: envelope.authorAvatarUrl,
-          lastSeenAt: envelope.timestamp,
-        })
-        .catch((err: unknown) =>
-          log.warn('could not upsert caller', { authorId: envelope.authorId, error: errMsg(err) })
-        );
+      // every envelope, so the picker stays current without maintenance. A
+      // failure fails the message, which the poller then retries: without the
+      // Caller's id nobody can be found to follow them.
+      const callerId = await deps.db.upsertCaller({
+        authorId: envelope.authorId,
+        displayName: envelope.authorName,
+        avatarUrl: envelope.authorAvatarUrl,
+        lastSeenAt: envelope.timestamp,
+      });
 
       const parsed = await resolveCallout(envelope, deps, options);
 
@@ -159,23 +169,28 @@ export function createMessageProcessor(deps: PipelineDeps): MessageProcessor {
         return;
       }
 
-      const settled = await Promise.allSettled(
-        accounts.map((account) =>
-          queueForAccount(account.id, () => runForAccount(account, envelope, parsed, deps))
+      const runs = accounts.map((account) =>
+        queueForAccount(account.id, () => runForAccount(account, envelope, callerId, parsed, deps)).catch(
+          (err: unknown) =>
+            log.error('account pipeline crashed', {
+              accountId: account.id,
+              messageId: envelope.messageId,
+              error: errMsg(err),
+            })
         )
       );
-
-      for (const [index, result] of settled.entries()) {
-        if (result.status === 'rejected') {
-          log.error('account pipeline crashed', {
-            accountId: accounts[index]?.id,
-            messageId: envelope.messageId,
-            error: errMsg(result.reason),
-          });
-        }
-      }
+      await settledWithin(runs, deps.accountsWaitMs ?? ACCOUNTS_WAIT_MS);
     },
   };
+}
+
+async function settledWithin(runs: readonly Promise<unknown>[], limitMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise((resolve) => {
+    timer = setTimeout(resolve, limitMs);
+  });
+  await Promise.race([Promise.all(runs), limit]);
+  clearTimeout(timer);
 }
 
 // =============================================================================
@@ -256,7 +271,9 @@ async function resolveCallout(
     callout = { ...callout, reviewReason: [callout.reviewReason, mismatch].filter(Boolean).join('; ') };
   }
 
-  await setDisposition(deps, envelope.messageId, 'callout', callout);
+  // Not setDisposition: once an account trades, only this saved verdict keeps a
+  // later pass from trading the message again, so without it nothing goes on.
+  await deps.db.setMessageDisposition(envelope.messageId, 'callout', callout);
   // The shared book records the Caller's entry or exit once per message,
   // before the per-account fan-out: tracking never depends on anyone trading.
   // A buy whose contract failed the mismatch check is not tracked.
@@ -389,7 +406,7 @@ async function setDisposition(
   disposition: MessageDisposition,
   parse: Callout | null = null
 ): Promise<void> {
-  // A failed write costs the recorded verdict and the feed entry, not the trade.
+  // A failed write costs the recorded verdict and the feed entry; none of these verdicts trades.
   await deps.db.setMessageDisposition(messageId, disposition, parse).catch((err: unknown) => {
     log.error('could not persist disposition', {
       messageId,
@@ -415,6 +432,8 @@ async function setDisposition(
 export async function runForAccount(
   account: AccountRow,
   envelope: DiscordEnvelope,
+  /** Who posted it, as followedCallerIds names them. */
+  callerId: string,
   parsed: ParsedCallout,
   deps: PipelineDeps
 ): Promise<Decision | null> {
@@ -430,8 +449,7 @@ export async function runForAccount(
   const needsApproval = approvalRequired(settings, deps.executionMode, account);
 
   // ---- 0. Following gate ---------------------------------------------------
-  // null = follow everyone (default); otherwise the list is exhaustive.
-  if (settings.followedCallerIds !== null && !settings.followedCallerIds.includes(envelope.authorId)) {
+  if (!settings.followedCallerIds.includes(callerId)) {
     deps.events.emitStage(accountId, {
       messageId: envelope.messageId,
       ticker: null,
@@ -650,10 +668,11 @@ export async function runForAccount(
   // so they should still work when cash is zero or unavailable.
   const needsBuyingPower = side !== 'sell';
   let buyingPower = 0;
+  let brokerAccount: BrokerAccount | null = null;
   if (needsBuyingPower) {
     try {
-      const account = await broker.getAccount();
-      buyingPower = account.buyingPowerUsd;
+      brokerAccount = await broker.getAccount();
+      buyingPower = brokerAccount.buyingPowerUsd;
     } catch (err) {
       return finalize(accountId, deps, {
         ...base,
@@ -709,6 +728,7 @@ export async function runForAccount(
   // Sizing runs in both modes: it only reads from the broker, and a parked
   // trade that cannot say how many shares it is worth is not something anyone
   // can meaningfully approve.
+  let sent: SubmittedOrder | null = null;
   try {
     if (risk.assetType === 'option' && side === 'sell' && callout.option && !needsApproval) {
       await cancelUnfilledEntries(deps, accountId, broker, symbol, callout.option);
@@ -747,7 +767,8 @@ export async function runForAccount(
     const links = sellLots?.kind === 'sized' ? allocateFifo(sellLots.lots, quantity) : undefined;
 
     const pricedLimit = side === 'sell' && callout.limitPrice !== null;
-    const sized: SubmittedOrder = {
+    const isRisky = side === 'buy' && isRiskyCallout(callout);
+    const usual: SubmittedOrder = {
       symbol,
       side,
       assetType: risk.assetType,
@@ -759,7 +780,10 @@ export async function runForAccount(
       status: null,
       ...(links && links.length > 0 ? { lots: links } : {}),
       ...(quotedLimit === null ? {} : { limitFromQuote: true, budgetUsd: tradeBudgetUsd(risk, buyingPower) }),
+      ...(isRisky ? { isRisky } : {}),
     };
+    const sized =
+      isRisky && brokerAccount !== null ? withinRiskyLimit(usual, riskyLimitUsd(settings, brokerAccount)) : usual;
 
     // Approval is the last gate: everything above has already passed, and the
     // row carries the sized order so the dashboard can show what is at stake.
@@ -785,6 +809,7 @@ export async function runForAccount(
     if (sized.assetType === 'option' && sized.side === 'sell') {
       await cancelStops(deps.db, accountId, broker, symbol, sized.option);
     }
+    sent = sized;
     const placed = await submitOrder(sized, broker);
     const order: SubmittedOrder = {
       ...sized,
@@ -807,6 +832,8 @@ export async function runForAccount(
       ...identity,
       ...tradeFailure(err),
       reason: errMsg(err),
+      // Named, so the user knows what to look for at the broker.
+      ...(err instanceof OrderUnconfirmedError ? { order: sent } : {}),
     });
   }
 }
@@ -1002,13 +1029,14 @@ async function finalize(accountId: string, deps: PipelineDeps, decision: Decisio
     ticker: decision.ticker,
     stage: 'done',
   });
-  await deps.db.recordDecision(accountId, decision).catch((err: unknown) =>
-    log.error('could not persist decision', {
-      accountId,
-      messageId: decision.messageId,
-      error: errMsg(err),
-    })
-  );
+  const save = (): Promise<void> => deps.db.recordDecision(accountId, decision);
+  if (decision.kind === 'submitted' || decision.code === 'order_unknown') {
+    await saveSentOrder(save, { accountId, messageId: decision.messageId, orderId: decision.order?.orderId });
+  } else {
+    await save().catch((err: unknown) =>
+      log.error('could not persist decision', { accountId, messageId: decision.messageId, error: errMsg(err) })
+    );
+  }
   deps.events.emitDecision(accountId, decision);
   log.info('pipeline complete', {
     accountId,
