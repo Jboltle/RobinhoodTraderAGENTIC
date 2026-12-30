@@ -26,3 +26,7 @@ it('boot adds the same columns as the unpriced callouts migration, so either may
 it('boot adds credentials_key_version like the migration, so either may run first', async () => {
   await bootMatchesMigrationFile('20261229230000_credentials_key_version');
 });
+
+it('boot adds the account-and-message key like the migration, so either may run first', async () => {
+  await bootMatchesMigrationFile('20261230021500_trades_account_message');
+});

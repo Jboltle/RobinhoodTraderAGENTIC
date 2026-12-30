@@ -7,7 +7,8 @@ import { recordSignals, type FeedChange } from './callerDirectory.js';
 import { postgresCallerTables } from './callerTables.js';
 import type { RefusedEvent } from './refusedAlerts.js';
 import { IDENTITY_FIELDS, type EventIdentity } from './reusedIds.js';
-import { callers, callerSignals, ingestEvents, ingestGaps, ingestStatus } from './schema.js';
+import { CALLER_ROSTER_PROBE_SQL, profileSource, type CallerRosterProbeRow } from './callerRoster.js';
+import { callers, callerSignals, ingestEvents, ingestGaps, ingestStatus, relaydeskCallers, type CallerRosterTable } from './schema.js';
 import { StoreError, toStoreError } from './storeError.js';
 import { isEntry, type IngestEvent, type IngestGap } from './types.js';
 
@@ -112,11 +113,15 @@ async function insertRefused(
   return inserted.map((row) => row.externalId);
 }
 
-async function readFeed(tx: Transaction, signalId: string | null): Promise<Pick<RefusedEvent, 'signalName' | 'callerName'>> {
+async function readFeed(
+  tx: Transaction,
+  roster: CallerRosterTable,
+  signalId: string | null
+): Promise<Pick<RefusedEvent, 'signalName' | 'callerName'>> {
   const [feed] = await tx
-    .select({ signalName: callerSignals.signalName, callerName: callers.displayName })
+    .select({ signalName: callerSignals.signalName, callerName: roster.displayName })
     .from(callerSignals)
-    .leftJoin(callers, eq(callers.id, callerSignals.callerId))
+    .leftJoin(roster, eq(roster.id, callerSignals.callerId))
     .where(eq(callerSignals.signalId, signalId ?? ''));
   return feed ?? { signalName: null, callerName: null };
 }
@@ -128,6 +133,7 @@ interface Connection {
 
 export class PostgresIngestStore implements IngestStore {
   private connection: Connection;
+  private roster: CallerRosterTable | undefined;
   private readonly reportedSignals = new Set<string | null>();
   private unreportedRefusals: RefusedEvent[] = [];
 
@@ -144,7 +150,10 @@ export class PostgresIngestStore implements IngestStore {
   async assertReady(): Promise<void> {
     try {
       await this.run(async (db) => {
-        for (const table of [callers, callerSignals, ingestEvents, ingestStatus, ingestGaps]) await db.select().from(table).limit(0);
+        const roster = await this.rosterTable(db);
+        for (const table of [roster, callerSignals, ingestEvents, ingestStatus, ingestGaps]) {
+          await db.select().from(table).limit(0);
+        }
       });
     } catch (err) {
       if (!(err instanceof StoreError) || !MISSING_SCHEMA_CODES.has(err.code ?? '')) throw err;
@@ -271,6 +280,15 @@ export class PostgresIngestStore implements IngestStore {
     );
   }
 
+  /** The table the worker fills. Cached: the split does not change while this process runs. */
+  private async rosterTable(db: PostgresJsDatabase): Promise<CallerRosterTable> {
+    if (this.roster) return this.roster;
+    const rows = await db.execute(sql.raw(CALLER_ROSTER_PROBE_SQL));
+    const source = profileSource((rows as unknown as CallerRosterProbeRow[])[0]);
+    this.roster = source === 'relaydesk_callers' ? relaydeskCallers : callers;
+    return this.roster;
+  }
+
   private saveStatus(values: { lastCheckedAt?: SQL; catchUpReached?: Date }): Promise<void> {
     return this.run(async (db) => {
       await db.insert(ingestStatus).values(values).onConflictDoUpdate({ target: ingestStatus.onlyRow, set: values });
@@ -280,7 +298,9 @@ export class PostgresIngestStore implements IngestStore {
   /** A signal the database refuses must not keep the event itself out. */
   private async recordSignals(events: readonly IngestEvent[]): Promise<void> {
     try {
-      const known = await this.run((db) => recordSignals(postgresCallerTables(db), events, this.onFeedChanges));
+      const known = await this.run(async (db) =>
+        recordSignals(postgresCallerTables(db, await this.rosterTable(db)), events, this.onFeedChanges)
+      );
       this.reportUnknownSignals(events.filter(({ signalId }) => signalId === null || !known.has(signalId)));
       return;
     } catch (err) {
@@ -323,7 +343,10 @@ export class PostgresIngestStore implements IngestStore {
   private async storeRefused(event: IngestEvent, { code }: StoreError): Promise<string[]> {
     const { externalId, signalId, raw } = event;
     const { storedIds, feed } = await this.run((db) =>
-      db.transaction(async (tx) => ({ storedIds: await insertRefused(tx, event, code), feed: await readFeed(tx, signalId) }))
+      db.transaction(async (tx) => ({
+        storedIds: await insertRefused(tx, event, code),
+        feed: await readFeed(tx, await this.rosterTable(tx), signalId),
+      }))
     );
     log.error('the database refused an event; stored as failed, without its content', {
       externalId,
