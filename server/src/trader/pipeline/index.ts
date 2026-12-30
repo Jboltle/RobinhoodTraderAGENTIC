@@ -16,11 +16,11 @@ import {
 import { trackCallout } from '../book/track.js';
 import type { MessageDisposition, TraderDb } from '../db.js';
 import type { TraderEvents } from '../events.js';
-import { OrderUnconfirmedError, SymbolNotFoundError } from '../broker/errors.js';
+import { syncAccountFills } from '../fills.js';
+import { SymbolNotFoundError } from '../broker/errors.js';
 import { executionModeFor } from '../broker/paperAccount.js';
 import { supportedAccounts, type McpRegistry } from '../broker/registry.js';
 import type { AccountRow, Broker, BrokerAccount } from '../broker/types.js';
-import { databaseErrorReason, saveFailure } from '../db/errors.js';
 import {
   UNKNOWN_CALLER,
   allocateFifo,
@@ -31,7 +31,7 @@ import {
 } from '../lots.js';
 import { stubFuturesDecisionReason } from '../expansion/futures/module.js';
 import { createExpansionRegistry, type ExpansionRegistry } from '../expansion/registry.js';
-import { saveSentOrder } from '../sentOrders.js';
+import { sendOrder, showNotSent } from '../sendOrder.js';
 import { cancelStops } from '../stops.js';
 import { callerExitPortion } from './callerExit.js';
 import { REVIEW_MIN } from './decide.js';
@@ -43,7 +43,6 @@ import {
   tradeBudgetUsd,
   sizeEquityOrder,
   sizeOptionsOrder,
-  submitOrder,
   tradeFailure,
   withinRiskyLimit,
   type RiskAllow,
@@ -727,10 +726,14 @@ export async function runForAccount(
   // Sizing runs in both modes: it only reads from the broker, and a parked
   // trade that cannot say how many shares it is worth is not something anyone
   // can meaningfully approve.
-  let sent: SubmittedOrder | null = null;
   try {
     if (risk.assetType === 'option' && side === 'sell' && callout.option && !needsApproval) {
       await cancelUnfilledEntries(deps, accountId, broker, symbol, callout.option);
+    }
+    if (risk.assetType === 'option' && side === 'sell') {
+      await syncAccountFills(account, deps, new Date()).catch((err: unknown) =>
+        log.warn('could not read recent fills before an exit', { accountId, symbol, error: errMsg(err) })
+      );
     }
     const sellLots =
       risk.assetType === 'option' && side === 'sell' && callout.option
@@ -809,31 +812,22 @@ export async function runForAccount(
     if (sized.assetType === 'option' && sized.side === 'sell') {
       await cancelStops(deps.db, accountId, broker, symbol, sized.option);
     }
-    sent = sized;
-    const placed = await submitOrder(sized, broker);
-    const order: SubmittedOrder = {
-      ...sized,
-      orderId: placed.orderId,
-      status: placed.status ?? 'submitted',
-    };
-
-    return finalize(accountId, deps, {
-      at,
-      messageId: envelope.messageId,
-      ...identity,
-      kind: 'submitted',
-      code: null,
-      reason: summarize(order, envelope.authorName),
-      order,
+    const decision = await sendOrder(deps, broker, {
+      accountId,
+      decision: { at, messageId: envelope.messageId, ...identity },
+      order: sized,
+      describe: (order) => summarize(order, envelope.authorName),
     });
+    if (decision === null) {
+      log.warn('this account already has a trade for the message; nothing sent', { accountId, messageId: envelope.messageId });
+    }
+    return announceDone(accountId, deps, envelope.messageId, symbol, decision);
   } catch (err) {
     return finalize(accountId, deps, {
       ...base,
       ...identity,
       ...tradeFailure(err),
       reason: errMsg(err),
-      // Named, so the user knows what to look for at the broker.
-      ...(err instanceof OrderUnconfirmedError ? { order: sent } : {}),
     });
   }
 }
@@ -945,43 +939,30 @@ function approvalRequired(
   return settings.executionMode === 'approval' || executionModeFor(deployment, account) !== 'immediate';
 }
 
-/** Save the decision, and return what was saved: a trade that cannot wait for approval has failed. */
-async function saveDecision(accountId: string, deps: PipelineDeps, decision: Decision): Promise<Decision> {
-  const { messageId } = decision;
-  const save = (): Promise<void> => deps.db.recordDecision(accountId, decision);
-  if (decision.kind === 'submitted' || decision.code === 'order_unknown') {
-    await saveSentOrder(save, { accountId, messageId, orderId: decision.order?.orderId });
-    return decision;
-  }
+/** Save and show an outcome that sent no order. */
+async function finalize(accountId: string, deps: PipelineDeps, decision: Decision): Promise<Decision> {
   try {
-    await save();
-    return decision;
+    await deps.db.recordDecision(accountId, decision);
   } catch (err) {
-    log.error('could not persist decision', { accountId, messageId, error: databaseErrorReason(err) });
-    if (decision.kind !== 'pending_approval') return decision;
-    return saveDecision(accountId, deps, {
-      ...decision,
-      kind: 'execution_failed',
-      code: 'execution_error',
-      reason: `${saveFailure(err)} No order was sent.`,
-    });
+    log.error('could not persist decision', { accountId, messageId: decision.messageId, error: errMsg(err) });
+    // Only a stored trade can be approved: one that is not must not ask for it.
+    if (decision.kind === 'pending_approval') {
+      return announceDone(accountId, deps, decision.messageId, decision.ticker, await showNotSent(deps, accountId, decision, err));
+    }
   }
+  deps.events.emitDecision(accountId, decision);
+  return announceDone(accountId, deps, decision.messageId, decision.ticker, decision);
 }
 
-async function finalize(accountId: string, deps: PipelineDeps, made: Decision): Promise<Decision> {
-  deps.events.emitStage(accountId, {
-    messageId: made.messageId,
-    ticker: made.ticker,
-    stage: 'done',
-  });
-  const decision = await saveDecision(accountId, deps, made);
-  deps.events.emitDecision(accountId, decision);
-  log.info('pipeline complete', {
-    accountId,
-    messageId: decision.messageId,
-    kind: decision.kind,
-    reason: decision.reason,
-  });
+function announceDone<Outcome extends Decision | null>(
+  accountId: string,
+  deps: PipelineDeps,
+  messageId: string,
+  ticker: string | null,
+  decision: Outcome
+): Outcome {
+  deps.events.emitStage(accountId, { messageId, ticker, stage: 'done' });
+  log.info('pipeline complete', { accountId, messageId, kind: decision?.kind ?? null, reason: decision?.reason ?? null });
   return decision;
 }
 

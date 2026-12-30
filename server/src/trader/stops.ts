@@ -43,7 +43,8 @@ export async function cancelStops(
 ): Promise<void> {
   if (!brokerStops.enabled) return;
   if (!option) return;
-  const lots = await db.listOpenOptionLots(accountId);
+  // With the lots a sale of ours is about to close: its stop is the one to cancel.
+  const lots = await db.listOpenOptionLots(accountId, { includeUnanswered: true });
   for (const lot of lots) {
     if (!lot.stopOrderId) continue;
     if (lot.symbol !== symbol.toUpperCase()) continue;

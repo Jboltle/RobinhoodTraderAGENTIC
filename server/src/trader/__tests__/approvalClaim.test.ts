@@ -137,11 +137,11 @@ describe.each(HELD)('approving $name', ({ order }) => {
 
     const left = await stored();
     expect(left).toMatchObject({
-      kind: 'execution_failed',
-      code: 'order_unknown',
+      kind: 'sending',
+      code: null,
       order: { symbol: 'XYZ', orderId: null },
     });
-    expect(left.reason).toMatch(/may have been placed.*check your broker/i);
+    expect(left.reason).toMatch(/sent to your broker/i);
     expect((await post('approve', otherProcess)).statusCode).toBe(404);
     expect(broker.placeOrder).toHaveBeenCalledOnce();
   });
@@ -149,15 +149,15 @@ describe.each(HELD)('approving $name', ({ order }) => {
   it('that cannot be saved after the broker took it is not sent again', async () => {
     const broker = hold(order);
     broker.placeOrder.mockImplementation(async () => {
-      vi.spyOn(harness.db, 'settleClaimedApproval').mockRejectedValueOnce(new Error('connection reset'));
+      vi.spyOn(harness.db, 'settleSending').mockRejectedValueOnce(new Error('connection reset'));
       return PLACED as never;
     });
 
     const answer = await post('approve');
     expect(answer.statusCode).toBe(200);
-    expect(answer.json()).toMatchObject({ decision: { kind: 'execution_failed', code: 'order_unknown' } });
+    expect(answer.json()).toMatchObject({ decision: { kind: 'sending', code: 'order_unknown' } });
 
-    expect(await stored()).toMatchObject({ kind: 'execution_failed', code: 'order_unknown' });
+    expect((await stored()).kind).toBe('sending');
     expect((await post('approve')).statusCode).toBe(404);
     expect(broker.placeOrder).toHaveBeenCalledOnce();
   });
@@ -166,7 +166,9 @@ describe.each(HELD)('approving $name', ({ order }) => {
     const broker = hold(order);
     vi.spyOn(harness.db, 'claimPendingApproval').mockRejectedValueOnce(new Error('connection reset'));
 
-    expect((await post('approve')).statusCode).toBe(500);
+    const answer = await post('approve');
+    expect(answer.statusCode).toBe(409);
+    expect(answer.json().error).toMatch(/still waiting: approve it again/);
 
     expect(broker.placeOrder).not.toHaveBeenCalled();
     expect((await stored()).kind).toBe('pending_approval');

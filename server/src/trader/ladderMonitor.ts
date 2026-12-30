@@ -4,17 +4,16 @@
  * their full close still goes through the pipeline.
  */
 import { createLogger, errorFields } from '../shared/logger.js';
-import { optionLabel, type Decision, type SubmittedOrder, type TradeExecutionMode } from '../shared/types.js';
+import { optionLabel, type SubmittedOrder, type TradeExecutionMode } from '../shared/types.js';
 import type { TraderDb } from './db.js';
 import type { TraderEvents } from './events.js';
-import { contractsAtLevel, heldByLot, liveLots } from './lots.js';
-import { submitOrder } from './pipeline/execute.js';
+import { contractsAtLevel, heldByLot, liveLots, newYorkDate } from './lots.js';
 import { isRegularUsTradingHours, startOfDay } from './pipeline/riskFilter.js';
 import { unheldAccounts, type McpRegistry } from './broker/registry.js';
 import type { AccountRow } from './broker/types.js';
-import { BrokerUnavailableError, BrokerWritesDisabledError } from './broker/errors.js';
+import { BrokerUnavailableError } from './broker/errors.js';
 import { instrumentOf } from './broker/instrument.js';
-import { saveSentOrder } from './sentOrders.js';
+import { sendOrder } from './sendOrder.js';
 import { cancelStops } from './stops.js';
 
 const log = createLogger('trader:ladder');
@@ -30,9 +29,6 @@ export const LADDER_INTERVAL_MS = 15_000;
  * clears on its own, such as a stop whose cancel had not settled.
  */
 export const MAX_LADDER_PLACEMENTS_PER_DAY = 3;
-
-/** A sell status the lot ledger reads as dead: its contracts stay open. */
-const FAILED_SELL_STATUS = 'failed';
 
 // ponytail: what was already logged (a lot not held, a level left alone for the
 // day), kept for the process so a sweep every 15 s logs it once. Upgrade path:
@@ -98,7 +94,8 @@ async function sweepAccount(account: AccountRow, deps: LadderDeps): Promise<numb
   const broker = deps.brokers.for(account);
   await broker.session.ensureReady();
   // An expired lot can no longer be sold or quoted: skip it.
-  const lots = liveLots(await deps.db.listOpenOptionLots(accountId), deps.now?.() ?? new Date());
+  const now = deps.now?.() ?? new Date();
+  const lots = liveLots(await deps.db.listOpenOptionLots(accountId), now);
   // The same day the daily trade cap counts.
   const dayStart = startOfDay().getTime();
   // Read on the first due level, so a sweep with nothing to sell adds no call.
@@ -148,9 +145,9 @@ async function sweepAccount(account: AccountRow, deps: LadderDeps): Promise<numb
         }
         break;
       }
-      // Unique per placement: recordDecision drops a repeated id, and a level
-      // whose sell died is placed again.
-      const messageId = `ladder:${lot.lotId}:${level.gainPct}:${Date.now()}`;
+      // Numbered within the day, so two traders that see the same level due use
+      // the same key and one sells. A level whose sell died gets the next number.
+      const messageId = `target-${level.gainPct}:${lot.lotId}:${newYorkDate(now)}:${placedToday + 1}`;
       const order: SubmittedOrder = {
         symbol: lot.symbol,
         side: 'sell',
@@ -164,35 +161,19 @@ async function sweepAccount(account: AccountRow, deps: LadderDeps): Promise<numb
         lots: [{ lotId: lot.lotId, quantity, gainPct: level.gainPct }],
       };
       await cancelStops(deps.db, accountId, broker.broker, lot.symbol, lot.option);
-      // A submit that throws is recorded too, so it counts toward the day's
-      // maximum. It closes nothing and is not a trade for the daily cap. A
-      // deployment that holds writes refused it before the broker was asked:
-      // that is no dead sell, and nothing is recorded for it.
-      const result = await submitOrder(order, broker.broker).catch((err: unknown) =>
-        err instanceof Error ? err : new Error(String(err))
-      );
-      if (result instanceof BrokerWritesDisabledError) throw result;
-      const failed = result instanceof Error;
-      const ownTarget = `own target +${level.gainPct}% on ${lot.symbol} ${optionLabel(lot.option)}`;
-      const decision: Decision = {
-        at: new Date().toISOString(),
-        messageId,
-        kind: failed ? 'execution_failed' : 'submitted',
-        code: failed ? 'execution_error' : null,
-        reason: failed ? `${ownTarget} failed: ${result.message}` : ownTarget,
-        ticker: lot.symbol,
-        action: 'sell',
-        order: failed
-          ? { ...order, status: FAILED_SELL_STATUS }
-          : { ...order, orderId: result.orderId, status: result.status ?? 'submitted' },
-      };
-      await saveSentOrder(() => deps.db.recordDecision(accountId, decision), {
+      // A sell the broker refuses is recorded too, so it counts toward the day's
+      // maximum. It closes nothing and is not a trade for the daily cap. One
+      // without an answer holds its contracts until it is known what became of it.
+      const decision = await sendOrder(deps, broker.broker, {
         accountId,
-        messageId,
-        orderId: decision.order?.orderId,
+        decision: { at: new Date().toISOString(), messageId, ticker: lot.symbol, action: 'sell' },
+        order,
+        describe: () => `own target +${level.gainPct}% on ${lot.symbol} ${optionLabel(lot.option)}`,
       });
-      deps.events.emitDecision(accountId, decision);
-      if (failed) throw result;
+      if (decision?.kind !== 'submitted') {
+        log.warn('own target not sold', { accountId, lotId: lot.lotId, gainPct: level.gainPct, reason: decision?.reason ?? null });
+        return placed;
+      }
       placed += 1;
       break;
     }
