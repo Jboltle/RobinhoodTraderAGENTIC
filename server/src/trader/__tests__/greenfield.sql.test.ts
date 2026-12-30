@@ -704,15 +704,28 @@ describe.skipIf(!RUN)('the trader on the RelayDesk tables', () => {
         expect(shown.map(({ kind, reason }) => [kind, reason])).toEqual([[saved.kind, saved.reason]]);
       });
 
-      it('keeps the record of the order when the account does not ask', async () => {
+      it('is not sent when the account does not ask either, and says why', async () => {
         await exitAs('immediate', callout);
 
-        expect(broker.placeOrder).toHaveBeenCalledOnce();
-        expect(await row('exit')).toMatchObject({ kind: 'submitted', code: null, order_payload: { side: 'sell', orderId: expect.any(String) } });
-        // The save can run again when the connection dropped: still one row, still sent.
-        await db.recordDecision(accountId, shown.at(-1)!);
-        expect(await tradesOf(accountId)).toEqual([{ kind: 'submitted', system_key: 'exit', code: null }]);
+        expect(broker.placeOrder).not.toHaveBeenCalled();
+        const saved = await row('exit');
+        expect(saved).toMatchObject({ kind: 'execution_failed', reason: expect.stringMatching(/doesn't match a purchase.*No order was sent\./) });
+        expect(shown.at(-1)).toMatchObject({ kind: saved.kind, reason: saved.reason });
       });
+    });
+
+    it('a sale the broker already made is recorded once, even with no purchase to count it against', async () => {
+      const sale: Decision = {
+        at: REGULAR_HOURS.toISOString(), messageId: 'stop:1', kind: 'submitted', code: null, reason: 'stop filled', ticker: 'QQQ', action: 'sell',
+        order: {
+          symbol: 'QQQ', side: 'sell', assetType: 'option', quantity: 1, orderType: 'market', limitPrice: null, option: QQQ,
+          orderId: 'stop-1', status: 'filled', filledQuantity: 1,
+        },
+      };
+      // The save can run again when the connection dropped.
+      for (const save of [1, 2]) await db.recordDecision(accountId, { ...sale, reason: `${sale.reason} ${save}` });
+
+      expect(await tradesOf(accountId)).toEqual([{ kind: 'submitted', system_key: 'stop:1', code: null }]);
     });
 
     it('a sale at an own target is saved with its purchase and its target', async () => {
