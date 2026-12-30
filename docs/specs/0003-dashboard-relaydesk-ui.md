@@ -1815,7 +1815,7 @@ Each broker has its own switch, `trading_enabled`, off when first connected. It 
 2. The rules are complete: **every exit choice has a Max Loss**, "Copy their exits" included, for the broker and for every Caller with their own settings.
 3. Exits read from messages have passed the test in PR #18's go-live gate. Until then own exits or both are required, with targets of 100% in total.
 4. **Every open purchase has a Max Loss by the rules that apply to it**, its saved rules included. The account's settings alone do not prove that. The ones without are named, each with "Add max loss".
-5. The user confirms that this broker account is not connected to the live trader. We can't check that.
+5. The user confirms that this broker account is not connected to the live trader, and that every position it had from there is closed. We can't check either.
 6. That broker has passed the order tests in PR #18, for options.
 
 A failed check is named with a link to what fixes it, and trading stays off. While trading is on, a save that would break a check is refused.
@@ -2431,7 +2431,6 @@ The worker reads every 5 seconds in market hours, 9:30 to 16:00 New York time on
 - Every open tab still makes its own broker calls every 10 s for positions. That limits the number of dashboards before Activity does. It is in the scaling review on [PR #14](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/14), not solved here.
 - Open profit adds one read of positions and prices a minute for each other broker of the login, while the Dashboard is open.
 - **Closed profit for all time reads the account's whole history.** On a local Postgres with PR #23's tables, the query took 0.25 s for an account with 20,000 trades and 1.3 s for one with 100,000. It runs when the Dashboard opens and after the account's own fills, not per alert. If that becomes too slow, the next step is to store the result with each sale.
-- One slow broker still delays the next callout for everyone. That is the trader's queue, also in PR #14.
 
 None of this has been measured. The numbers in [Acceptance](#acceptance) are proposed targets for a load test.
 
@@ -2474,7 +2473,7 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 9. **Fixed-dollar and contract sizing.**
 10. **Caller results.** Callouts and steps are saved from step 3 on (change 31), because raw messages are deleted after 90 days. The block with posted results can follow step 4, and says "At least". Closing prices and open callouts need connected brokers, so they come after step 7 (change 32).
 
-**An account must never be connected to both traders.** Max Loss checks every position the broker reports, whoever bought it, so both would sell the same one. Disconnect the account in the live trader first. Its open positions then have only Max Loss in the new one (change 6), so it is best to switch with nothing open.
+**An account must never be connected to both traders.** Max Loss checks every position the broker reports, whoever bought it, so both would sell the same one. **Moving an account requires its positions from the live trader to be closed first.** Then disconnect it there, and only then connect it here. The new version has no record of what the live trader bought, so it can't copy an exit or run own exits for it.
 
 ### What the schema needs
 
