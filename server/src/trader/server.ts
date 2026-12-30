@@ -693,6 +693,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       'access-control-allow-origin': request.headers.origin ?? '*',
     });
 
+    reply.raw.on('error', (err) => log.warn('live stream write failed', { error: err.message }));
+
     const send = (event: string, data: unknown): void => {
       reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };

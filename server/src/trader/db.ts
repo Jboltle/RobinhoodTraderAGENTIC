@@ -1300,6 +1300,7 @@ class DrizzleTraderDb implements TraderDb {
       const {
         id: _id,
         credentials: _credentials,
+        credentialsKeyVersion: _credentialsKeyVersion,
         disconnectedAt: _disconnectedAt,
         createdAt: _createdAt,
         updatedAt: _updatedAt,
@@ -1357,6 +1358,7 @@ class DrizzleTraderDb implements TraderDb {
       const {
         id: _id,
         credentials: _credentials,
+        credentialsKeyVersion: _credentialsKeyVersion,
         disconnectedAt: _disconnectedAt,
         createdAt: _createdAt,
         updatedAt: _updatedAt,

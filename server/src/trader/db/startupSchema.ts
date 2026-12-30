@@ -66,6 +66,12 @@ $expand$`,
   add column if not exists claimed_by text`,
   },
   {
+    name: '20261229230000_credentials_key_version',
+    sql: `alter table public.accounts
+  add column if not exists credentials_key_version smallint
+    check (credentials_key_version > 0)`,
+  },
+  {
     name: '20261229220000_password_sign_in',
     sql: `do $password$
 begin
