@@ -3,7 +3,7 @@
  */
 import { createLogger } from '../../shared/logger.js';
 import type { OrderSide } from '../../shared/types.js';
-import { BrokerAuthRefusedError, BrokerUnavailableError, SymbolNotFoundError } from '../broker/errors.js';
+import { BrokerAuthRefusedError, BrokerBusyError, BrokerUnavailableError, SymbolNotFoundError } from '../broker/errors.js';
 import {
   STOCK_MIN_TICKS,
   occSymbolForOrder,
@@ -40,6 +40,8 @@ const TIME_IN_FORCE = { day: 'day', gtc: 'gtc' } as const;
 const UNAVAILABLE_HTTP = new Set([401, 403]);
 /** Bad or revoked key. A 403 is not: Alpaca also answers it for buying power. */
 const AUTH_REFUSED_HTTP = 401;
+/** Alpaca asked us to wait. A pause, not a refused login and not an empty account. */
+const BUSY_HTTP = 429;
 
 const ORDER_STATUS: Readonly<Record<string, string>> = {
   filled: FILLED_STATUS,
@@ -411,7 +413,9 @@ function positiveNumber(value: string | number | null | undefined): number | nul
 }
 
 function brokerFailure(what: string, err: unknown): Error {
+  if (err instanceof BrokerBusyError) return err;
   if (err instanceof AlpacaHttpError) {
+    if (err.status === BUSY_HTTP) return new BrokerBusyError();
     const message = `Alpaca failed ${what} (HTTP ${err.status}): ${err.detail}`;
     if (err.status === AUTH_REFUSED_HTTP) return new BrokerAuthRefusedError(message);
     return UNAVAILABLE_HTTP.has(err.status) ? new BrokerUnavailableError(message) : new Error(message);

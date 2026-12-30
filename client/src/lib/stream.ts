@@ -164,13 +164,16 @@ function applyEvent(queryClient: QueryClient, event: string, data: string): void
     }
     case 'performance': {
       const { positions, error } = JSON.parse(data) as PerformanceEvent
-      // An error-shaped event (broker down, unauthed, not connected) keeps
-      // the last good snapshot; its reason goes beside it for the positions
-      // table to show, and the next good frame clears it.
-      if (positions) {
-        queryClient.setQueryData<PerformanceRow[]>(['performance'], positions)
+      // An error keeps the last good snapshot, even when the frame also
+      // carries an empty list. Applying that list is how a 429 turned the
+      // card into $0.00. The next good frame replaces the snapshot and
+      // clears the reason.
+      if (error) {
+        queryClient.setQueryData<string | null>(['performance-error'], error)
+        return
       }
-      queryClient.setQueryData<string | null>(['performance-error'], error)
+      queryClient.setQueryData<PerformanceRow[]>(['performance'], positions ?? [])
+      queryClient.setQueryData<string | null>(['performance-error'], null)
       return
     }
     case 'book':

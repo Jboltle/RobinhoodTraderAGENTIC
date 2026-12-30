@@ -23,7 +23,8 @@ import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import type { StoredCallout } from '../db.js';
 import { brokerStops } from '../brokerStops.js';
 import type { Broker, BrokerOrder } from '../broker/types.js';
-import { fakeTokens, firstAccountId } from './fakeDb.js';
+import { BrokerBusyError } from '../broker/errors.js';
+import { fakeAlpacaPaperAccount, fakeTokens, firstAccountId } from './fakeDb.js';
 import { equityPosition, makeHarness, markReads, optionPosition, type Harness } from './harness.js';
 
 const USER = { id: 'user-1', email: 'user@example.com' };
@@ -1279,6 +1280,46 @@ describe('GET /api/portfolio', () => {
     expect(response.statusCode).toBe(503);
     expect(response.json()).toMatchObject({ error: 'robinhood unavailable' });
   });
+
+  it('tells an Alpaca account the broker is busy, and never that Robinhood failed', async () => {
+    harness = makeHarness({ adapters: ['robinhood', 'alpaca'] });
+    harness.db.addUser(USER, TOKEN);
+    const paper = fakeAlpacaPaperAccount('paper-1', USER.id);
+    harness.db.addAccount(paper, { select: true });
+    harness.configureBroker(paper.id, {
+      overrides: {
+        getAccount: vi.fn().mockRejectedValue(new BrokerBusyError()),
+        getPositions: vi.fn().mockRejectedValue(new BrokerBusyError()),
+      },
+    });
+
+    const portfolio = await get('/api/portfolio');
+    const performance = await get('/api/trades/performance');
+
+    expect(portfolio.statusCode).toBe(429);
+    expect(performance.statusCode).toBe(429);
+    expect(portfolio.json()).toEqual({ error: 'the broker is busy' });
+    expect(performance.json()).toEqual({ error: 'the broker is busy' });
+    expect(portfolio.body.toLowerCase()).not.toContain('robinhood');
+    expect(performance.body.toLowerCase()).not.toContain('robinhood');
+  });
+
+  it('does not call an Alpaca outage a Robinhood failure', async () => {
+    harness = makeHarness({ adapters: ['robinhood', 'alpaca'] });
+    harness.db.addUser(USER, TOKEN);
+    const paper = fakeAlpacaPaperAccount('paper-1', USER.id);
+    harness.db.addAccount(paper, { select: true });
+    harness.configureBroker(paper.id, {
+      overrides: {
+        getAccount: vi.fn().mockRejectedValue(new Error('Alpaca failed the account read (HTTP 500)')),
+      },
+    });
+
+    const response = await get('/api/portfolio');
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toMatchObject({ error: 'broker unavailable' });
+    expect(response.body.toLowerCase()).not.toContain('robinhood');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1617,6 +1658,53 @@ describe('GET /api/stream', () => {
         stage: 'executing',
       });
       await readUntil((t) => t.includes('event: stage') && t.includes('"stage":"executing"'));
+    } finally {
+      abort.abort();
+      await harness.app.close();
+    }
+  }, 10_000);
+
+  it('says an Alpaca 429 is the broker being busy, then delivers the next positions read', async () => {
+    harness = makeHarness({ adapters: ['robinhood', 'alpaca'] });
+    harness.db.addUser(USER, TOKEN);
+    const paper = fakeAlpacaPaperAccount('paper-1', USER.id);
+    harness.db.addAccount(paper, { select: true });
+    let reads = 0;
+    harness.configureBroker(paper.id, {
+      overrides: {
+        getPositions: vi.fn(async () => {
+          reads += 1;
+          if (reads === 1) throw new BrokerBusyError();
+          return [equityPosition('AAPL', 2)];
+        }),
+      },
+    });
+
+    await harness.app.listen({ port: 0, host: '127.0.0.1' });
+    const { port } = harness.app.server.address() as { port: number };
+    const abort = new AbortController();
+
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/stream`, {
+        signal: abort.signal,
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      const reader = response.body!.getReader();
+      let buffer = '';
+      const readUntil = async (predicate: (text: string) => boolean): Promise<void> => {
+        while (!predicate(buffer)) {
+          const { value, done } = await reader.read();
+          if (done) throw new Error('stream ended early');
+          buffer += new TextDecoder().decode(value);
+        }
+      };
+
+      await readUntil((text) => text.includes('the broker is busy'));
+      expect(buffer).toContain('"positions":null');
+      expect(buffer.toLowerCase()).not.toContain('robinhood');
+
+      await readUntil((text) => text.includes('"symbol":"AAPL"') && text.includes('"error":null'));
+      expect(reads).toBe(2);
     } finally {
       abort.abort();
       await harness.app.close();

@@ -117,6 +117,19 @@ afterEach(() => {
   cleanup()
 })
 
+test('a busy portfolio notice clears on the read about 10 seconds later', async () => {
+  api.fetchBook.mockResolvedValue(EMPTY_BOOK)
+  api.fetchPortfolio
+    .mockRejectedValueOnce(new Error('the broker is busy'))
+    .mockResolvedValue({ portfolioValueUsd: 20, openPositions: 0 })
+  const { container } = await renderDashboard()
+  await waitFor(() => expect(container.textContent).toContain('Portfolio unavailable (the broker is busy)'))
+  expect(api.fetchPortfolio).toHaveBeenCalledTimes(1)
+
+  await waitFor(() => expect(container.textContent).not.toContain('Portfolio unavailable'), { timeout: 15_000 })
+  expect(container.textContent).toContain('$20.00')
+}, 20_000)
+
 test('figures that have not loaded read as placeholders, on first load and after an account switch', async () => {
   let answerBook = pendingBook()
   const { container, queryClient } = await renderDashboard()
