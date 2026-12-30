@@ -197,10 +197,15 @@ function BrokerSection({ account }: { account: ListedAccount | undefined }) {
  * The switch for buying. It works at once and apart from the form, so turning
  * it off never waits for, or saves, half-edited settings.
  */
+function copiesCallerExits(exitMode: TradeSettings['exitMode']): boolean {
+  return exitMode === 'caller' || exitMode === 'both'
+}
+
 function TradingSection({ settings }: { settings: TradeSettings }) {
   const queryClient = useQueryClient()
   const accountId = useViewedAccountId()
   const { tradingEnabled } = settings
+  const needsTrim = copiesCallerExits(settings.exitMode) && settings.closeOrTrimPct === null
   const change = useMutation({
     mutationFn: (enabled: boolean) => setTradingEnabled(enabled, accountId),
     onSuccess: (saved) => cacheSavedSettings(queryClient, saved, accountId),
@@ -231,6 +236,12 @@ function TradingSection({ settings }: { settings: TradeSettings }) {
           : 'This account buys nothing new. Exits and Max Loss keep running.'}
       </p>
       {settings.entryPct === null && <p className="text-xs text-warn">Next: set an entry amount.</p>}
+      {needsTrim && (
+        <p className="text-xs text-warn">
+          Next: in Exits, set how much each trim sells (%). Trading cannot turn on until that is saved
+          while this account copies its Callers&apos; exits.
+        </p>
+      )}
       {change.isError && (
         <p role="alert" className="text-xs text-loss">
           {change.error.message}
