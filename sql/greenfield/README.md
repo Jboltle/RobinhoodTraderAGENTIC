@@ -14,6 +14,7 @@ The starting schema for RelayDesk ingest, for an empty database. Nothing in this
 | `20261229200500_settings.sql` | `caller_settings`, `settings_copies` |
 | `20261229200600_broker_connect.sql` | `broker_connect_attempts` |
 | `20261229200700_sign_in.sql` | `allowed_emails`, `user_passwords`, `sessions` |
+| `20261229200800_caller_results.sql` | `callouts`, `callout_steps`, `viewer_closing_prices` |
 | `20261229200900_access.sql` | none; takes table rights from Supabase's API roles. Keep it last |
 
 Requires PostgreSQL 15 or later and no extensions. It works on plain Postgres and on Supabase.
@@ -104,6 +105,8 @@ update ingest_events set sold_count = $sold, position_count = $of where id = $ev
 ```
 
 It waits for a signal that is just getting its Caller, or being moved, and makes that wait for the verdict. Later in the transaction, the same update can deadlock with it. If it returns another Caller than the one the event was judged for, roll back and judge again. The exception is a possible exit judged without a Caller: it stays `exit_unmatched`, sells nothing, and its notices are opened below.
+
+Last in this transaction, and in a savepoint, it saves the [Caller's result](#caller-results). A failure there never undoes the rest.
 
 `processed_at` therefore means "planned", not "traded": an event is untouched or fully planned. `missed` needs a `reason`, and `failed` needs a `reason` and a `code`; the database refuses the verdict otherwise. An event that keeps failing must not stop the ones after it.
 
@@ -322,7 +325,7 @@ RelayDesk splits one Caller into up to three signals, one per risk label, and po
 
 ### Correcting the grouping
 
-Names can mislead, so the grouping is data. One update moves a signal, and its stored events, trades and notices follow:
+Names can mislead, so the grouping is data. One update moves a signal, and its stored events, trades, notices and [callouts](#caller-results) follow:
 
 ```sql
 update caller_signals set caller_id = $right_caller where signal_id = $signal;
@@ -435,6 +438,98 @@ returning id, trim_fraction;
 
 **When the sale has to wait for approval**, the `caller_trims` row has `held_before`, but no `quantity` or `fraction_kept` yet, and `trim_fraction` stays as it is. A position has at most one such sale. A newer trim that can sell at once leaves it alone. One that also has to wait replaces it, in one transaction: the old row becomes `rejected` with code `replaced`, and its `caller_trims` rows get the new `sale_id`. Approving works every one of them out again, in order, and never sells more than the user saw. **Each keeps its saved `share_pct`**, also when a newer trim replaces the sale: a purchase that fills later doesn't change it. Each takes its share from its `held_before` or from what is left by then, whichever is lower, and saves that number. So `held_before` never goes up, and contracts that filled after a trim are not sold for it. Rejecting changes no number.
 
+## Caller results
+
+What each callout made, from the prices its Caller posted. `callouts` and `callout_steps` are **the same for everyone**. `viewer_closing_prices` is **private to one user**, because both brokers' terms, as we read them, forbid passing prices on.
+
+| `callouts.state` | Meaning |
+| --- | --- |
+| `open` | Not closed or expired yet |
+| `posted` | The Caller closed it: `posted_exit`, `posted_return_pct` |
+| `expired_unsold` | It expired with contracts unsold: `posted_exit_part` + `unsold_share` × what a contract was worth at expiration |
+| `not_counted` | No result for anyone; `not_counted_reason` says why |
+
+### Saving a step
+
+The trader does this last in the verdict's transaction, for every message that opens, averages, sells or may have closed a callout, also when nothing trades. "Close or trim" updates and expiration recaps are no steps.
+
+1. `savepoint results`, then set a short `lock_timeout`. **If anything below fails, roll back to the savepoint**, set `results_failed_at` on the verdict, and commit the rest. Try again later from `raw`, and clear it. That transaction starts with `update ingest_events set sold_count = sold_count where id = $event returning caller_id`, which holds back a signal that is being moved, as in the verdict's.
+2. For an entry, stop if `callout_steps` already has its `external_id` as an `entry`. Otherwise look for an unfinished callout of the same Caller and contract, under any label. If there is none:
+
+```sql
+insert into callouts (caller_id, signal_id, risk_label, symbol, option_type, strike, expiration,
+                      underlying, underlying_kind, opened_at)
+values ($caller, $signal, $label, $symbol, $option_type, $strike, $expiration, $underlying, $kind, $listed_at)
+on conflict (signal_id, symbol, option_type, strike, expiration) where finished_at is null
+do update set updated_at = now()
+returning id;
+```
+
+3. Lock the callouts the message is about: `select id from callouts where id = any ($callouts) order by id for no key update`. Always in `id` order.
+4. Insert one `callout_steps` row for each, with `on conflict do nothing`. An exit that could mean several callouts is an `unclear_exit` on each of them.
+5. **In a new statement**, read all steps of each callout by `stated_at`, work out the result, and update the callout.
+
+`caller_id` is the one the transaction's first statement returned. **Never lock a `caller_signals` row here:** moving a signal holds that row while it waits for this transaction.
+
+A catch-up stores the newest events first, so an exit can be judged before its entry. When an entry opens a callout, go through that Caller's later events in `ingest_events` again, and save the steps they give.
+
+**When a contract expires unsold**, a job after the close sets `finished_at` to 16:00 in New York on that day, with the result. It takes one callout per transaction and locks it as above. A step that is saved later still changes the result.
+
+### Who gets a win rate
+
+Only Callers who usually post their sales. These counts don't depend on the viewer:
+
+```sql
+select caller_id, finished, with_sale_posted, counted,
+       case when finished < 10 then 'too_few_callouts'
+            when with_sale_posted * 2 < finished then 'rarely_posts_sales'
+            when counted * 2 < finished then 'not_enough_detail'
+            when counted < 10 then 'too_few_callouts'
+       end as no_rate_reason
+  from (select caller_id, count(*) as finished,
+               count(*) filter (where sale_posted) as with_sale_posted,
+               count(*) filter (where state in ('posted', 'expired_unsold')) as counted
+          from callouts
+         where finished_at is not null and not_counted_reason is distinct from 'no_entry_price'
+         group by caller_id) totals;
+```
+
+### Closing prices
+
+They come from the user's own connected broker, never another user's, and are read after 20:00 in New York. **A saved price stays**, also after a disconnect. Only an official close replaces a last trade:
+
+```sql
+insert into viewer_closing_prices (user_id, account_id, symbol, kind, trading_day, price, basis, source_id)
+values ($user, $account, $symbol, $kind, $day, $price, $basis, $source)
+on conflict (user_id, kind, symbol, trading_day) do update
+   set account_id = excluded.account_id, price = excluded.price, basis = excluded.basis,
+       source_id = excluded.source_id, read_at = excluded.read_at
+ where viewer_closing_prices.basis = 'last_regular_trade' and excluded.basis = 'official_close';
+```
+
+**The database does not check who reads this table.** Every query on it names one user, taken from the session and never from the request. A result that uses a price is worked out for that user when the page is opened. Never save, push or log it:
+
+```sql
+select c.id, c.entry, p.basis, p.source_id,
+       case when c.state = 'posted' then c.posted_exit
+            -- greatest() skips nulls: without this, no price would read as worthless.
+            when p.price is not null then
+              c.posted_exit_part + c.unsold_share * greatest(0,
+                case c.option_type when 'call' then p.price - c.strike else c.strike - p.price end)
+       end as exit
+  from callouts c
+  left join viewer_closing_prices p
+         on p.user_id = $viewer and c.state = 'expired_unsold'
+        and p.kind = c.underlying_kind and p.symbol = c.underlying and p.trading_day = c.expiration
+ where c.state in ('posted', 'expired_unsold');
+```
+
+An `exit` of null has no closing price for this user. Never fill it in with the current price.
+
+### After moving a signal
+
+Its callouts move to the right Caller, but keep the steps that were matched under the wrong one. Delete their steps that are not an `entry`, and match both Callers' exits again from the events that still have `raw`. Older callouts can't be matched again. If their steps are wrong, mark them `not_counted` with `exit_unclear`.
+
 ## Signing in
 
 The tables and names are the ones the trader has now, so its startup step for passwords finds `user_passwords` and changes nothing. Signing in, and setting the password of a user who exists, work on them unchanged. Creating a user and every signed-in route also need the trader to use this schema's `accounts` columns.
@@ -497,6 +592,7 @@ delete from ingest_events e
  where v.ingest_event_id = e.id and v.processed_at is not null
    and e.captured_at < now() - interval '90 days'
    and e.sold_count is null
+   and v.results_failed_at is null
    -- These flag later exits, or alert, until the operator clears them.
    and not (v.disposition = 'failed' and v.acknowledged_at is null
             and (v.code in ('missing_caller', 'missing_contract', 'unrecognized_entry', 'renamed_to_test',
@@ -510,7 +606,7 @@ delete from ingest_events e
    and not exists (select from account_work w where w.ingest_event_id = e.id and w.state = 'waiting');
 ```
 
-An event with a `sold_count` stays while the Caller's trade is open, and is deleted once that has closed. `raw` is always set on insert, and can be cleared after 90 days on every event that stays: what is still needed has its own column.
+An event with a `sold_count` stays while the Caller's trade is open, and is deleted once that has closed. `raw` is always set on insert, and can be cleared after 90 days on every event that stays: what is still needed has its own column. The exception is an event with `results_failed_at`: keep its `raw` until its steps are saved.
 
 Not included: recaps and the tracked-callout book.
 
