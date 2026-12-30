@@ -2,7 +2,7 @@ import postgres from 'postgres';
 
 import { config } from './config.js';
 
-/** Open a connection pool to SUPABASE_DB_URL. */
+/** Open a connection pool using config.supabaseDbUrl (DATABASE_URL or legacy SUPABASE_DB_URL). */
 export function connectPostgres(options: { max?: number; connection?: { options: string } } = {}): postgres.Sql {
   const { hostname } = new URL(config.supabaseDbUrl);
   const plaintext =

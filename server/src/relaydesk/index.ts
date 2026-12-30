@@ -69,7 +69,7 @@ function stopOnSignal(shutdown: AbortController): void {
 async function main(): Promise<void> {
   const isDryRun = process.argv.includes(DRY_RUN_FLAG);
   if (!isDryRun && !config.supabaseDbUrl) {
-    throw new Error('SUPABASE_DB_URL is required. Set it in .env (see .env.example).');
+    throw new Error('DATABASE_URL is required. Set it in .env (see .env.example).');
   }
   const checkIntervalMs = toCheckIntervalMs(config.relaydeskCheckIntervalSeconds);
   const auth = createRelayDeskAuth();

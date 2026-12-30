@@ -180,8 +180,9 @@ export const config = {
    * private DATABASE_URL. Every query, sign-in included, goes through Drizzle
    * on this connection (see server/src/trader/db.ts).
    */
-  /** Postgres URL (Railway `Postgres.DATABASE_URL` on deploy). Env name is historical. */
-  supabaseDbUrl: env.SUPABASE_DB_URL?.trim() ?? '',
+  /** Resolved from `DATABASE_URL`, or legacy `SUPABASE_DB_URL` when unset. */
+  supabaseDbUrl:
+    env.DATABASE_URL?.trim() || env.SUPABASE_DB_URL?.trim() || '',
   /** AES-256-GCM key material for broker tokens at rest. */
   rhTokensVaultKey: env.RH_TOKENS_VAULT_KEY?.trim() ?? '',
 } as const;
@@ -196,7 +197,7 @@ export const isAllowed = (v: string, allowlist: readonly string[]): boolean =>
  */
 export function assertConfigValid(): void {
   const missing: string[] = [];
-  if (!config.supabaseDbUrl) missing.push('SUPABASE_DB_URL');
+  if (!config.supabaseDbUrl) missing.push('DATABASE_URL');
   if (!config.rhTokensVaultKey) missing.push('RH_TOKENS_VAULT_KEY');
   if (!config.llmModel) missing.push('LLM_MODEL');
   if (config.decisionEngine === 'jev' && !config.jevApiKey) missing.push('JEV_API_KEY');
