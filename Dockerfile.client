@@ -19,5 +19,10 @@ COPY --chown=bun:bun client ./
 # trader; the client has no Supabase config any more.)
 RUN bun --bun run build
 
+# Bun keeps a host's old address for as long as any request to it is waiting.
+# After a trader redeploy those requests never end, so with a dashboard open the
+# site would call the replaced container until it was restarted itself.
+ENV BUN_FEATURE_FLAG_DISABLE_DNS_CACHE=1
+
 USER bun
 CMD ["bun", "server.ts"]
