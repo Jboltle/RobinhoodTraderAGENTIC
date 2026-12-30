@@ -4,6 +4,7 @@ import { RelayDeskRequestError } from '../activityClient.js';
 import { RelayDeskAuthError } from '../auth.js';
 import { FetchRequests } from '../fetchRequests.js';
 import { pause } from '../pause.js';
+import { StoreError } from '../storeError.js';
 import type { IngestEvent } from '../types.js';
 import {
   CAUTIOUS_INTERVAL_MS,
@@ -13,6 +14,7 @@ import {
   FAILURE_BACKOFF_MIN_MS,
   FILL_GAP_MS,
   IngestWorker,
+  OLDER_PAGE_MAX_WAIT_MS,
   RATE_LIMIT_BACKOFF_MIN_MS,
   SIGNAL_FETCH_GAP_MS,
 } from '../worker.js';
@@ -361,5 +363,61 @@ describe('a missed period', () => {
       await advance(SIGNAL_FETCH_GAP_MS);
     }
     expect(fillNext).toHaveBeenCalledTimes(1);
+  });
+
+  it('still gets a whole page now and then while signals never pause', async () => {
+    const answer = async (signal: AbortSignal): Promise<void> => {
+      await pause(SLOW_ANSWER_MS, signal);
+      signal.throwIfAborted();
+    };
+    let finishedPages = 0;
+    fetchNew.mockImplementation(async (signal) => {
+      await answer(signal);
+      return [];
+    });
+    fillNext.mockImplementation(async (signal) => {
+      await answer(signal);
+      finishedPages += 1;
+    });
+    const signals = setInterval(() => requests.request('signal'), SIGNAL_FETCH_GAP_MS);
+    await start();
+    const waitForPageMs = FETCHES_PER_OLDER_PAGE * SLOW_ANSWER_MS + OLDER_PAGE_MAX_WAIT_MS;
+    await advance(waitForPageMs - SLOW_ANSWER_MS);
+    expect(finishedPages).toBe(0);
+    await advance(3 * SLOW_ANSWER_MS);
+    expect(finishedPages).toBe(1);
+
+    fetchNew.mockClear();
+    await advance(2 * SLOW_ANSWER_MS);
+    clearInterval(signals);
+    expect(fetchNew.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(finishedPages).toBe(1);
+  });
+});
+
+describe('an event that breaks a database rule', () => {
+  beforeEach(() => {
+    fetchNew.mockRejectedValue(new StoreError('broken rule', '23514'));
+  });
+
+  it('does not count as healthy, but slows down neither regular checks nor a missed period', async () => {
+    reader.hasMissedPeriod = true;
+    await start();
+    await advance(2 * FILL_GAP_MS);
+    expect(fillNext).toHaveBeenCalledTimes(2);
+
+    for (let check = 0; check < 5; check += 1) {
+      requests.request('regular_check');
+      await advance(0);
+    }
+    expect(fetchNew).toHaveBeenCalledTimes(6);
+    expect(onFetched).not.toHaveBeenCalled();
+  });
+
+  it('is logged once, not at every check', async () => {
+    await start();
+    requests.request('regular_check');
+    await advance(0);
+    expect(vi.mocked(process.stderr.write)).toHaveBeenCalledTimes(1);
   });
 });

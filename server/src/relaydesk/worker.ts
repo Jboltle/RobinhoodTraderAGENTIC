@@ -8,6 +8,7 @@ import type { ActivityReader } from './activityReader.js';
 import { RelayDeskAuthError } from './auth.js';
 import type { FetchRequests } from './fetchRequests.js';
 import { pause } from './pause.js';
+import { isBrokenRule } from './storeError.js';
 import type { IngestEvent } from './types.js';
 
 const log = createLogger('relaydesk-worker');
@@ -20,6 +21,8 @@ export const FAILURE_BACKOFF_MAX_MS = 30 * SECOND_MS;
 export const FILL_GAP_MS = 2 * SECOND_MS;
 /** Then a missed period gets a page even if the next fetch is due already. Otherwise a slow RelayDesk would leave it no time. */
 export const FETCHES_PER_OLDER_PAGE = 3;
+/** Then not even a signal goes first. That costs a live event one answer, far less than the two minutes the trader allows. */
+export const OLDER_PAGE_MAX_WAIT_MS = 30 * SECOND_MS;
 /** A burst of signals must not use up the rate limit. */
 export const SIGNAL_FETCH_GAP_MS = SECOND_MS;
 
@@ -70,6 +73,8 @@ export class IngestWorker {
   private consecutiveFailures = 0;
   private cautiousUntil = 0;
   private fetchesSinceOlderPage = 0;
+  private olderPageOwedSince = 0;
+  private isRuleBroken = false;
   private lastSignalFetchAt = -Infinity;
 
   constructor(private readonly deps: IngestWorkerDeps) {}
@@ -88,11 +93,16 @@ export class IngestWorker {
     if (reasons.includes('signal')) this.lastSignalFetchAt = performance.now();
     try {
       const stored = await reader.fetchNew(signal);
-      this.consecutiveFailures = 0;
-      this.fetchesSinceOlderPage = reader.hasMissedPeriod ? this.fetchesSinceOlderPage + 1 : 0;
+      this.isRuleBroken = false;
       onFetched(stored);
-      return this.delayAfterSuccess();
+      return this.delayAfterRead();
     } catch (err) {
+      if (isBrokenRule(err)) {
+        if (!this.isRuleBroken) log.error('activity fetch failed', { ...errorFields(err), reasons });
+        this.isRuleBroken = true;
+        // Not healthy, but everything else was read and stored, so going slower would only delay other events.
+        return this.delayAfterRead();
+      }
       return this.delayAfterFailure(err, 'activity fetch failed', signal, { reasons });
     }
   }
@@ -134,8 +144,8 @@ export class IngestWorker {
 
   /** Returns a new delay only when RelayDesk wants us to slow down; any other failure must not hold up live alerts. */
   private async fillOnce(signal: AbortSignal): Promise<FetchDelay | null> {
-    // A signal does not wait for a page of old events. Anything else does, or the period might never be read.
-    const fillSignal = AbortSignal.any([signal, this.deps.requests.wanted('signal')]);
+    // A signal hardly ever waits for a page of old events. Anything else does, or the period might never be read.
+    const fillSignal = this.isOlderPageOverdue ? signal : AbortSignal.any([signal, this.deps.requests.wanted('signal')]);
     try {
       await this.deps.reader.fillNext(fillSignal);
       this.fetchesSinceOlderPage = 0;
@@ -150,7 +160,13 @@ export class IngestWorker {
   }
 
   private get isOlderPageOwed(): boolean {
-    return this.fetchesSinceOlderPage >= FETCHES_PER_OLDER_PAGE && !this.deps.requests.wanted('signal').aborted;
+    if (this.fetchesSinceOlderPage < FETCHES_PER_OLDER_PAGE) return false;
+    return this.isOlderPageOverdue || !this.deps.requests.wanted('signal').aborted;
+  }
+
+  private get isOlderPageOverdue(): boolean {
+    const isOwed = this.fetchesSinceOlderPage >= FETCHES_PER_OLDER_PAGE;
+    return isOwed && performance.now() - this.olderPageOwedSince >= OLDER_PAGE_MAX_WAIT_MS;
   }
 
   private spaceSignals(delay: FetchDelay): FetchDelay {
@@ -166,7 +182,10 @@ export class IngestWorker {
     return this.isCautious ? CAUTIOUS_INTERVAL_MS : FILL_GAP_MS;
   }
 
-  private delayAfterSuccess(): FetchDelay {
+  private delayAfterRead(): FetchDelay {
+    this.consecutiveFailures = 0;
+    this.fetchesSinceOlderPage = this.deps.reader.hasMissedPeriod ? this.fetchesSinceOlderPage + 1 : 0;
+    if (this.fetchesSinceOlderPage === FETCHES_PER_OLDER_PAGE) this.olderPageOwedSince = performance.now();
     return { holdMs: 0, regularCheckMs: this.isCautious ? CAUTIOUS_INTERVAL_MS : 0, maxMs: UNTIL_REQUESTED_MS };
   }
 

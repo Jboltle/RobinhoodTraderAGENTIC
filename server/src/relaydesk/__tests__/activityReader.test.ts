@@ -4,7 +4,8 @@ import type { ActivitySource } from '../activityClient.js';
 import {
   ActivityReader,
   FILL_CURSOR_ATTEMPTS,
-  FILL_REQUEST_LIMIT,
+  FILL_FAILURE_LIMIT_MS,
+  FILL_PAGE_LIMIT,
   FILL_STALL_MS,
   LIVE_PAGE_LIMIT,
   REFUSED_RETRY_MS,
@@ -284,6 +285,72 @@ describe('a missed period', () => {
   });
 });
 
+describe('older pages that cannot be read', () => {
+  const missedItems = Array.from({ length: 10 }, (_, index) => activityItem(`missed-${index}`, 10 + index));
+  /** More than the limit on pages read. */
+  const FAILURES = 2 * FILL_PAGE_LIMIT;
+
+  beforeEach(async () => {
+    await alreadyStored(...history);
+    feed = [...missedItems, ...history];
+    await reader.fetchNew(signal);
+  });
+
+  const failOlderPages = (): void => {
+    fetchPage.mockImplementation((cursor) => (cursor ? Promise.reject(new Error('502')) : readFeed(null, signal)));
+  };
+  const tryToFill = async (attempts: number, totalMs: number): Promise<void> => {
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      await reader.fillNext(signal).catch(() => undefined);
+      vi.advanceTimersByTime(totalMs / attempts);
+    }
+  };
+  const expectAllStored = async (): Promise<void> => {
+    fetchPage.mockImplementation(readFeed);
+    await fillAll();
+    expect(gaps).toEqual([]);
+    expect(store.events.size).toBe(feed.length);
+  };
+
+  it('do not use up the limit when a signal interrupts them', async () => {
+    const interrupted = AbortSignal.abort();
+    fetchPage.mockRejectedValue(new Error('aborted'));
+    for (let attempt = 0; attempt < FAILURES; attempt += 1) await reader.fillNext(interrupted).catch(() => undefined);
+    await expectAllStored();
+  });
+
+  it('do not end the period while they have failed for less than the time limit', async () => {
+    failOlderPages();
+    await tryToFill(FAILURES, FILL_FAILURE_LIMIT_MS - 1);
+    await expectAllStored();
+  });
+
+  it('end it as a gap at the time limit', async () => {
+    failOlderPages();
+    await tryToFill(FAILURES, FILL_FAILURE_LIMIT_MS + FILL_STALL_MS);
+    expect(gaps).toMatchObject([{ from: new Date(minutesAgo(60)), reason: 'limit_reached' }]);
+    expect(store.catchUpFrom).toBeNull();
+  });
+
+  it('do not count the time in which RelayDesk did not answer at all', async () => {
+    fetchPage.mockRejectedValue(new Error('502'));
+    await tryToFill(1, FILL_FAILURE_LIMIT_MS);
+    await expect(reader.fetchNew(signal)).rejects.toThrow('502');
+    await tryToFill(1, 0);
+    await expectAllStored();
+  });
+
+  it('start the time again after a page further back', async () => {
+    failOlderPages();
+    await tryToFill(1, FILL_FAILURE_LIMIT_MS - 1);
+    fetchPage.mockImplementation(readFeed);
+    await reader.fillNext(signal);
+    failOlderPages();
+    await tryToFill(2, FILL_STALL_MS);
+    await expectAllStored();
+  });
+});
+
 describe('an event published late, during a fill', () => {
   it('is stored though it sits just behind the first page, where the fill has already been', async () => {
     await alreadyStored(...history);
@@ -401,10 +468,27 @@ describe('an event that breaks a database rule', () => {
     expect(store.catchUpFrom).toBeNull();
   });
 
+  it('does not send a missed period back to its start at each fetch', async () => {
+    const missed = Array.from({ length: 5 * PAGE_SIZE }, (_, index) => activityItem(`missed-${index}`, 10 + index));
+    const top = Array.from({ length: PAGE_SIZE }, (_, index) => activityItem(`top-${index}`, 1));
+    feed = [...top, activityItem('bad', 2), ...missed, ...history];
+    await expect(reader.fetchNew(signal)).rejects.toThrow('broken rule');
+    await reader.fillNext(signal);
+    await reader.fillNext(signal);
+    await reader.fillNext(signal);
+    const reached = store.catchUpReached;
+
+    feed = [activityItem('new', 0), ...feed];
+    await expect(reader.fetchNew(signal)).rejects.toThrow('broken rule');
+    expect(storedIds()).toContain('new');
+    await reader.fillNext(signal);
+    expect(store.catchUpReached!.getTime()).toBeLessThan(reached!.getTime());
+  });
+
   it('becomes a reported gap in the end, so that it cannot hold the worker up for good', async () => {
     await expect(reader.fetchNew(signal)).rejects.toThrow('broken rule');
     feed = [...Array.from({ length: LIVE_PAGE_LIMIT * PAGE_SIZE }, (_, index) => activityItem(`new-${index}`, 0)), ...feed];
-    for (let pass = 0; pass < FILL_REQUEST_LIMIT && store.catchUpFrom; pass += 1) {
+    for (let pass = 0; pass < FILL_PAGE_LIMIT && store.catchUpFrom; pass += 1) {
       await fetchAndFill();
       vi.advanceTimersByTime(REFUSED_RETRY_MS);
     }
@@ -423,7 +507,7 @@ describe('a gap', () => {
   beforeEach(() => alreadyStored(lastSeen));
 
   it('is saved and reported once at the request limit, keeping what was read', async () => {
-    const readCount = (FILL_REQUEST_LIMIT + 1) * PAGE_SIZE;
+    const readCount = (FILL_PAGE_LIMIT + 1) * PAGE_SIZE;
     feed = [...recentItems(readCount + PAGE_SIZE), lastSeen];
     await fetchAndFill();
     await fetchAndFill();

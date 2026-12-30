@@ -5,6 +5,7 @@ import {
   ActivityClient,
   RATE_LIMIT_LOG_INTERVAL_MS,
   REQUESTED_WAIT_MAX_MS,
+  TOO_DEEP,
 } from '../activityClient.js';
 
 const signal = new AbortController().signal;
@@ -116,5 +117,15 @@ describe('ActivityClient', () => {
 
     const { items } = await client.fetchPage(null, signal);
     expect(items).toEqual([{ text: 'a\uFFFDb\uFFFDc🚀', 'k\uFFFD': 1 }]);
+  });
+
+  it('keeps an item nested too deeply for the database, and the items beside it', async () => {
+    const deep = '['.repeat(100_000) + ']'.repeat(100_000);
+    const body = `{"items":[{"id":"exit","text":"sold"},{"id":"deep","text":"a\\u0000b","x":${deep}}]}`;
+    fetchMock.mockResolvedValueOnce(new Response(body));
+
+    const { items } = await client.fetchPage(null, signal);
+    expect(items).toMatchObject([{ id: 'exit', text: 'sold' }, { id: 'deep', text: 'a\uFFFDb' }]);
+    expect(JSON.stringify(items)).toContain(TOO_DEEP);
   });
 });

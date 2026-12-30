@@ -17,7 +17,7 @@ Fill `caller_signals` while nobody follows a Caller yet. Otherwise an exit can c
 update ingest_status set catch_up_from = now() - interval '45 days';
 ```
 
-3. Start the worker. It reads the history from new to old, with the requests it always makes, and stops at that time, at the end of the history or after 300 requests, whichever comes first. It is done when this returns null:
+3. Start the worker. It reads the history from new to old, with the requests it always makes, and stops at that time, at the end of the history or after 300 pages, whichever comes first. It is done when this returns null:
 
 ```sql
 select catch_up_from, catch_up_reached from ingest_status;
