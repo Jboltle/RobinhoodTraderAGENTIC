@@ -57,7 +57,7 @@ export function followedAuthorIds(
   roster: readonly Pick<Caller, 'id' | 'authorId'>[],
 ): string[] {
   return roster.flatMap(({ id, authorId }) =>
-    authorId !== null && followedCallerIds.includes(id) ? [authorId] : [],
+    followedCallerIds.includes(id) ? [authorId ?? id] : [],
   )
 }
 

@@ -13,6 +13,8 @@ import { startBookMonitor } from './book/monitor.js';
 import { startFillMonitor } from './fills.js';
 import { startLadderMonitor } from './ladderMonitor.js';
 import { startMaxLossMonitor } from './maxLoss.js';
+import { usesIngestPipeline } from './ingestMode.js';
+import { startIngestPoller } from './ingest/poller.js';
 import { INSTANCE_ID, startPoller } from './poller.js';
 import { reparseStaleRecaps } from './recaps/sweep.js';
 import { createQuoteSource } from './broker/quotes.js';
@@ -108,10 +110,15 @@ async function main(): Promise<void> {
     log.error('could not restore broker sessions', errorFields(err));
   }
 
-  // The consumer loop over the messages table — the entire ingestion path.
-  // Its first drain doubles as catch-up: rows the Listener captured while
-  // this process was down are judged now (stale ones land as 'missed').
-  startPoller({ db, processor });
+  const relayDeskPipeline = usesIngestPipeline(await db.probeIngestMode());
+  log.info('ingestion path', { relayDesk: relayDeskPipeline });
+
+  if (relayDeskPipeline) {
+    startIngestPoller({ db, processor });
+  } else {
+    // Discord Listener → messages table (production and staging).
+    startPoller({ db, processor });
+  }
 
   startIngestMonitor({
     ...ingestAlertSettings(),

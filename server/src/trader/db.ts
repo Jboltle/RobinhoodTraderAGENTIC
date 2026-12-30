@@ -42,7 +42,14 @@ import { and, asc, count, desc, eq, getTableColumns, gt, gte, inArray, isNotNull
 import { drizzle, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type postgres from 'postgres';
 
+import { INGEST_CHANNEL } from '../relaydesk/store.js';
 import { CALLER_ROSTER_PROBE_SQL, profileSource, type CallerRosterProbeRow } from '../relaydesk/callerRoster.js';
+import {
+  INGEST_MODE_PROBE_SQL,
+  toIngestModeProbe,
+  type IngestModeProbe,
+  type IngestModeProbeRow,
+} from './ingestMode.js';
 import { config } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
 import { connectPostgres } from '../shared/postgres.js';
@@ -128,6 +135,26 @@ export interface StoredCallout {
   readonly embeds: readonly Record<string, unknown>[];
   readonly parse: Callout | null;
   readonly parseStatus: CalloutFeedStatus;
+}
+
+/** One RelayDesk event the ingest poller may judge next. */
+export interface PendingIngestEvent {
+  readonly eventId: string;
+  readonly externalId: string;
+  readonly occurredAt: Date | null;
+  readonly capturedAt: Date;
+  readonly callerId: string | null;
+  readonly callerLabel: string | null;
+  readonly displayName: string | null;
+  readonly raw: Record<string, unknown>;
+}
+
+export interface IngestVerdictWrite {
+  readonly disposition: MessageDisposition;
+  readonly parse: Callout | null;
+  readonly code: string | null;
+  readonly reason: string | null;
+  readonly processed: boolean;
 }
 
 /** An unprocessed `messages` row, as the poller consumes it. */
@@ -400,6 +427,13 @@ export interface TraderDb {
    */
   listenForMessages(onMessage: () => void): Promise<boolean>;
 
+  /** Greenfield RelayDesk queue: verdict rows waiting for the trader. */
+  listPendingIngestEvents(limit: number): Promise<PendingIngestEvent[]>;
+  claimIngestVerdict(eventId: string, instanceId: string, staleBefore: Date): Promise<boolean>;
+  saveIngestVerdict(eventId: string, instanceId: string, verdict: IngestVerdictWrite): Promise<void>;
+  listenForIngestEvents(onEvent: () => void): Promise<boolean>;
+  probeIngestMode(): Promise<IngestModeProbe>;
+
   /** The feed: judged messages (recaps excluded), newest first. */
   listCallouts(limit: number): Promise<StoredCallout[]>;
   /**
@@ -524,7 +558,9 @@ export function createTraderDb(): TraderDb {
   // network, which WireGuard already encrypts. (The Bun-era leak that first
   // forced this is in docs/reports/2026-10-20-bun-tls-upgrade-leak.md.)
   const client = connectPostgres();
-  return guardDatabase<TraderDb>(new DrizzleTraderDb(drizzle(client), client), { once: ['listenForMessages'] });
+  return guardDatabase<TraderDb>(new DrizzleTraderDb(drizzle(client), client), {
+    once: ['listenForMessages', 'listenForIngestEvents'],
+  });
 }
 
 // =============================================================================
@@ -904,7 +940,16 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async latestIngestAt(): Promise<Date | null> {
-    // Ordered by sent_at because it is indexed and captured_at is not.
+    const fromRelayDesk = await whereTableExists(
+      this.client.unsafe<{ at: Date | null }[]>(
+        `select coalesce(
+           (select last_checked_at from ingest_status where only_row = true),
+           (select max(captured_at) from ingest_events)
+         ) as at`
+      ),
+      async () => [] as { at: Date | null }[]
+    );
+    if (fromRelayDesk[0]?.at) return fromRelayDesk[0].at;
     const [row] = await whereTableExists(
       this.db.select({ capturedAt: messages.capturedAt }).from(messages).orderBy(desc(messages.sentAt)).limit(1),
       () => []
@@ -976,7 +1021,106 @@ class DrizzleTraderDb implements TraderDb {
     return Promise.race([delivered, timedOut]);
   }
 
+  async listPendingIngestEvents(limit: number): Promise<PendingIngestEvent[]> {
+    const rows = await this.client.unsafe<
+      {
+        event_id: string;
+        external_id: string;
+        occurred_at: Date | null;
+        captured_at: Date;
+        caller_id: string | null;
+        caller_label: string | null;
+        display_name: string | null;
+        raw: Record<string, unknown>;
+      }[]
+    >(
+      `select e.id as event_id, e.external_id, e.occurred_at, e.captured_at, e.caller_id, e.caller_label,
+              coalesce(c.display_name, rc.display_name) as display_name, e.raw
+         from ingest_verdicts v
+         join ingest_events e on e.id = v.ingest_event_id
+         left join callers c on c.id = e.caller_id
+         left join relaydesk_callers rc on rc.id = e.caller_id
+        where v.processed_at is null
+        order by coalesce(e.occurred_at, e.captured_at) asc
+        limit $1`,
+      [limit]
+    );
+    return rows.map((row) => ({
+      eventId: row.event_id,
+      externalId: row.external_id,
+      occurredAt: row.occurred_at,
+      capturedAt: row.captured_at,
+      callerId: row.caller_id,
+      callerLabel: row.caller_label,
+      displayName: row.display_name,
+      raw: row.raw ?? {},
+    }));
+  }
+
+  async claimIngestVerdict(eventId: string, instanceId: string, staleBefore: Date): Promise<boolean> {
+    const rows = await this.client.unsafe<{ one: number }[]>(
+      `update ingest_verdicts
+          set claimed_at = now(), claimed_by = $2
+        where ingest_event_id = $1
+          and processed_at is null
+          and (claimed_at is null or claimed_by = $2 or claimed_at < $3)
+        returning 1 as one`,
+      [eventId, instanceId, staleBefore]
+    );
+    return rows.length > 0;
+  }
+
+  async saveIngestVerdict(eventId: string, instanceId: string, verdict: IngestVerdictWrite): Promise<void> {
+    await this.client.unsafe(
+      `update ingest_verdicts
+          set disposition = $3,
+              parse = $4,
+              code = $5,
+              reason = $6,
+              processed_at = case when $7 then now() else processed_at end
+        where ingest_event_id = $1
+          and claimed_by = $2`,
+      [
+        eventId,
+        instanceId,
+        verdict.disposition,
+        verdict.parse,
+        verdict.code,
+        verdict.reason,
+        verdict.processed,
+      ]
+    );
+  }
+
+  async probeIngestMode(): Promise<IngestModeProbe> {
+    const [row] = await this.client.unsafe<IngestModeProbeRow[]>(INGEST_MODE_PROBE_SQL);
+    return toIngestModeProbe(row ?? { has_ingest_events: false, has_messages: false });
+  }
+
+  async listenForIngestEvents(onEvent: () => void): Promise<boolean> {
+    let heard = (): void => {};
+    const delivered = new Promise<boolean>((resolve) => {
+      heard = () => resolve(true);
+    });
+    await this.client.listen(
+      INGEST_CHANNEL,
+      () => {
+        heard();
+        onEvent();
+      },
+      onEvent
+    );
+    await this.client.notify(INGEST_CHANNEL, 'probe');
+    const timedOut = new Promise<boolean>((resolve) => {
+      setTimeout(() => resolve(false), LISTEN_PROBE_TIMEOUT_MS).unref();
+    });
+    return Promise.race([delivered, timedOut]);
+  }
+
   async listCallouts(limit: number): Promise<StoredCallout[]> {
+    const relayDesk = await whereTableExists(this.listRelayDeskCallouts(limit), () => null);
+    if (relayDesk !== null) return relayDesk;
+
     // Egress: only what the feed shows — never raw, the full Discord payload.
     const rows = await whereTableExists(
       this.db
@@ -999,6 +1143,50 @@ class DrizzleTraderDb implements TraderDb {
       () => []
     );
     return rows.map(toStoredCallout);
+  }
+
+  private async listRelayDeskCallouts(limit: number): Promise<StoredCallout[]> {
+    const rows = await this.client.unsafe<
+      {
+        external_id: string;
+        occurred_at: Date | null;
+        captured_at: Date;
+        caller_id: string | null;
+        display_name: string | null;
+        raw: Record<string, unknown>;
+        disposition: MessageDisposition;
+        parse: Callout | null;
+      }[]
+    >(
+      `select e.external_id, e.occurred_at, e.captured_at, e.caller_id,
+              coalesce(c.display_name, rc.display_name, e.caller_label, 'RelayDesk') as display_name,
+              e.raw, v.disposition, v.parse
+         from ingest_events e
+         join ingest_verdicts v on v.ingest_event_id = e.id
+         left join callers c on c.id = e.caller_id
+         left join relaydesk_callers rc on rc.id = e.caller_id
+        where v.disposition is not null
+        order by coalesce(e.occurred_at, e.captured_at) desc
+        limit $1`,
+      [limit]
+    );
+    return rows.map((row) => {
+      const at = (row.occurred_at ?? row.captured_at).toISOString();
+      const preview =
+        typeof row.raw?.messagePreview === 'string' ? row.raw.messagePreview.trim() : row.display_name ?? 'RelayDesk';
+      return {
+        messageId: row.external_id,
+        channelId: 'relaydesk',
+        channelName: 'RelayDesk',
+        authorId: row.caller_id,
+        authorName: row.display_name ?? 'RelayDesk',
+        content: preview,
+        timestamp: at,
+        embeds: [],
+        parse: row.parse,
+        parseStatus: FEED_STATUS[row.disposition as Exclude<MessageDisposition, 'recap'>],
+      };
+    });
   }
 
   async listCallerEntries(
@@ -1086,7 +1274,7 @@ class DrizzleTraderDb implements TraderDb {
     const rows = await this.db.select().from(roster).orderBy(asc(roster.displayName));
     return rows.map((row) => ({
       id: row.id,
-      authorId: row.discordAuthorId,
+      authorId: row.discordAuthorId ?? row.id,
       displayName: row.displayName,
       avatarUrl: row.avatarUrl,
       lastSeenAt: row.lastSeenAt.toISOString(),
