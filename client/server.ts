@@ -69,6 +69,9 @@ async function proxyToTrader(req: Request, url: URL): Promise<Response> {
       body: hasBody ? req.body : undefined,
       // Bun/Node: stream the request body without buffering it first.
       duplex: 'half',
+      // A redeploy replaces the trader's container without closing connections
+      // to the old one. A request sent on a kept one would wait forever.
+      keepalive: false,
     } as RequestInit)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'trader unreachable'
