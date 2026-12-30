@@ -136,7 +136,6 @@ export default defineRailway((ctx) => {
       HEALTHCHECKS_WORKER_URL: preserve(),
       // The worker's own notices check. The trader will need a different one.
       HEALTHCHECKS_NOTICE_URL: preserve(),
-      LLM_MODEL: preserve(),
       NODE_ENV: "production",
     },
   });

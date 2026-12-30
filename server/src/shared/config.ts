@@ -36,14 +36,6 @@ const num = (s: string | undefined, fallback: number): number => {
   return Number.isFinite(parsed) ? parsed : fallback;
 };
 
-const requiredString = (name: string): string => {
-  const value = env[name]?.trim();
-  if (!value) {
-    throw new Error(`${name} is required. Set it in .env (see .env.example).`);
-  }
-  return value;
-};
-
 /** Unset means Jev; `parser` is the one-setting rollback to the LLM parser. */
 const decisionEngine = (raw: string | undefined): DecisionEngine => {
   const value = raw?.trim() || 'jev';
@@ -104,9 +96,9 @@ export const config = {
 
   // ---- LLM -------------------------------------------------------------------
   // Backend is inferred from this id in llm.ts. Optional `openai/`,
-  // `anthropic/`, or `ollama/` prefix overrides the heuristic. Still required
-  // on the Jev engine: recap insights and the rollback parser use it.
-  llmModel: requiredString('LLM_MODEL'),
+  // `anthropic/`, or `ollama/` prefix overrides the heuristic. The trader
+  // checks this in assertConfigValid(); the RelayDesk worker never loads an LLM.
+  llmModel: env.LLM_MODEL?.trim() ?? '',
   ollamaBaseUrl: env.OLLAMA_BASE_URL ?? 'http://localhost:11434',
   anthropicApiKey: env.ANTHROPIC_API_KEY ?? '',
   openaiApiKey: env.OPENAI_API_KEY ?? '',
@@ -188,6 +180,7 @@ export const config = {
    * private DATABASE_URL. Every query, sign-in included, goes through Drizzle
    * on this connection (see server/src/trader/db.ts).
    */
+  /** Postgres URL (Railway `Postgres.DATABASE_URL` on deploy). Env name is historical. */
   supabaseDbUrl: env.SUPABASE_DB_URL?.trim() ?? '',
   /** AES-256-GCM key material for broker tokens at rest. */
   rhTokensVaultKey: env.RH_TOKENS_VAULT_KEY?.trim() ?? '',
@@ -205,6 +198,7 @@ export function assertConfigValid(): void {
   const missing: string[] = [];
   if (!config.supabaseDbUrl) missing.push('SUPABASE_DB_URL');
   if (!config.rhTokensVaultKey) missing.push('RH_TOKENS_VAULT_KEY');
+  if (!config.llmModel) missing.push('LLM_MODEL');
   if (config.decisionEngine === 'jev' && !config.jevApiKey) missing.push('JEV_API_KEY');
 
   if (missing.length > 0) {
