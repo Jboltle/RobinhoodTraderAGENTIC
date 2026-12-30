@@ -336,6 +336,12 @@ test('a refused switch stays off and says why in plain words', async () => {
   expect(tradingSwitch.getAttribute('aria-checked')).toBe('false')
 })
 
+test('when exits copy the Caller, the page warns before trim % is set', async () => {
+  api.fetchSettings.mockResolvedValue({ ...SETTINGS, closeOrTrimPct: null })
+  const utils = await renderSettings({ canConnectAlpacaPaper: false })
+  expect(utils.getByText(/how much each trim sells/i)).toBeTruthy()
+})
+
 test('a save the trader could not make says so and keeps what was typed', async () => {
   const outage = 'The database did not answer. Try again in a moment.'
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: outage }, { status: 503 })))
