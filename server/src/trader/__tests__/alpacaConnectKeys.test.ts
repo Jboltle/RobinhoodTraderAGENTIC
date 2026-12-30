@@ -18,7 +18,7 @@ const ALPACA_ACCOUNT = {
 };
 
 function postKeys(body: { apiKey: string; apiSecret: string }) {
-  const harness = makeHarness({ executionMode: 'approval', alpaca: null });
+  const harness = makeHarness({ executionMode: 'approval' });
   harness.db.addUser(USER, TOKEN, ROBINHOOD.id);
   const response = harness.as(TOKEN, {
     method: 'POST',

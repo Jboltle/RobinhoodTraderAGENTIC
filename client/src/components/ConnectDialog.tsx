@@ -48,7 +48,7 @@ export function ConnectDialog({
   const [chosen, setChosen] = useState<Step | null>(null)
 
   const sharedDeploymentAlpaca = accounts.data?.canConnectAlpacaPaper === true
-  const firstStep: Step = accounts.isPending ? 'loading' : 'choose'
+  const firstStep: Step = accounts.isPending ? 'loading' : force ? 'robinhood' : 'choose'
   const step = open ? (chosen ?? firstStep) : null
   const robinhoodOpen = step === 'robinhood'
   const alpacaOpen = step === 'alpaca'

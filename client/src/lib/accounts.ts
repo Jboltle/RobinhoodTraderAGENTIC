@@ -91,14 +91,18 @@ export function connectsThroughRobinhood(account: ListedAccount | undefined): bo
 
 /**
  * What the banner and the Settings card offer for the viewed account:
- *   chooser   open the dialog on its first step, Robinhood or another broker
- *   robinhood open the Robinhood login, the only thing this sign-in can connect
+ *   chooser   open the dialog on its first step, Robinhood or Alpaca paper
+ *   robinhood legacy; no current sign-in path returns this
  */
 export type ConnectControl = 'chooser' | 'robinhood'
 
 export function connectControl(response: AccountsResponse | undefined): ConnectControl | null {
-  if (response?.canConnectAlpacaPaper) return 'chooser'
-  return connectsThroughRobinhood(selectedAccount(response)) ? 'robinhood' : null
+  const account = selectedAccount(response)
+  if (account?.adapter === 'alpaca') {
+    return response?.canConnectAlpacaPaper ? 'chooser' : null
+  }
+  // Robinhood (or unknown list): always offer the chooser so Alpaca paper keys work too.
+  return 'chooser'
 }
 
 /** On a button that opens the chooser: it must not name one broker. */
