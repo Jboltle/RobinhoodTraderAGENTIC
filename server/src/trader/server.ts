@@ -54,7 +54,7 @@ import type { McpRegistry } from './broker/registry.js';
 import { readEquityMarks } from './broker/equityMarks.js';
 import type { AccountRow, Broker, BrokerPosition, UserBroker } from './broker/types.js';
 import type { TokenState } from './robinhood/types.js';
-import type { AlpacaHttpClient } from './alpaca/client.js';
+import { createAlpaca, type AlpacaHttpClient } from './alpaca/client.js';
 
 const log = createLogger('trader:server');
 
@@ -102,6 +102,8 @@ const NO_ROBINHOOD_ACCOUNT_ERROR = 'this user has no Robinhood account to connec
 /** One answer for "not the owner" and "no keys here": neither is told which. */
 const ALPACA_UNAVAILABLE_ERROR = 'Alpaca paper is not available for this sign-in';
 const ALPACA_READ_FAILED_ERROR = 'Alpaca could not be read. Nothing was changed. Try again.';
+const ALPACA_KEYS_REJECTED_ERROR = 'those Alpaca keys were refused or could not be read';
+const ALPACA_LIVE_KEYS_ERROR = 'only Alpaca paper keys may be connected here';
 const UNUSABLE_ACCOUNT_ERROR =
   'that account cannot be used: its saved connection details cannot be read. Nothing was changed.';
 
@@ -110,6 +112,10 @@ const BrokerCallbackBodySchema = z.object({ redirectUrl: z.string() });
 
 /** `force` tears down the current session first — the settings Reconnect. */
 const BrokerConnectBodySchema = z.object({ force: z.boolean().optional() });
+const AlpacaConnectBodySchema = z.object({
+  apiKey: z.string().trim().min(1),
+  apiSecret: z.string().trim().min(1),
+});
 
 const SelectAccountBodySchema = z.object({ accountId: z.string().min(1) });
 
@@ -375,6 +381,55 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       externalAccountId: added.externalAccountId ?? remote.id,
     };
     log.info('Alpaca paper account provisioned', { userId: account.userId, accountId: added.id });
+    return reply.send({ account: summary });
+  });
+
+  fastify.post('/api/alpaca/connect', async (request, reply) => {
+    const account = requireAccount(request);
+    const parsed = AlpacaConnectBodySchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'apiKey and apiSecret are required' });
+    }
+    const client = createAlpaca({
+      apiKey: parsed.data.apiKey,
+      apiSecret: parsed.data.apiSecret,
+      paper: true,
+    });
+    if (client === null || !client.paper) {
+      return reply.status(400).send({ error: ALPACA_LIVE_KEYS_ERROR });
+    }
+    let remote;
+    try {
+      remote = await client.getAccount();
+    } catch (err: unknown) {
+      log.warn('Alpaca key validation failed', { error: (err as Error).message });
+      return reply.status(403).send({ error: ALPACA_KEYS_REJECTED_ERROR });
+    }
+    const added = await deps.db.ensureAlpacaPaperAccount(account.userId, account.id, {
+      externalAccountId: remote.id,
+      accountNumber: remote.account_number,
+    });
+    await deps.db.saveAlpacaCredentials(added.id, {
+      apiKey: parsed.data.apiKey,
+      apiSecret: parsed.data.apiSecret,
+      paper: true,
+    });
+    deps.brokers.drop(added.id);
+    connections.invalidate(added.id);
+    const { accounts: listings } = await deps.db.listAccounts(account.userId);
+    const listing = listings.find(({ account: row }) => row.id === added.id);
+    const summary: AlpacaAccountSummary = {
+      id: added.id,
+      label: added.label,
+      institution: added.institution,
+      isPaper: added.isPaper,
+      connected: listing?.connected ?? true,
+      needsReconnect: added.needsReconnect,
+      executionMode: listing?.executionMode ?? 'approval',
+      followedCallerCount: 0,
+      externalAccountId: added.externalAccountId ?? remote.id,
+    };
+    log.info('Alpaca paper account connected with user keys', { userId: account.userId, accountId: added.id });
     return reply.send({ account: summary });
   });
 

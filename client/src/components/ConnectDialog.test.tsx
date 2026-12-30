@@ -134,23 +134,22 @@ test('a sign-in that may add Alpaca paper chooses first, and nothing starts unti
   expect(api.fetchAlpacaPaper).not.toHaveBeenCalled()
 })
 
-test('everyone else goes straight to the Robinhood login, with no choice shown', async () => {
+test('without deployment Alpaca keys, the chooser still offers Alpaca paper for your own keys', async () => {
   api.fetchAccounts.mockResolvedValue(accountList({ canConnectAlpacaPaper: false }))
   const utils = renderDialog()
 
-  await waitFor(() => expect(api.connectBroker).toHaveBeenCalledWith({ force: false }, expect.anything()))
-  expect(utils.queryByRole('button', { name: /^Alpaca paper/ })).toBeNull()
-  expect(utils.dialog().getAttribute('aria-label')).toBe('Connect Robinhood')
-  // There was no choice to go back to.
-  await waitFor(() => expect(utils.container.querySelector(`a[href="${AUTH_URL}"]`)).not.toBeNull())
-  expect(utils.queryByRole('button', { name: 'Back' })).toBeNull()
+  const alpacaChoice = await utils.findByRole('button', { name: /^Alpaca paper/ })
+  expect(alpacaChoice.textContent).toContain('Connect your Alpaca paper API keys')
+  expect(utils.dialog().getAttribute('aria-label')).toBe('Connect an account')
+  expect(api.connectBroker).not.toHaveBeenCalled()
 })
 
-test('an account list that cannot be read also goes straight to Robinhood', async () => {
+test('an account list that cannot be read does not start Robinhood on its own', async () => {
   api.fetchAccounts.mockRejectedValue(new Error('trader unreachable'))
   renderDialog()
 
-  await waitFor(() => expect(api.connectBroker).toHaveBeenCalled())
+  await waitFor(() => expect(api.fetchAccounts).toHaveBeenCalled())
+  expect(api.connectBroker).not.toHaveBeenCalled()
 })
 
 // ---- Robinhood, after choosing it ----------------------------------------------
