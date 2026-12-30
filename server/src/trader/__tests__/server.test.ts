@@ -1623,7 +1623,8 @@ describe('GET /api/stream', () => {
     }
   }, 10_000);
 
-  it('logs a failed stream write', async () => {
+  it('logs a failed stream write and the next connection still delivers decisions', async () => {
+    harness.db.seedDecision(ACCOUNT_ID, decisionFixture('seed', { reason: 'after-reconnect' }));
     let stream: ServerResponse | undefined;
     harness.app.addHook('onRequest', async (_request, reply) => {
       stream = reply.raw;
@@ -1638,10 +1639,28 @@ describe('GET /api/stream', () => {
         signal: abort.signal,
         headers: { authorization: `Bearer ${TOKEN}` },
       });
-      stream!.emit('error', new Error('write failed'));
+      const failed = stream!;
+      failed.emit('error', new Error('write failed'));
 
       const lines = stderr.mock.calls.map(([line]) => String(line));
       expect(lines).toContainEqual(expect.stringMatching(/"live stream write failed","error":"write failed"/));
+      expect(failed.writableEnded).toBe(true);
+
+      abort.abort();
+      const again = new AbortController();
+      const response = await fetch(`http://127.0.0.1:${port}/api/stream`, {
+        signal: again.signal,
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      const reader = response.body!.getReader();
+      let buffer = '';
+      while (!buffer.includes('after-reconnect')) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error('stream ended early');
+        buffer += new TextDecoder().decode(value);
+      }
+      expect(buffer).toContain('event: decisions');
+      again.abort();
     } finally {
       stderr.mockRestore();
       abort.abort();
