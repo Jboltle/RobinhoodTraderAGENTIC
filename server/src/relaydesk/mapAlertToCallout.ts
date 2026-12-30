@@ -97,6 +97,12 @@ const refuseMarked = (verdict: RelayDeskVerdict, item: RelayDeskActivityItem): R
     ? failed('exit_unmatched', 'RelayDesk marked this item as needing correction; possible exit, not traded')
     : failed('needs_correction', 'RelayDesk marked this item as needing correction');
 
+/** Whether a verdict is about something that may have closed a position, so its holders must hear of it. */
+export function isPossibleExit(raw: unknown, verdict: RelayDeskVerdict): boolean {
+  const item = RelayDeskActivityItemSchema.safeParse(raw);
+  return item.success && mayBeExit(verdict, item.data);
+}
+
 function mayBeExit(verdict: RelayDeskVerdict, { eventType }: RelayDeskActivityItem): boolean {
   if (verdict.disposition === 'callout') return verdict.kind !== 'entry';
   if (verdict.disposition === 'not_callout') return false;

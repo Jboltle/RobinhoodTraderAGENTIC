@@ -22,6 +22,9 @@ import { hashPassword } from '../credentials.js';
 import { DatabaseError } from '../db/errors.js';
 import { createTraderDb, ensureTraderSchema, type TraderDb } from '../db.js';
 import { TraderEvents } from '../events.js';
+import { entryEvent, messageEvent } from '../ingest/__tests__/events.js';
+import { createPlanner } from '../ingest/planner.js';
+import { createIngestQueue } from '../ingest/queue.js';
 import { sweepMaxLoss } from '../maxLoss.js';
 import { runForAccount } from '../pipeline/index.js';
 import { createLoginSaver } from '../robinhood/loginSaver.js';
@@ -339,6 +342,39 @@ describe.skipIf(!RUN)('the trader on the RelayDesk tables', () => {
       expect((await db.getBrokerTokens(accountId))?.tokens?.access_token).toBe('refreshed');
       expect(await tradesOf(accountId)).toHaveLength(2);
     }, 20_000);
+
+    it('sells while RelayDesk events are judged and work waits for the account', async () => {
+      // Its own connection: Drizzle changes how the one it gets reads dates.
+      const client = postgres(DATABASE_URL, { max: 1, onnotice: () => {} });
+      const queue = createIngestQueue(client, 'trader-1');
+      const [table] = await sql<{ roster: string }[]>`
+        select coalesce(to_regclass('public.relaydesk_callers'), to_regclass('public.callers'))::text as roster`;
+      const signalId = randomUUID();
+      const [caller] = await sql<{ id: string }[]>`
+        insert into ${sql(table!.roster)} (name_key, display_name, last_seen_at) values (${signalId}, 'Riley', now()) returning id`;
+      const callerId = caller!.id;
+      await sql`insert into public.caller_signals (signal_id, signal_name, caller_id, last_seen_at) values (${signalId}, 'Riley', ${callerId}, now())`;
+      await setColumns({ followed_caller_ids: [callerId] });
+      for (const event of [entryEvent({}, { occurredAt: new Date() }), messageEvent('Fully out of QQQ', { occurredAt: new Date() })]) {
+        await sql`insert into public.ingest_events (external_id, occurred_at, signal_id, raw)
+          values (${randomUUID()}, ${event.occurredAt}, ${signalId}, ${sql.json(event.raw as postgres.JSONValue)})`;
+      }
+      expect(await createPlanner({ queue }).drain()).toBe(2);
+
+      await sql.begin(async (tx) => {
+        const work = await tx`update public.account_work set claimed_by = 'trader-1', claim_expires_at = now() + interval '1 minute'
+          where account_id = ${accountId} returning 1`;
+        expect(work).toHaveLength(1);
+        await sweep();
+      });
+
+      expect(broker.placeOrder.mock.calls.map(([{ instrument, quantity }]) => [instrument.symbol, quantity])).toEqual([
+        ['XYZ', 10],
+        ['QQQ', 3],
+      ]);
+      await sql`delete from public.ingest_events where signal_id = ${signalId}`;
+      await client.end();
+    });
 
     it('saves a sale the broker refused, so the page shows it', async () => {
       overrides.placeOrder = async () => Promise.reject(new Error('market closed'));

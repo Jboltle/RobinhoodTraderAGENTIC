@@ -84,7 +84,7 @@ export interface DiscordEnvelope {
 // Callout — the structured trade signal extracted from a Discord message
 // =============================================================================
 
-const validateTicker = (ticker: string): boolean => /^[A-Z][A-Z0-9]{0,5}$/.test(ticker.toUpperCase());
+export const validateTicker = (ticker: string): boolean => /^[A-Z][A-Z0-9]{0,5}$/.test(ticker.toUpperCase());
 
 export const OptionContractSchema = z.object({
   optionType: z.enum(OPTION_TYPES),
