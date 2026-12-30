@@ -116,7 +116,8 @@ export interface SubmittedOrder {
   symbol: string
   side: 'buy' | 'sell'
   assetType: 'equity' | 'option'
-  quantity: number
+  /** Null while a buy without a price waits, or when it ended before it had one. */
+  quantity: number | null
   orderType: 'market' | 'limit'
   limitPrice: number | null
   option: OptionContract | null
@@ -657,14 +658,28 @@ export const selectAccount = (accountId: string): Promise<string> =>
     return r.selectedAccountId
   })
 
+export interface LiveLimitAnswer {
+  /** What approving the trade would send now; null while it cannot be approved. */
+  liveLimit: { quantity: number; limitPrice: number } | null
+  /** Why there is none; null when the broker just has no price yet. */
+  reason: string | null
+}
+
+/** The size and limit of a waiting buy that came without a price, from the account's own broker. */
+export const fetchLiveLimit = (messageId: string, accountId: string): Promise<LiveLimitAnswer> =>
+  request<LiveLimitAnswer>(`/api/trades/${encodeURIComponent(messageId)}/live-limit`, {
+    headers: authHeadersFor(accountId),
+  })
+
 /**
- * Submit a trade that was sized and parked in approval mode. `accountId` is
- * the account whose card the button was on.
+ * Submit a trade that waits for approval. `accountId` is the account whose card
+ * the button was on. `shownQuantity` is the size on screen, for a trade that
+ * waited without one: the trader never buys more than that.
  */
-export const approveTrade = (messageId: string, accountId: string): Promise<Decision> =>
+export const approveTrade = (messageId: string, accountId: string, shownQuantity?: number): Promise<Decision> =>
   postJson<{ decision: Decision }>(
     `/api/trades/${encodeURIComponent(messageId)}/approve`,
-    {},
+    { quantity: shownQuantity },
     accountId,
   ).then((r) => r.decision)
 

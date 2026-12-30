@@ -16,7 +16,7 @@
  * and this sweep needs no other change.
  */
 import { createLogger, errorFields } from '../shared/logger.js';
-import { isTerminalOrderState, type Decision, type SubmittedOrder, type TradeExecutionMode } from '../shared/types.js';
+import { isTerminalOrderState, type Decision, type TradeOrder, type TradeExecutionMode } from '../shared/types.js';
 import { brokerStops } from './brokerStops.js';
 import type { OpenOrderRow, TraderDb } from './db.js';
 import { restMissingStops } from './stops.js';
@@ -218,7 +218,7 @@ async function syncAccount(
  * sometimes reports 159 for a 1.59 premium, and the order's own limit is the
  * reference when there is one.
  */
-export function applyBrokerState(order: SubmittedOrder, live: BrokerOrder, now: Date): SubmittedOrder {
+export function applyBrokerState<Order extends TradeOrder>(order: Order, live: BrokerOrder, now: Date): Order {
   const status = live.status?.toLowerCase() ?? order.status;
   const filled = status === 'filled';
   const partial = status === 'partially_filled';
@@ -249,4 +249,4 @@ export function applyBrokerState(order: SubmittedOrder, live: BrokerOrder, now: 
 }
 
 /** True once the monitor has nothing left to learn about this order. */
-export const isSettled = (order: SubmittedOrder): boolean => isTerminalOrderState(order.status);
+export const isSettled = (order: TradeOrder): boolean => isTerminalOrderState(order.status);

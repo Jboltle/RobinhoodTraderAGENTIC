@@ -425,12 +425,17 @@ export type DecisionKind =
   /** Server-side Max Loss flattened this open position. Does not count as a submitted entry. */
   | 'max_loss_exit';
 
-export interface SubmittedOrder {
+/** The order as a trade keeps it. */
+export interface TradeOrder {
   readonly symbol: string;
   readonly side: OrderSide;
   readonly assetType: AssetType;
-  /** Shares for equity orders; contracts for options orders. */
-  readonly quantity: number;
+  /**
+   * Shares for equity orders; contracts for options orders. Null only on a buy
+   * that waits for approval without a price: its size comes from the live price
+   * on the user's screen.
+   */
+  readonly quantity: number | null;
   readonly orderType: OrderType;
   readonly limitPrice: number | null;
   /** The callout stated no price: the limit came from a live quote and is set again on approval. */
@@ -468,6 +473,13 @@ export interface SubmittedOrder {
   readonly approvalId?: string;
 }
 
+/** An order with a size, the only kind a broker is ever given. */
+export interface SubmittedOrder extends TradeOrder {
+  readonly quantity: number;
+}
+
+export const hasSize = (order: TradeOrder): order is SubmittedOrder => order.quantity !== null;
+
 /** Broker states after which an order will never change again. */
 export const TERMINAL_ORDER_STATES: ReadonlySet<string> = new Set([
   'filled',
@@ -497,5 +509,5 @@ export interface Decision {
   readonly ticker: string | null;
   readonly action: OrderSide | null;
   /** Set when we attempted to submit (kind: 'submitted' or 'execution_failed'). */
-  readonly order: SubmittedOrder | null;
+  readonly order: TradeOrder | null;
 }

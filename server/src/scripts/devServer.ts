@@ -11,7 +11,7 @@
  * entrypoints — it is dev-only.
  */
 import { createLogger } from '../shared/logger.js';
-import type { Decision, SubmittedOrder } from '../shared/types.js';
+import type { Decision, TradeOrder } from '../shared/types.js';
 import { hashPassword } from '../trader/credentials.js';
 import { createFakeDb, fakeTokens } from '../trader/__tests__/fakeDb.js';
 import { TraderEvents } from '../trader/events.js';
@@ -43,7 +43,7 @@ await db.setPassword(USER.id, await hashPassword(DEV_PASSWORD));
 // Broker data now serves only with a stored connection of record; without
 // this the sandbox portfolio/performance would answer 409 "not connected".
 db.seedBrokerTokens(ACCOUNT_ID, fakeTokens('dev-access-token', 'dev-refresh-token'));
-// Approve refuses a buy while trading is off, and two of the seeded ones, which state no price, without buyUnpricedCallouts.
+// Approve refuses a buy while trading is off, and the seeded ones that state no price, without buyUnpricedCallouts.
 db.seedSettings(ACCOUNT_ID, { tradingEnabled: true, buyUnpricedCallouts: true, entryPct: 2, closeOrTrimPct: 25, maxLossPct: 20 });
 
 // A roster to exercise the Following picker. Deliberately more than a handful:
@@ -74,7 +74,7 @@ function seedPending(
   minutes: number,
   callerIndex: number,
   content: string,
-  order: SubmittedOrder,
+  order: TradeOrder,
   reason: string = summarizePendingApproval(order)
 ): void {
   const [authorId, authorName] = ROSTER[callerIndex]!;
@@ -161,6 +161,21 @@ seedPending(
     status: null,
   }
 );
+
+// No price from the Caller or the broker when it came in. The page reads one while it waits.
+seedPending('dev-msg-4', 2, 4, 'QQQ 500c 2026-10-16, small', {
+  symbol: 'QQQ',
+  side: 'buy',
+  assetType: 'option',
+  quantity: null,
+  orderType: 'limit',
+  limitPrice: null,
+  limitFromQuote: true,
+  budgetUsd: 500,
+  option: { optionType: 'call', strike: 500, expiration: '2026-10-16' },
+  orderId: null,
+  status: null,
+});
 
 // One settled row so the table shows pending trades sorting above history.
 db.seedCallout({

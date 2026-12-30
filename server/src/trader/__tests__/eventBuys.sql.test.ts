@@ -16,6 +16,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { TradeSettings } from '../../shared/types.js';
 import { INGEST_CHANNEL } from '../../relaydesk/store.js';
 import { BrokerUnavailableError, OrderUnconfirmedError } from '../broker/errors.js';
+import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
+import { hashPassword } from '../credentials.js';
 import { DayStartBuyingPower } from '../dailyLoss.js';
 import { createTraderDb, ensureTraderSchema, type TraderDb } from '../db.js';
 import { TraderEvents } from '../events.js';
@@ -26,6 +28,7 @@ import { createPlanner } from '../ingest/planner.js';
 import { createIngestQueue, type IngestQueue } from '../ingest/queue.js';
 import { sweepMaxLoss } from '../maxLoss.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
+import { buildServer } from '../server.js';
 import { makeFakeBroker, makeFakeRegistry, optionPosition, type FakeBroker } from './harness.js';
 
 const DATABASE_URL = process.env.EVENT_BUYS_TEST_DATABASE_URL?.trim() ?? '';
@@ -106,13 +109,27 @@ describe.skipIf(!RUN)('buying from RelayDesk events', { timeout: TEST_TIMEOUT_MS
     return id;
   };
 
-  const addEvent = async (seconds = 5, signalId = FEED): Promise<string> => {
-    const { occurredAt, raw } = entryEvent({}, { occurredAt: secondsAgo(seconds, new Date()) });
+  const addEvent = async (seconds = 5, signalId = FEED, over: Parameters<typeof entryEvent>[0] = {}): Promise<string> => {
+    const { occurredAt, raw } = entryEvent(over, { occurredAt: secondsAgo(seconds, new Date()) });
     const [row] = await sql<{ id: string }[]>`
       insert into public.ingest_events (external_id, occurred_at, signal_id, caller_label, raw)
       values (${randomUUID()}, ${occurredAt}, ${signalId}, 'Riley', ${sql.json(raw as postgres.JSONValue)}) returning id`;
     await sql.notify(INGEST_CHANNEL, '');
     return row!.id;
+  };
+
+  /** The dashboard's requests, as the account's owner. */
+  const signedIn = async (accountId: string) => {
+    const [owner] = await sql<{ id: string; email: string }[]>`
+      select u.id, u.email from public.users u join public.accounts a on a.user_id = u.id where a.id = ${accountId}`;
+    await db.setPassword(owner!.id, await hashPassword('correct horse battery'));
+    const token = randomUUID();
+    await db.createSession((await db.findPassword(owner!.email))!, token, new Date(Date.now() + 60_000));
+    const app = buildServer({ db, events: new TraderEvents(), brokers: registry(), executionMode: 'immediate', alpaca: null });
+    return (method: 'GET' | 'POST', url: string, body?: object) =>
+      app.inject({
+        method, url, headers: { authorization: `Bearer ${token}`, [VIEWED_ACCOUNT_HEADER]: accountId }, ...(body && { payload: body }),
+      });
   };
 
   const tradeOf = async (accountId: string, eventId: string) =>
@@ -375,6 +392,42 @@ describe.skipIf(!RUN)('buying from RelayDesk events', { timeout: TEST_TIMEOUT_MS
     ]);
     await sweep();
     expect(sentBy(accountId)).toMatchObject([{ side: 'sell', quantity: 4, instrument: { symbol: 'XYZ' } }]);
+  });
+
+  it('a buy without a price waits without a size while Max Loss still sells, and buys once with the size shown', async () => {
+    const accountId = await addAccount();
+    const broker = brokerOf(accountId);
+    start();
+    const boughtId = await addEvent();
+    await settled(accountId, boughtId);
+    await sql`update public.trades set order_payload = order_payload || '{"status":"filled","filledQuantity":4,"averageFillPrice":1.25}'
+      where ingest_event_id = ${boughtId}`;
+    await db.saveSettings(accountId, { ...(await db.getSettings(accountId)), executionMode: 'approval', buyUnpricedCallouts: true });
+
+    broker.getBuyQuote.mockResolvedValue(null);
+    broker.placeOrder.mockClear();
+    const eventId = await addEvent(5, FEED, { alertPrice: null, alertPriceSource: null });
+    await settled(accountId, eventId);
+    const waiting = await tradeOf(accountId, eventId);
+    expect(waiting).toMatchObject({
+      kind: 'pending_approval', order_payload: { quantity: null, limitPrice: null, limitFromQuote: true, budgetUsd: 500 },
+    });
+
+    broker.getPositions.mockResolvedValue([{ ...optionPosition('XYZ', 'call', 100, '2027-03-19', 4), averageEntryPrice: 1.25 }]);
+    broker.getMark.mockResolvedValue(0.5);
+    await sweepMaxLoss({ db, brokers: registry(), events: new TraderEvents(), enqueue: (_id, scan) => scan(), now: () => REGULAR_HOURS }, new Map());
+    expect(sentBy(accountId)).toMatchObject([{ side: 'sell', quantity: 4 }]);
+
+    broker.placeOrder.mockClear();
+    broker.getBuyQuote.mockResolvedValue({ price: 1, minTicks: null });
+    const call = await signedIn(accountId);
+    expect((await call('GET', `/api/trades/${eventId}/live-limit`)).json()).toEqual({ liveLimit: { quantity: 4, limitPrice: 1.05 }, reason: null });
+    expect(await tradeOf(accountId, eventId)).toEqual(waiting);
+
+    const answers = await Promise.all([1, 2].map(() => call('POST', `/api/trades/${eventId}/approve`, { quantity: 2 })));
+    expect(answers.map(({ statusCode }) => statusCode).sort()).toEqual([200, 409]);
+    expect(sentBy(accountId)).toMatchObject([{ side: 'buy', quantity: 2, limitPrice: 1.05 }]);
+    expect(await tradeOf(accountId, eventId)).toMatchObject({ kind: 'submitted', order_payload: { quantity: 2, limitPrice: 1.05 } });
   });
 
   it('Max Loss names the lot it sells, by its Caller, when the fill of an event buy is known', async () => {

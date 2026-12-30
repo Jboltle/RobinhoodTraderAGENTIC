@@ -8,7 +8,7 @@
  * buy found late its exits (docs/specs, "A buy that arrives late").
  */
 import { createLogger, errorFields } from '../shared/logger.js';
-import type { SubmittedOrder } from '../shared/types.js';
+import type { TradeOrder } from '../shared/types.js';
 import { BrokerUnavailableError } from './broker/errors.js';
 import { instrumentOf } from './broker/instrument.js';
 import { BROKER_CALL_TIMEOUT_MS } from './broker/orderSafety.js';
@@ -106,7 +106,7 @@ async function followUpAccount(
   }
 }
 
-function answerFrom(lookup: OrderLookup, order: SubmittedOrder): SendingAnswer {
+function answerFrom(lookup: OrderLookup, order: TradeOrder): SendingAnswer {
   switch (lookup.kind) {
     case 'found': {
       const answer = { orderId: lookup.order.orderId, status: lookup.order.status ?? 'submitted' };

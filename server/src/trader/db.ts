@@ -56,6 +56,7 @@ import {
   type OptionContract,
   type ResolvedTradeSettings,
   type SubmittedOrder,
+  type TradeOrder,
   type TradeSettings,
 } from '../shared/types.js';
 import {
@@ -388,7 +389,7 @@ export interface TraderDb {
    * Keyed like recordDecision's uniqueness, so it reaches synthetic rows
    * (max_loss_exit) as well as callout-driven ones.
    */
-  updateOrder(accountId: string, messageId: string, order: SubmittedOrder): Promise<void>;
+  updateOrder(accountId: string, messageId: string, order: TradeOrder): Promise<void>;
   /**
    * A hash of everything this account's feed page (listCallouts(limit) joined
    * with its decisions) is built from: equal versions mean an identical
@@ -878,7 +879,7 @@ class DrizzleTraderDb implements TraderDb {
     }));
   }
 
-  async updateOrder(accountId: string, messageId: string, order: SubmittedOrder): Promise<void> {
+  async updateOrder(accountId: string, messageId: string, order: TradeOrder): Promise<void> {
     await this.db
       .update(trades)
       .set({ orderPayload: order })
@@ -1741,7 +1742,7 @@ const tradeValues = (accountId: string, decision: Decision) => ({
 const SENT_NOW = sql`clock_timestamp()`;
 
 /** In id order everywhere, or two sales of the same purchases deadlock. */
-const purchaseIds = (order: SubmittedOrder | null): string[] =>
+const purchaseIds = (order: TradeOrder | null): string[] =>
   order?.side === 'sell' ? (order.lots ?? []).map((lot) => lot.lotId).sort() : [];
 
 /**
@@ -1750,7 +1751,7 @@ const purchaseIds = (order: SubmittedOrder | null): string[] =>
  * purchases it sells. The purchases are counted again in a second statement,
  * which sees a sale that committed while this one waited. Max Loss takes neither.
  */
-async function lockForSending(tx: Transaction, accountId: string, order: SubmittedOrder | null): Promise<void> {
+async function lockForSending(tx: Transaction, accountId: string, order: TradeOrder | null): Promise<void> {
   if (order?.side === 'buy') {
     await tx.select({ id: accounts.id }).from(accounts).where(eq(accounts.id, accountId)).for('share');
   }
@@ -1761,7 +1762,7 @@ async function lockForSending(tx: Transaction, accountId: string, order: Submitt
 }
 
 /** The purchases a sale names, as rows the database checks. The order keeps its own copy until its readers move over. */
-async function linkPurchases(tx: Transaction, saleId: string, order: SubmittedOrder | null): Promise<void> {
+async function linkPurchases(tx: Transaction, saleId: string, order: TradeOrder | null): Promise<void> {
   const links = purchaseIds(order).map((id) => {
     const lot = order!.lots!.find(({ lotId }) => lotId === id)!;
     return {

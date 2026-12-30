@@ -13,7 +13,7 @@
  * already reads.
  * ponytail: share sells are not counted. Upgrade path: an equity lot ledger.
  */
-import type { ResolvedTradeSettings, SubmittedOrder } from '../shared/types.js';
+import type { ResolvedTradeSettings, TradeOrder } from '../shared/types.js';
 import type { LotRow } from './lots.js';
 
 /** Option contracts are 100 shares. */
@@ -21,14 +21,14 @@ const OPTION_MULTIPLIER = 100;
 
 const FILLED = new Set(['filled', 'partially_filled']);
 
-function filledQty(order: SubmittedOrder): number {
+function filledQty(order: TradeOrder): number {
   const status = order.status?.toLowerCase() ?? '';
   if (!FILLED.has(status)) return 0;
   if (order.filledQuantity != null && order.filledQuantity > 0) return Math.floor(order.filledQuantity);
-  return status === 'filled' ? Math.floor(order.quantity) : 0;
+  return status === 'filled' ? Math.floor(order.quantity ?? 0) : 0;
 }
 
-function entryPrice(order: SubmittedOrder | null): number | null {
+function entryPrice(order: TradeOrder | null): number | null {
   if (!order) return null;
   return order.averageFillPrice ?? order.limitPrice ?? null;
 }
@@ -39,7 +39,7 @@ function entryPrice(order: SubmittedOrder | null): number | null {
  * no entry price, is skipped rather than guessed.
  */
 export function realizedOptionPnl(rows: readonly LotRow[], since: Date): number {
-  const buys = new Map<string, SubmittedOrder | null>();
+  const buys = new Map<string, TradeOrder | null>();
   for (const row of rows) if (row.action === 'buy') buys.set(row.id, row.order);
 
   let pnl = 0;

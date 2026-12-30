@@ -5,7 +5,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 
-import type { Callout, Decision, SubmittedOrder, TradeSettings } from '../../../shared/types.js';
+import type { Callout, Decision, TradeOrder, TradeSettings } from '../../../shared/types.js';
 import { BrokerUnavailableError, SymbolNotFoundError } from '../../broker/errors.js';
 import { TraderEvents } from '../../events.js';
 import type { RobinhoodMcpClient } from '../../robinhood/mcpClient.js';
@@ -192,7 +192,7 @@ describe('a broker that gives no price', () => {
 
     expect(trade).toMatchObject({ kind: 'pending_approval', order: { isUnchecked: true } });
     expect(trade.reason).toContain(NOT_CHECKED);
-    const approved: SubmittedOrder = { ...trade.order!, orderId: 'order-1', status: 'queued' };
+    const approved: TradeOrder = { ...trade.order!, orderId: 'order-1', status: 'queued' };
     expect(summarize(approved, null)).toContain(NOT_CHECKED);
   });
 });

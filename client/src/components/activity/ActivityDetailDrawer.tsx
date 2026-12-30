@@ -78,11 +78,11 @@ export function ActivityDetailDrawer({ item, onClose }: ActivityDetailDrawerProp
 
         {order && (
           <dl className="grid grid-cols-2 gap-3 rounded-xl border border-ink-600 bg-ink-800 p-4 text-sm">
-            <Fact label="Order" value={`${order.side} ${order.quantity}, ${order.orderType}`} />
+            <Fact label="Order" value={order.quantity === null ? `${order.side}, no size set` : `${order.side} ${order.quantity}, ${order.orderType}`} />
             <Fact label="Limit" value={formatPrice(order.limitPrice)} />
             <Fact
               label="Filled"
-              value={isOrderUnknown(decision) || decision?.kind === 'sending' ? '—' : `${order.filledQuantity ?? 0} of ${order.quantity}`}
+              value={isOrderUnknown(decision) || decision?.kind === 'sending' || order.quantity === null ? '—' : `${order.filledQuantity ?? 0} of ${order.quantity}`}
             />
             <Fact label="Average fill" value={formatPrice(order.averageFillPrice)} />
           </dl>

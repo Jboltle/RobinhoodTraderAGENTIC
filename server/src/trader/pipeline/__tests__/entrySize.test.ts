@@ -1,7 +1,7 @@
 /** A number the Caller states never sizes an entry. Contracts and prices are invented. */
 import { describe, expect, it, vi } from 'vitest';
 
-import type { Callout, SubmittedOrder } from '../../../shared/types.js';
+import type { Callout, TradeOrder } from '../../../shared/types.js';
 import { TraderEvents } from '../../events.js';
 import type { RobinhoodMcpClient } from '../../robinhood/mcpClient.js';
 import { BUYING, callerIdOf, createFakeDb, fakeTokens } from '../../__tests__/fakeDb.js';
@@ -40,7 +40,7 @@ const OPTION: Callout = {
 const unpriced = (callout: Callout): Callout => ({ ...callout, orderType: 'market', limitPrice: null });
 
 /** The order that goes out for this callout on an account with $10,000 that enters with 2.5%. */
-async function orderFor(callout: Callout): Promise<SubmittedOrder | null> {
+async function orderFor(callout: Callout): Promise<TradeOrder | null> {
   const isOption = callout.assetType === 'option';
   const broker = makeFakeBroker({
     buyingPowerUsd: 10_000,

@@ -5,7 +5,7 @@
  * usable quote no order is placed. Exits never come through here.
  */
 import { createLogger } from '../../shared/logger.js';
-import { optionLabel, type ResolvedTradeSettings, type SubmittedOrder } from '../../shared/types.js';
+import { optionLabel, type ResolvedTradeSettings, type SubmittedOrder, type TradeOrder } from '../../shared/types.js';
 import { BrokerUnavailableError } from '../broker/errors.js';
 import { floorToTick, instrumentOf } from '../broker/instrument.js';
 import type { Broker, BuyQuote } from '../broker/types.js';
@@ -24,7 +24,15 @@ const log = createLogger('trader:pipeline');
 /** How long a buy waits for the broker before it is given up: the price is moving meanwhile. */
 export const BROKER_READ_TIMEOUT_MS = 10_000;
 
-type OrderedInstrument = Pick<SubmittedOrder, 'symbol' | 'assetType' | 'option'>;
+/** The broker has no price at the moment, so a later try may find one. */
+export class NoLivePriceError extends NoQuoteError {}
+
+export interface LiveLimit {
+  readonly quantity: number;
+  readonly limitPrice: number;
+}
+
+type OrderedInstrument = Pick<TradeOrder, 'symbol' | 'assetType' | 'option'>;
 
 /**
  * The most an unpriced buy may pay per unit, from a quote read now: the highest
@@ -52,7 +60,7 @@ export async function quoteBuyLimit(
  * True for a held buy that must be priced again on approval. One held at market
  * is from before unpriced buys had a limit.
  */
-export function needsFreshQuote(order: SubmittedOrder): boolean {
+export function needsFreshQuote(order: TradeOrder): boolean {
   return order.side === 'buy' && (order.limitFromQuote === true || order.orderType === 'market' || order.limitPrice === null);
 }
 
@@ -64,7 +72,7 @@ export async function requoteHeldBuy(
   order: SubmittedOrder,
   settings: ResolvedTradeSettings,
   broker: Broker
-): Promise<SubmittedOrder> {
+): Promise<SubmittedOrder & LiveLimit> {
   const account = await withinTimeLimit(broker.getAccount(), 'the account');
   const { buyingPowerUsd } = account;
   requireBuyingPower(buyingPowerUsd);
@@ -74,8 +82,14 @@ export async function requoteHeldBuy(
     order.assetType === 'option'
       ? capContracts(order.symbol, order.quantity, limitPrice, buyingPowerUsd, settings.maxSingleContractPct, budgetUsd)
       : capShares(order.symbol, order.quantity, limitPrice, buyingPowerUsd, budgetUsd);
-  const requoted: SubmittedOrder = { ...order, quantity, orderType: 'limit', limitPrice, limitFromQuote: true };
+  const requoted = { ...order, quantity, orderType: 'limit', limitPrice, limitFromQuote: true } as const;
   return order.isRisky === true ? withinRiskyLimit(requoted, riskyLimitUsd(settings, account)) : requoted;
+}
+
+/** What approving this held buy would send now. Reads only. */
+export async function liveLimitOf(order: TradeOrder, settings: ResolvedTradeSettings, broker: Broker): Promise<LiveLimit> {
+  const { quantity, limitPrice } = await requoteHeldBuy({ ...order, quantity: order.quantity ?? Infinity }, settings, broker);
+  return { quantity, limitPrice };
 }
 
 async function readUsableQuote(order: OrderedInstrument, broker: Broker): Promise<BuyQuote> {
@@ -89,7 +103,7 @@ async function readUsableQuote(order: OrderedInstrument, broker: Broker): Promis
   }
   if (quote !== null && Number.isFinite(quote.price) && quote.price > 0) return quote;
 
-  throw new NoQuoteError(
+  throw new NoLivePriceError(
     `${label(order)}: the callout states no price and the broker has no quote for it that is live, so no order was placed`
   );
 }
