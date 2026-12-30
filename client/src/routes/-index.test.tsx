@@ -13,6 +13,7 @@ import { AccountGate } from '../components/AccountGate'
 import type {
   AccountsResponse,
   BookResponse,
+  Caller,
   CalloutItem,
   Decision,
   TrackedPosition,
@@ -30,11 +31,11 @@ const api = vi.hoisted(() => ({
   fetchAccounts: vi.fn<() => Promise<AccountsResponse>>(),
   setAccountChangedHandler: vi.fn(),
   fetchBook: vi.fn<() => Promise<BookResponse>>(),
-  fetchCallers: vi.fn(async () => []),
+  fetchCallers: vi.fn<() => Promise<Caller[]>>(),
   fetchCallouts: vi.fn<() => Promise<CalloutItem[]>>(async () => []),
   fetchPortfolio: vi.fn(async () => ({ portfolioValueUsd: 1000, openPositions: 0 })),
   fetchSettings: vi.fn<() => Promise<Pick<TradeSettings, 'followedCallerIds'>>>(async () => ({
-    followedCallerIds: null,
+    followedCallerIds: ['caller-harvey'],
   })),
   approveTrade: vi.fn(),
   rejectTrade: vi.fn(),
@@ -45,6 +46,14 @@ vi.mock('../lib/api', async (importOriginal) => ({
 }))
 // The test plays the stream's part by writing the caches it fills.
 vi.mock('../lib/stream', () => ({ useTraderStream: vi.fn() }))
+
+const HARVEY: Caller = {
+  id: 'caller-harvey',
+  authorId: 'harvey',
+  displayName: 'Harvey',
+  avatarUrl: null,
+  lastSeenAt: '2026-11-11T14:00:00.000Z',
+}
 
 const EMPTY_BOOK: BookResponse = {
   period: 'today',
@@ -111,6 +120,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   api.fetchAccounts.mockResolvedValue(listViewing('account-robinhood'))
   api.fetchCallouts.mockResolvedValue([])
+  api.fetchCallers.mockResolvedValue([HARVEY])
 })
 
 afterEach(() => {
@@ -264,7 +274,7 @@ test("the Following book waits for the account's settings; everyone's figures ne
   chooseBook(container, 'following')
   expectBookPlaceholders(container)
 
-  await act(async () => answerSettings({ followedCallerIds: ['harvey'] }))
+  await act(async () => answerSettings({ followedCallerIds: ['caller-harvey'] }))
   await waitFor(() => expect(container.textContent).toContain('Open 1'))
   expect(kpiValue(container, 'Day P&L')).toBe('-$100')
   expect(container.textContent).toContain('Closed today 0')
@@ -289,6 +299,16 @@ test('settings that cannot be read leave the Following book as placeholders and 
   chooseBook(container, 'all')
   expectEveryonesBook(container)
   expect(container.textContent).not.toContain('Followed Callers unavailable')
+})
+
+test('Callers that cannot be read leave the Following book as placeholders and say why', async () => {
+  api.fetchCallers.mockRejectedValue(new Error('trader unreachable'))
+  api.fetchBook.mockResolvedValue(TWO_CALLER_BOOK)
+  const { container } = await renderDashboard()
+  await waitFor(() =>
+    expect(container.textContent).toContain('Followed Callers unavailable (trader unreachable)'),
+  )
+  expectBookPlaceholders(container)
 })
 
 const PARKED: Decision = {

@@ -6,7 +6,7 @@ import {
   createRootRoute,
   createRouter,
 } from '@tanstack/react-router'
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { useState } from 'react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
@@ -25,6 +25,9 @@ const api = vi.hoisted(() => ({
   rejectTrade: vi.fn(),
 }))
 vi.mock('../../lib/api', () => api)
+
+// The Caller menu lists the same names as the rows these tests look for.
+configure({ defaultIgnore: 'script, style, option' })
 
 const ACCOUNT_ID = 'account-1'
 
@@ -63,6 +66,14 @@ const PENDING: Decision = {
   },
 }
 
+const DEMON: Caller = {
+  id: 'caller-demon',
+  authorId: 'demon',
+  displayName: 'Demon',
+  avatarUrl: null,
+  lastSeenAt: '2026-12-29T15:00:00.000Z',
+}
+
 function renderInbox(initialScope: CallerSelection = 'following') {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   function Harness() {
@@ -85,8 +96,8 @@ function renderInbox(initialScope: CallerSelection = 'following') {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  api.fetchCallers.mockResolvedValue([])
-  api.fetchSettings.mockResolvedValue({ followedCallerIds: ['demon'] })
+  api.fetchCallers.mockResolvedValue([DEMON])
+  api.fetchSettings.mockResolvedValue({ followedCallerIds: ['caller-demon'] })
   api.fetchCallouts.mockResolvedValue([
     { ...callout('demon-1', 'Demon', 'Buying NVDA here'), decision: PENDING },
     callout('bishop-1', 'Bishop', 'Buying TSLA here'),
@@ -117,7 +128,7 @@ test("Following waits for the settings; everyone's activity never stands in", as
   expect(await screen.findByText('Loading…')).toBeTruthy()
   expect(screen.queryByText('Demon')).toBeNull()
 
-  await act(async () => answerSettings({ followedCallerIds: ['demon'] }))
+  await act(async () => answerSettings({ followedCallerIds: ['caller-demon'] }))
   expect(await screen.findByText('Demon')).toBeTruthy()
   expect(screen.queryByText('Bishop')).toBeNull()
 
@@ -130,6 +141,15 @@ test('settings that cannot be read say why instead of showing everyone', async (
   renderInbox()
   expect((await screen.findByRole('alert')).textContent).toBe(
     'Followed Callers unavailable (trader unreachable)',
+  )
+  expect(screen.queryByText('Bishop')).toBeNull()
+})
+
+test('Callers that cannot be read say why instead of showing everyone', async () => {
+  api.fetchCallers.mockRejectedValue(new Error('trader unreachable'))
+  renderInbox()
+  expect((await screen.findByRole('alert')).textContent).toBe(
+    'Callers unavailable (trader unreachable)',
   )
   expect(screen.queryByText('Bishop')).toBeNull()
 })

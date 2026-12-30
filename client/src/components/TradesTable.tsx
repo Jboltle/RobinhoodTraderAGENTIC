@@ -29,7 +29,7 @@ import type {
 } from '../lib/api'
 import { callerPrice, priceGapPct } from '../lib/callerPrice'
 import { DEAD_ORDER_STATES } from '../lib/decisions'
-import { resolveTradeCaller, type TradeCallerFace } from '../lib/following'
+import { callersByAuthorId, resolveTradeCaller, type TradeCallerFace } from '../lib/following'
 
 /** Decision kinds that belong in the trades table at all. */
 const TRADE_KINDS = new Set<DecisionKind>([
@@ -279,7 +279,7 @@ export function TradesTable({
 
   const rows = useMemo<TradeRowData[]>(() => {
     const calloutByMessageId = new Map(callouts.map((c) => [c.messageId, c]))
-    const rosterByAuthorId = new Map(callers.map((c) => [c.authorId, c]))
+    const rosterByAuthorId = callersByAuthorId(callers)
     return (
       trades
         .filter((d) => matchesTradeFilter(d.kind, filter))

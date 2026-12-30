@@ -9,6 +9,7 @@ import { Fragment, useState } from 'react'
 
 import type { Caller, Decision, TrackedPosition } from '../../lib/api'
 import { fmtPremium, fmtUsd, pnlTone } from '../../lib/book'
+import { callersByAuthorId } from '../../lib/following'
 import { recapText } from '../../lib/recapText'
 import { dayLabel, monthLabel, type Session, type SessionTrade } from '../../lib/sessions'
 import { PositionCard } from '../book/PositionCard'
@@ -29,8 +30,8 @@ export function SessionDetail({
   callers: Caller[]
   decisionByMessageId: Map<string, Decision>
 }) {
-  const callerById = new Map(callers.map((c) => [c.authorId, c]))
-  const callerNames = new Map(callers.map((c) => [c.authorId, c.displayName]))
+  const callerById = callersByAuthorId(callers)
+  const callerNames = new Map([...callerById].map(([authorId, { displayName }]) => [authorId, displayName]))
   const [preview, setPreview] = useState(false)
   const text = recapText(session, callerNames)
   const { dow, day } = dayLabel(session.date)

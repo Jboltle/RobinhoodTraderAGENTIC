@@ -105,7 +105,7 @@ test('saving settings on an ended session signs this browser out, like any other
   setUnauthorizedHandler(onUnauthorized)
 
   answers.push(Response.json({ error: 'invalid or expired token' }, { status: 401 }))
-  await expect(saveSettings({}, 'account-robinhood')).rejects.toThrow('401')
+  await expect(saveSettings({}, 'account-robinhood')).rejects.toThrow('invalid or expired token')
   expect(onUnauthorized).toHaveBeenCalledTimes(1)
   setUnauthorizedHandler(() => {})
 })

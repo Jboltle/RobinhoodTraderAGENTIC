@@ -14,6 +14,7 @@ import {
 } from '../../lib/calloutFeed'
 import { needsUser } from '../../lib/decisions'
 import { CallerScopeSelect } from '../callers/CallerScopeSelect'
+import { callersByAuthorId } from '../../lib/following'
 import { Notice } from '../Notice'
 import { ActivityDetailDrawer } from './ActivityDetailDrawer'
 import { ActivityLedger } from './ActivityLedger'
@@ -34,14 +35,14 @@ interface ActivityInboxProps {
 
 export function ActivityInbox({ scope, onScopeChange }: ActivityInboxProps) {
   const feed = useCalloutFeed()
-  const { callouts, callers, settings, decisionByMessageId } = feed
+  const { callouts, callers, settings, followedAuthors, decisionByMessageId } = feed
   const [tab, setTab] = useState<ActivityTab>('all')
   const [search, setSearch] = useState('')
   const [opened, setOpened] = useState<ActivityItem | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
   const rosterByAuthorId = useMemo(
-    () => new Map((callers.data ?? []).map((c) => [c.authorId, c])),
+    () => callersByAuthorId(callers.data ?? []),
     [callers.data],
   )
   const activity = useMemo(
@@ -49,16 +50,16 @@ export function ActivityInbox({ scope, onScopeChange }: ActivityInboxProps) {
     [callouts.data, decisionByMessageId, rosterByAuthorId],
   )
 
-  // Until the settings load, whom the account follows is unknown, and
+  // Until the settings and the Callers load, whom the account follows is unknown, and
   // everyone's activity must not stand in for the Following view. A trade that
   // needs the user is listed all the same, whatever could not be read.
-  const isAwaitingFollowing = scope === 'following' && settings.data === undefined
-  const followedCallerIds = settings.data?.followedCallerIds ?? null
+  const isAwaitingFollowing = scope === 'following' && followedAuthors.ids === undefined
+  const followed = followedAuthors.ids ?? null
   const isPartial = callouts.data === undefined || isAwaitingFollowing
-  const isLoading = callouts.isPending || (isAwaitingFollowing && settings.isPending)
+  const isLoading = callouts.isPending || (isAwaitingFollowing && followedAuthors.isPending)
   const matching = activity.filter(
     (item) =>
-      (isAwaitingFollowing ? needsUser(item.decision) : isInScope(item, scope, followedCallerIds)) &&
+      (isAwaitingFollowing ? needsUser(item.decision) : isInScope(item, scope, followed)) &&
       matchesSearch(item, search),
   )
   const visible = matching.filter((item) => tab === 'all' || item.category === tab)
@@ -115,7 +116,7 @@ export function ActivityInbox({ scope, onScopeChange }: ActivityInboxProps) {
       <div ref={listRef} tabIndex={-1} aria-label="Activity" role="region" className="outline-none">
         {visible.length > 0 && <ActivityLedger items={visible} onSelect={setOpened} />}
         {visible.length === 0 && !isPartial && (
-          <Notice>{emptyMessage(scope, followedCallerIds, search, tab)}</Notice>
+          <Notice>{emptyMessage(scope, settings.data?.followedCallerIds.length === 0, search, tab)}</Notice>
         )}
         {visible.length === 0 && isLoading && <Notice>Loading…</Notice>}
       </div>
@@ -163,7 +164,7 @@ function feedProblems(
   const sources = [
     { name: 'Activity', query: callouts },
     ...(scope === 'following' ? [{ name: 'Followed Callers', query: settings }] : []),
-    { name: 'Caller names', query: callers },
+    { name: 'Callers', query: callers },
   ]
   const liveDown: FeedProblem[] = isLiveDown ? [{ text: LIVE_DOWN_TEXT, retry: null }] : []
   const unread = sources.flatMap(({ name, query }): FeedProblem[] =>
@@ -215,11 +216,11 @@ function ActivityTabs({
 
 function emptyMessage(
   scope: CallerSelection,
-  followedCallerIds: readonly string[] | null,
+  isFollowingNobody: boolean,
   search: string,
   tab: ActivityTab,
 ): ReactNode {
-  if (scope === 'following' && followedCallerIds?.length === 0) {
+  if (scope === 'following' && isFollowingNobody) {
     return (
       <>
         This account follows nobody yet. Choose who to copy on the{' '}

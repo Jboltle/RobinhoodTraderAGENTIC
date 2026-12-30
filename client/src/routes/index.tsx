@@ -1,6 +1,5 @@
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import type { UseQueryResult } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 
 import { CalledAt } from '../components/CalledAt'
@@ -22,12 +21,11 @@ import type {
   PerformanceRow,
   PortfolioSummary,
   StageEvent,
-  TradeSettings,
 } from '../lib/api'
 import { filterByCaller, summarizeBook, type CallerSelection } from '../lib/book'
-import { LIVE_DOWN_TEXT, useCalloutFeed } from '../lib/calloutFeed'
+import { LIVE_DOWN_TEXT, useCalloutFeed, type FollowedAuthors } from '../lib/calloutFeed'
 import { latestDecision } from '../lib/decisions'
-import { isShownToFollower } from '../lib/following'
+import { callersByAuthorId, isShownToFollower } from '../lib/following'
 
 export const Route = createFileRoute('/')({ component: Dashboard, ssr: false })
 
@@ -44,7 +42,7 @@ const CLOSED_HEADING: Record<BookPeriod, string> = {
 }
 
 function Dashboard() {
-  const { decisions, callouts, settings, callers, decisionByMessageId, isLiveDown } = useCalloutFeed()
+  const { decisions, callouts, callers, followedAuthors, decisionByMessageId, isLiveDown } = useCalloutFeed()
   // No queryFn/polling: hydrated and kept live by the SSE stream
   // (lib/stream.ts) — snapshot on connect, pushes thereafter.
   const performance = useQuery<PerformanceRow[]>({
@@ -58,11 +56,10 @@ function Dashboard() {
     enabled: false,
   })
 
-  // null (or settings still loading) = show everyone. Callouts stored before
+  // Everyone until it is known whom the account follows. Callouts stored before
   // author identity was kept (authorId null) stay visible.
-  const followedCallerIds = settings.data?.followedCallerIds ?? null
   const visibleCallouts = (callouts.data ?? []).filter((c) =>
-    isShownToFollower(c.authorId, followedCallerIds),
+    isShownToFollower(c.authorId, followedAuthors.ids ?? null),
   )
 
   const pending = [...decisionByMessageId.values()]
@@ -81,7 +78,7 @@ function Dashboard() {
 
       <Book
         callers={callers.data ?? []}
-        settings={settings}
+        followedAuthors={followedAuthors}
         decisionByMessageId={decisionByMessageId}
       />
 
@@ -184,12 +181,11 @@ function PendingApprovals({
 
 function Book({
   callers,
-  settings,
+  followedAuthors,
   decisionByMessageId,
 }: {
   callers: Caller[]
-  /** The viewed account's settings: whom it follows. */
-  settings: UseQueryResult<TradeSettings>
+  followedAuthors: FollowedAuthors
   decisionByMessageId: Map<string, Decision>
 }) {
   const [period, setPeriod] = useState<BookPeriod>('today')
@@ -205,15 +201,15 @@ function Book({
     retry: false,
   })
 
-  const callerById = useMemo(() => new Map(callers.map((c) => [c.authorId, c])), [callers])
-  // Whom the account follows is not known until its settings have loaded,
-  // and the book arrives first as often as not. The Following view waits for
+  const callerById = useMemo(() => callersByAuthorId(callers), [callers])
+  // Whom the account follows is not known until its settings and the Callers have
+  // loaded, and the book arrives first as often as not. The Following view waits for
   // both: everyone's figures must never stand in for the account's own.
-  const awaitingSettings = selection === 'following' && settings.data === undefined
-  const entries = awaitingSettings ? undefined : book.data
-  const followedCallerIds = settings.data?.followedCallerIds ?? null
-  const open = filterByCaller(entries?.open ?? [], selection, followedCallerIds)
-  const closed = filterByCaller(entries?.closed ?? [], selection, followedCallerIds)
+  const awaitingFollowing = selection === 'following' && followedAuthors.ids === undefined
+  const entries = awaitingFollowing ? undefined : book.data
+  const followed = followedAuthors.ids ?? []
+  const open = filterByCaller(entries?.open ?? [], selection, followed)
+  const closed = filterByCaller(entries?.closed ?? [], selection, followed)
   // Null until there is something to total: an empty book and no book yet
   // (first load, or just after an account switch emptied the cache) are
   // different.
@@ -236,9 +232,9 @@ function Book({
             Book unavailable ({(book.error as Error).message})
           </p>
         )}
-        {awaitingSettings && settings.isError && (
+        {awaitingFollowing && followedAuthors.error && (
           <p className="rounded-md bg-warn/10 px-3 py-1.5 text-xs text-warn">
-            Followed Callers unavailable ({(settings.error as Error).message})
+            Followed Callers unavailable ({followedAuthors.error.message})
           </p>
         )}
         {book.data && (
@@ -275,7 +271,7 @@ function Book({
             ))}
           </div>
         </div>
-        {(book.isPending || (awaitingSettings && settings.isPending)) && (
+        {(book.isPending || (awaitingFollowing && followedAuthors.isPending)) && (
           <EmptyState>Loading…</EmptyState>
         )}
         {entries && book.isSuccess && visibleOpen.length === 0 && (

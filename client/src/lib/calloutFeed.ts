@@ -10,6 +10,7 @@ import type { UseQueryResult } from '@tanstack/react-query'
 import { fetchCallers, fetchCallouts, fetchSettings } from './api'
 import type { Caller, CalloutItem, Decision, TradeSettings } from './api'
 import { latestDecision } from './decisions'
+import { followedAuthorIds } from './following'
 
 const FEED_POLL_MS = 60_000
 /** How many messages GET /api/callouts returns; mirrors DEFAULT_CALLOUTS_LIMIT in server/src/trader/server.ts. */
@@ -18,10 +19,19 @@ export const CALLOUT_FEED_SIZE = 100
 export const LIVE_DOWN_TEXT =
   'Live updates are down, reconnecting. Trades waiting for your approval may be missing.'
 
+/** Whom this account follows, by the id their messages carry. */
+export interface FollowedAuthors {
+  /** Undefined until it is known: everyone's figures must not stand in for the account's own. */
+  ids: readonly string[] | undefined
+  isPending: boolean
+  error: Error | null
+}
+
 /** Who can be followed, and whom this account follows. */
 export interface FollowingQueries {
   settings: UseQueryResult<TradeSettings>
   callers: UseQueryResult<Caller[]>
+  followedAuthors: FollowedAuthors
 }
 
 export interface CalloutFeed extends FollowingQueries {
@@ -45,7 +55,23 @@ export function useFollowingQueries(): FollowingQueries {
     queryFn: fetchCallers,
     retry: false,
   })
-  return { settings, callers }
+  const followedAuthors = useMemo(
+    () => readFollowedAuthors(settings, callers),
+    [settings.data, settings.error, callers.data, callers.error],
+  )
+  return { settings, callers, followedAuthors }
+}
+
+function readFollowedAuthors(
+  settings: UseQueryResult<TradeSettings>,
+  callers: UseQueryResult<Caller[]>,
+): FollowedAuthors {
+  const followed = settings.data?.followedCallerIds
+  // Nobody followed needs no roster to look up.
+  const ids =
+    followed?.length === 0 ? followed : followed && callers.data && followedAuthorIds(followed, callers.data)
+  const error = ids === undefined ? (settings.error ?? callers.error) : null
+  return { ids, isPending: ids === undefined && error === null, error }
 }
 
 export function useCalloutFeed(): CalloutFeed {
@@ -65,7 +91,7 @@ export function useCalloutFeed(): CalloutFeed {
     refetchInterval: FEED_POLL_MS,
     retry: false,
   })
-  const { settings, callers } = useFollowingQueries()
+  const { settings, callers, followedAuthors } = useFollowingQueries()
   useFetchUnseenCallouts(callouts.data, decisions.data)
 
   // ponytail: both sources are the most recent page (50 decisions besides the
@@ -80,7 +106,7 @@ export function useCalloutFeed(): CalloutFeed {
     return map
   }, [callouts.data, decisions.data])
 
-  return { decisions, callouts, settings, callers, decisionByMessageId, isLiveDown }
+  return { decisions, callouts, settings, callers, followedAuthors, decisionByMessageId, isLiveDown }
 }
 
 /**
