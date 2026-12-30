@@ -61,9 +61,15 @@ $expand$`,
   },
   {
     name: '20260924120000_message_claims',
-    sql: `alter table public.messages
+    sql: `alter table if exists public.messages
   add column if not exists claimed_at timestamptz,
   add column if not exists claimed_by text`,
+  },
+  {
+    name: '20261229230000_credentials_key_version',
+    sql: `alter table public.accounts
+  add column if not exists credentials_key_version smallint
+    check (credentials_key_version > 0)`,
   },
   {
     name: '20261229220000_password_sign_in',
