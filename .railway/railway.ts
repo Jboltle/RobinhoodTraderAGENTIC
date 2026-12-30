@@ -64,8 +64,11 @@ export default defineRailway((ctx) => {
     ...(isProd ? { cdn: { enabled: true } } : {}),
     env: {
       // The Postgres in the same environment, so staging cannot be pointed at
-      // production's database by a typo.
-      SUPABASE_DB_URL: Postgres.env.DATABASE_URL,
+      // production's database by a typo. callout-trader uses Railway's DATABASE_URL
+      // name; production and Staging keep the legacy SUPABASE_DB_URL for the Listener.
+      ...(isCalloutTrader
+        ? { DATABASE_URL: Postgres.env.DATABASE_URL }
+        : { SUPABASE_DB_URL: Postgres.env.DATABASE_URL }),
       // Only production can place a real-money order: elsewhere only a paper account
       // trades (server/src/trader/broker/paperAccount.ts). Production's kill switch
       // stays a value held in Railway so it can be flipped there without a file change.
@@ -130,7 +133,7 @@ export default defineRailway((ctx) => {
     replicas: { "us-east4-eqdc4a": 1 },
     deploy: { limitOverride: { containers: { cpu: 0.5, memoryBytes: 1000000000 } } },
     env: {
-      SUPABASE_DB_URL: Postgres.env.DATABASE_URL,
+      DATABASE_URL: Postgres.env.DATABASE_URL,
       RELAYDESK_FIREBASE_API_KEY: preserve(),
       RELAYDESK_FIREBASE_REFRESH_TOKEN: preserve(),
       HEALTHCHECKS_WORKER_URL: preserve(),
