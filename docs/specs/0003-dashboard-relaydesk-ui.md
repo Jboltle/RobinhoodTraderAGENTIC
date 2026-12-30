@@ -204,7 +204,7 @@ Portfolio value, open positions, and P/L in $ and % for each position also stay.
 | Still needed by | What it uses | What to do |
 | --- | --- | --- |
 | Broker stops (`stops.ts`), to leave out expired contracts | `isoDateEt` from `book/ladder.ts` | Move it to a shared date file |
-| **Max Loss, own targets and close settings**, for a broker with no option prices; the check of a new entry against the market | The shared prices in `broker/quotes.ts` | **Keep.** The book only borrowed them |
+| Own targets, for a broker with no option prices; the check of a new entry against the market | The shared prices in `broker/quotes.ts`, read with any user's login | Replace with the [account's own broker](#whose-prices-are-used). Nothing else needs the shared prices once the book is gone |
 | Trailing and breakeven stops | The highest price since the user's fill | `trades.peak_price`, written by the check of own exits. The book's peak starts at the Caller's entry, so it is the wrong number |
 | Matching an exit to a Caller's [one open trade](#exits-from-messages) | The Caller's entries and closes | Read the stored events. The book has a similar lookup (`findTrackedOpen`); don't build on it |
 | Approve, reject | `decisionsByMessageId` in `db.ts` | Keep. The book's route used it too |
@@ -320,7 +320,7 @@ The 90% is our default. A callout the Caller closed is complete for everyone.
 | **Alpaca** | Official | Official | Sold separately by Alpaca, so usually none |
 | **Robinhood** | Official | The last trade, not the official close: marked "approximate" | Not an official close: marked "approximate". It can refuse an index |
 
-**So somebody with only Alpaca may see incomplete results** when a Caller posts index callouts such as SPX. How often is being counted. The page then says "Your broker gives no index prices", not that something failed.
+**So somebody with only Alpaca may see incomplete results** when a Caller posts index callouts such as SPX. The page then says "Your broker gives no index prices", not that something failed.
 
 **Each broker adapter supplies its closing prices through one interface.** The calculation gets a price and never learns which broker it came from, so another broker is one new class.
 
@@ -332,7 +332,7 @@ Both brokers' terms, as we read them, forbid passing their prices on to other pe
 - The server takes the user from the session, never from the request.
 - What is pushed to everybody carries posted results only. The viewer's part comes from their own request, sent as `private, no-store`, and the browser drops it on sign-out.
 - Logs, alerts and AI prompts never contain these prices or results.
-- **Prices of open callouts come only from the viewer's own brokers**: the one shown on the Dashboard first, then another of theirs with a price under 2 minutes old. An older price is shown with its time and left out of the total. `broker/quotes.ts` shares prices between users today, so this needs a way of its own.
+- **Prices of open callouts come only from the viewer's own brokers**: the one shown on the Dashboard first, then another of theirs with a price under 2 minutes old. An older price is shown with its time and left out of the total. The shared prices in `broker/quotes.ts` are never used for this.
 
 ## Profit and loss
 
@@ -356,13 +356,22 @@ Both are before fees, and say so: the brokers' order data we read has no fees in
 | What was bought, and for how much | Buy rows in `trades`: `filledQuantity` and `averageFillPrice` in `order_payload` |
 | What was sold, for how much, and when | Sell rows: the same two, and `filledAt` |
 | Which purchase a sale sold | `exit_lots`. A Max Loss sale saved without links counts against the purchase in its key |
-| The price now | The same price as in My positions, through the broker adapter. When a broker can't price options, the adapter layer already takes the shared price |
+| The price now | The same price as in My positions, from [the broker that holds the position](#whose-prices-are-used) |
 
 For each purchase that a sale touched: **(sale price − purchase price) × contracts sold × 100**, or × 1 for stock.
 
 - **Only a fill price counts.** Never the limit, the Caller's price or an estimate. The daily loss limit falls back to the limit price today; this must not.
 - One query works out closed profit for all three periods. It hands out what a sale filled the same way as `sold_from_purchase` in PR #23, so the two can't disagree.
 - **What is still held is what was bought less what sales really filled**, not `open_quantity`. That column also leaves out what a working sale has reserved, so those contracts would be in neither figure.
+
+### Whose prices are used
+
+**Open profit, My positions, Max Loss, own targets and close settings use only the user's own connected broker**, the one that holds the position. The check of a new entry uses the broker that would buy it. Another user's login is never asked, and no price is shared between users. This is our default, not the owner's decision.
+
+- Users connect Alpaca or Robinhood, and both price options, so borrowing a price isn't needed. As we read both brokers' terms, it isn't allowed either.
+- **If that broker gives no price, the page says so:** "no price" beside the position, and "1 position not counted" beside open profit.
+- **Max Loss then can't judge the position, and tells the user** under [Needs attention](#activity-rules). It never uses another user's price, the Caller's price or an old one.
+- An entry that can't be checked is handled as today when no price can be read.
 
 ### How each case counts
 
@@ -1084,8 +1093,9 @@ The first seven rows win over the rest, and a buy that is or was not found wins 
 - **Sizes shown are always this account's own.** A count such as "100 shares" appears only inside the original message. It is not in the table, the order box or the API.
 - **An order to check stays until the trader finds out what happened to it.** It can't be dismissed, because the order may exist and still holds its contracts. An exit that waits for that order is shown with it.
 - **Sending a sale again is the same sale**, under the same order id, as in PR #18. Its contracts stay taken while it waits. Reject says before the click: "This sends nothing, but the first order may still arrive. Until we know, only max loss can sell these contracts from here."
-- **Needs attention also lists what has no alert of its own**: a notice opened by a [gap](#exits-to-check), a sale by the user's own rules that needs checking, a sale that makes up for a Caller's Sell after [a late buy](#a-buy-that-shows-up-late), and a Max Loss that the user's own buy at the broker is blocking. Activity has no row for these.
+- **Needs attention also lists what has no alert of its own**: a notice opened by a [gap](#exits-to-check), a sale by the user's own rules that needs checking, a sale that makes up for a Caller's Sell after [a late buy](#a-buy-that-shows-up-late), and a Max Loss that is blocked by the user's own buy at the broker or has no price to go by. Activity has no row for these.
 - **A blocked Max Loss says what to do:** "Your max loss couldn't sell NVDA $150 call 1/15. A buy you placed at Robinhood yourself is in the way, and we never cancel those. Cancel it in the Robinhood app, or sell there." It leaves the list once Max Loss has sold or nothing is held any more. The operator is alerted too.
+- **A Max Loss without a price is listed too**, after 2 minutes without one while the market is open: "Your max loss can't watch NVDA $150 call 1/15: Robinhood gives no price for it. Sell it yourself if you want out." It comes once, with Close beside it, and goes when a price is back or nothing is held any more.
 - A call that two followed Callers post has a row for each, and each is bought.
 - A risky callout that was bought says so in the order box: "Risky: 1 instead of 2, to stay under $253."
 - An order cancelled after a partial fill stays in Trades and shows the filled quantity.
@@ -1628,10 +1638,11 @@ Needed for the decisions above:
 27. **A sale's fill is saved with its real price and time.** `filledAt` is set today only when an order filled completely, and to the time we noticed. A sale that filled in part needs it too, with the broker's time where it gives one. Every adapter gives only a real fill price, or none. The Robinhood reader takes the order's `price` when there is none, which must stop.
 28. **A buy that was found late stays recognizable.** `not_found_at` is cleared once it is found, so the trader also saves `foundLateAt` in `order_payload`: the time on our clock when we found it, not when it filled. Without it, "This buy went through after all" can't be shown after a reload. The orders that could be a buy are kept in memory from the trader's last check, about 15 seconds apart, and pushed to the account when they change.
 29. **Exits deal with buys that are still open**, by the [rules above](#exits-while-a-buy-is-still-open): what each exit cancels, and a limit sale beside a buy that stays open. The trader never cancels an order it didn't place.
-30. **A buy that an exit cancelled keeps the reason**, as `cancelledFor` in its `order_payload`: `max_loss`, `button`, `stop`, `time`, `end_of_day`, `caller_sell` or `caller_trim`. Without it the row can only say "Order cancelled". A Max Loss sale blocked by the user's own buy needs a mark too, so that Needs attention can list and count it.
+30. **A buy that an exit cancelled keeps the reason**, as `cancelledFor` in its `order_payload`: `max_loss`, `button`, `stop`, `time`, `end_of_day`, `caller_sell` or `caller_trim`. Without it the row can only say "Order cancelled". A Max Loss sale blocked by the user's own buy needs a mark too, and so does a position that Max Loss has no price for, so that Needs attention can list and count them.
 31. **Callouts and their steps are saved** for [Caller results](#caller-results), in the same transaction as the verdict, unclear exits included. They must never delay or decide a trade. The mapper also has to return the prices it skips today: the price of each sale, the average of everything sold, the entry on a "sold all" card, and a new average. A price it can't read leaves that field empty and never changes the verdict.
 32. **Closing prices are read per user**, every evening and once after a broker is connected. Prices of open callouts are read with the viewer's own login only.
 33. **The saved capture fills in the past**, into the callout tables only, never into the trader's queue: an old exit there could sell something a user holds. It goes straight into the private database, never into this repository.
+34. **Prices come from the account's own broker only**, by [Whose prices are used](#whose-prices-are-used). Today the check of a new entry asks the first connected login that answers, whoever it belongs to, and uses that answer for everyone. Own targets would do the same on a broker that doesn't price options. Both change together with connecting your own Alpaca or Robinhood.
 
 ## Rules per broker
 
@@ -1978,6 +1989,8 @@ interface AttentionList {
   buysToMatch: { trade: TradeItem; orders: PossibleOrder[] }[]
   /** Max Loss sales that a buy the user placed at the broker is blocking. */
   blockedMaxLoss: TradeItem[]
+  /** Positions Max Loss can't watch, because their broker gives no price. */
+  unpricedMaxLoss: { accountId: string; ticker: string; option: OptionContract | null; quantity: number; since: string }[]
 }
 
 interface PossibleOrder {
@@ -2260,7 +2273,7 @@ The existing stream ([`client/src/lib/stream.ts`](../../client/src/lib/stream.ts
 - The client opens the stream first, then loads the first page, so nothing falls in between. After that it loads a page only for "Load older", a change of "Whose activity", or a reconnect.
 - **Everyone** reads 100 rows from an index on `(listed_at, id)`. **Following** and one Caller read at most 100 rows per Caller in scope from an index on `(caller_id, listed_at, id)`, then keep the newest 100. Neither depends on how much history there is. `listed_at` is a stored column.
 - The account's outcomes for those 100 alerts come from one lookup on the unique key `(account_id, ingest_event_id)`.
-- **Only Needs attention is counted on the server**, from three partial indexes: approvals waiting, open notices, and orders still `sending`, of which it counts those that need checking. A blocked Max Loss counts too, once it has [its mark](#what-must-change). The other tabs count the rows the browser holds.
+- **Only Needs attention is counted on the server**, from three partial indexes: approvals waiting, open notices, and orders still `sending`, of which it counts those that need checking. A Max Loss that is blocked or has no price counts too, once it has [its mark](#what-must-change). The other tabs count the rows the browser holds.
 - After a lost connection the client waits a random 1 to 10 s, doubling up to 60 s. Otherwise a deploy would bring every dashboard back in the same second. No data for 45 s, two missed heartbeats, counts as lost.
 - While the stream is down the client polls the first page every 60 s, give or take 20%. While it is up, it does not poll. `@fastify/etag` keeps answering 304 when nothing changed. `feedVersion`, which hashes 100 rows on each poll, goes away with `/api/callouts`.
 
@@ -2356,7 +2369,7 @@ UI and API first, brokers after, as the owner asked. The branch contains the bro
 4. **API.** Activity, attention, callers, following, trades and closed profit, the pushed events and `FeedStatus`. From here Settings no longer writes Following, and loses its Callers section.
 5. **Per-Caller settings.** Storage and merge (change 7), then the settings drawer and group edit. Then Copy settings, with `settings_version`, `settings_copies`, `exit_rules` and the offers for [later edits](#later-edits).
 6. **Trading rules.** Changes 1 to 6, 8 to 10, 11 to 13 and 16 to 30, "both", and Max Loss required with own exits and on live brokers, with the new unfollow text, the waiting late exits and the notices. The gate and open purchases are best written while step 3 ports the pipeline.
-7. **Connect accounts.** [Connecting](#connecting-a-broker) and the trading switch (change 14). Alpaca paper first. It can be built against a fake Alpaca until the app is registered. Then Robinhood in the same panel. While `TRADE_EXECUTION_MODE=paper_only`, Robinhood can't be connected. Live accounts of either broker wait for [Before trading live](#before-trading-live).
+7. **Connect accounts.** [Connecting](#connecting-a-broker) and the trading switch (change 14), and prices from the account's own broker only (change 34). Alpaca paper first. It can be built against a fake Alpaca until the app is registered. Then Robinhood in the same panel. While `TRADE_EXECUTION_MODE=paper_only`, Robinhood can't be connected. Live accounts of either broker wait for [Before trading live](#before-trading-live).
 8. **Close settings**, one at a time, in [this order](#order-to-build-them) (change 15). The Close button can come with step 6.
 9. **Fixed-dollar and contract sizing.**
 10. **Caller results.** Callouts and steps are saved from step 3 on (change 31), because raw messages are deleted after 90 days. The block with posted results can follow step 4, and says "At least". Closing prices and open callouts need connected brokers, so they come after step 7 (change 32).
@@ -2509,7 +2522,7 @@ A table check sees one row, so the five checks above cover the account's own set
 84. A callout or a Caller shows a result only as [Caller results](#caller-results) describe, on the Dashboard block and the Callers cards. Activity and My trades show none. There is no Recaps or Performance page.
 85. A callout shows its contract, stated entry price and time. A sell shows no Caller price, also when the message names one.
 86. My positions, portfolio value and My trades show the same figures before and after the book is switched off.
-87. With the book switched off, Max Loss, targets and trailing stops still sell on a broker that gives no option prices, and a new entry is still checked against the market.
+87. With the book switched off, Max Loss, targets and trailing stops still sell, and a new entry is still checked against the market, each with prices from the account's own broker.
 88. An entry that doesn't name its feed is bought for nobody, also where risky callouts are allowed. It shows "We don't know who called this."
 89. 4 bought at $2.00 and 4 at $3.00, with a sale of 6 that fills 5 at $2.50 and is cancelled: closed profit is +$150, and at $2.80 open profit is -$60. While the rest of that sale is still working, both are the same.
 90. A paper and a live broker each have their own figures, and no figure on the page adds two brokers or closed and open profit.
@@ -2549,6 +2562,8 @@ A table check sees one row, so the five checks above cover the account's own set
 124. After a disconnect, past results stay as they were. After connecting a first broker, past closing prices are filled in once, and "At least" goes when none is missing.
 125. A contract that expired today says "Expired, result tonight" until its closing price is saved. The current price is never used for it.
 126. A Caller posts "sold 10 of 10" twice, and "Close or trim" updates in between: one callout, one result, and the updates change nothing.
+127. Two users hold the same contract, and only one user's broker gives a price. The other's position says "no price", its open profit says "1 position not counted", and their Max Loss sells nothing. After 2 minutes that user, and nobody else, sees it under Needs attention. No request goes out with the first user's login.
+128. A new entry is checked separately for each account, with its own broker. No text that one user sees holds a price read with another user's login.
 
 ## Testing Decisions
 
@@ -2592,7 +2607,6 @@ A table check sees one row, so the five checks above cover the account's own set
 - **How often "Is this ours?" is asked.** Alpaca can look up an order by our id. Whether Robinhood's order list returns that id has not been tested. If it doesn't, every late buy there needs the question.
 - **Whether the brokers allow showing and storing their prices this way.** Showing users prices from their own login fits both terms far better than sharing them, but neither clearly allows it for an app like this one. Both have to be asked before launch, also about what must happen on a disconnect.
 - **How far Robinhood's past closes are from its official ones.** To compare for a few stocks with a connected login. If they match, "approximate" can go.
-- **How many callouts are on an index**, for the rated Callers. It decides whether somebody with only Alpaca gets their averages.
 - **What a structured exit would look like.** None of the 7,790 captured items is one. If RelayDesk ever sends one under the entry's own id, the ingest worker (PR #31) stores it as an event of its own.
 - **RelayDesk's signed-in layout and exit settings.** Both come from public docs and bundle analysis (PRs [#12](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/12), [#15](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/15), [#16](https://github.com/Jboltle/RobinhoodTraderAGENTIC/pull/16)).
 
@@ -2618,6 +2632,7 @@ The owner did not decide these. Each can be changed without redoing other work.
 | With own exits, does the Caller's sell cancel a buy that has not filled? | Yes. It sells nothing that has filled |
 | Does an exit that closes a purchase cancel what it is still waiting to buy? | Yes, first, the Close button included. Otherwise the user could buy more just after getting out |
 | Which buys does Max Loss cancel? | Every open one our trader placed in that contract, from any Caller. Never one the user placed at the broker |
+| Whose prices do open profit and Max Loss use? | Only the user's own connected broker's. Without a price the page says so, and Max Loss alerts the user |
 | When do a Caller's average and P&L appear? | Once the viewer has a closing price for 90% of the unsold callouts in the period |
 | Which Callers does the P&L from callouts list? | All of them, the followed ones first |
 | Which day does a callout belong to? | The New York day it closed or expired |
