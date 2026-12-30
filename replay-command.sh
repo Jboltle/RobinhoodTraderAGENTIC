@@ -2,7 +2,7 @@ bash <<'PR21_REPLAY'
 set -eu
 REPO=${REPO:-/workspace}
 OUT=${OUT:-$REPO/discord-test/relaydesk-capture/out}
-SHA=${SHA:?put the full commit to test in front, as SHA=...}
+SHA=${SHA:-6355ec5ed421ef1f898ad78c05de061766ca6466}
 BASE=${BASE:-2d453985e0bc574f609a93e25ab627a8941007f1}
 fail() { echo "STOPPED: $1"; exit 1; }
 
@@ -510,6 +510,20 @@ function openContracts(exit: Exit, at: number, caller: string | null, entries: r
 }
 
 const NEARBY_MS = 7 * DAY_MS;
+const SECTIONS = ['WEEKLY RECAP', 'LOSSES', 'STILL WORKING'];
+const SAYS_HELD = /\b(?:still (?:have|in|holding)|holding|runners?)\b/i;
+/** Under which heading of a recap a later message lists the trade. Prints only these fixed headings. */
+function sectionOf(text: string, names: RegExp): string {
+  if (!SECTIONS.some((heading) => text.toUpperCase().includes(heading))) return `not a recap${SAYS_HELD.test(text) ? ', says something is still held' : ''}`;
+  let heading = 'above every heading';
+  const found = new Set<string>();
+  for (const line of text.split('\n')) {
+    heading = SECTIONS.find((name) => line.trim().toUpperCase().startsWith(name)) ?? heading;
+    if (names.test(line)) found.add(heading);
+  }
+  return `recap, listed under ${[...found].join(' and ')}`;
+}
+
 /** "Closed my last XYZ" hints that an earlier "Closed XYZ" was only part of it. So: what else did the Caller say about the trade, up to a week before and after, and in which order? */
 function aroundFullExit(item: Item, exit: Exit, verdicts: readonly (readonly [Item, Verdict])[], callerOfFeed: ReadonlyMap<unknown, string | null>, seenUnsold: (side: string, text: string, reason: string) => void): string {
   const { target } = exit;
@@ -527,6 +541,11 @@ function aroundFullExit(item: Item, exit: Exit, verdicts: readonly (readonly [It
     if (!isEntry && !isExit(verdict) && by === ' (by hand)') seenUnsold(when <= at ? 'BEFORE' : 'AFTER', textOf(other), outcomeOf(verdict));
     return [{ when, label: isEntry ? 'entry' : isExit(verdict) ? `${verdict.kind}${by}` : `not sold${by}` }];
   });
+  const nextEntry = Math.min(...events.filter(({ when, label }) => when > at && label === 'entry').map(({ when }) => when));
+  for (const [other] of verdicts) {
+    const when = Date.parse(String(other.occurredAt));
+    if (when > at && when < nextEntry && when - at <= NEARBY_MS && other.eventType !== 'entry' && (callerOfFeed.get(other.signalId) ?? null) === caller && names.test(withoutMarkup(textOf(other)))) add(`section|full exit of a ${target.kind}: ${sectionOf(withoutMarkup(textOf(other)), names)}`);
+  }
   const inOrder = (side: typeof events): string => {
     const runs: [string, number][] = [];
     for (const { label } of side.sort((a, b) => a.when - b.when)) {
@@ -569,6 +588,7 @@ function reportShapes(items: readonly Item[], verdicts: readonly (readonly [Item
   console.log('\nSHAPES. T, S and D stand for a ticker, a strike and a date, N for any other number. <word>, <Name> and <CAPS> are words not on the list.');
   printShapes('EVERY HAND-WRITTEN MESSAGE THAT SELLS, before -> after', sold);
   printShapes('EVERY HAND-WRITTEN FULL EXIT: what the same Caller posted about the trade within 7 days, in order', around);
+  print('LATER MESSAGES ABOUT THE TRADE, BEFORE ANY NEW ENTRY', 'section');
   printShapes('THE HAND-WRITTEN MESSAGES IN THAT LIST THAT DID NOT SELL', unsold);
   printShapes('THE SMALL PRINT ON THEM ("other" is none of the known disclaimers)', disclaimers);
   printShapes('UPDATE CARDS STILL FLAGGED', flagged);
