@@ -28,8 +28,12 @@ for (const environment of ["RelayDesk", "Callout-Trader", "staging", "Production
   });
 }
 
-test("callout-trader starts with only a database and the website", async () => {
-  assert.deepEqual(await resourceNames("callout-trader"), ["Postgres", "RobinhoodTraderWebsite"]);
+test("callout-trader includes enabled callout-trader services", async () => {
+  assert.deepEqual(await resourceNames("callout-trader"), [
+    "RobinhoodTradingServer",
+    "Postgres",
+    "RobinhoodTraderWebsite",
+  ]);
 });
 
 test("callout-trader's database has no public address", async () => {
