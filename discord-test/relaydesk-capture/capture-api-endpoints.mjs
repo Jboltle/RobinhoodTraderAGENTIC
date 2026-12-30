@@ -15,13 +15,7 @@ import { readEnv, resolveAccessToken } from "./firebase-auth.mjs";
 import { writeCapture } from "./output.mjs";
 import { parseJson, redact, redactSocketMessage, redactText, redactUrl, removeSecret } from "./redact.mjs";
 
-const REST_PATHS = [
-  "/api/profile",
-  "/api/bots",
-  "/api/activity",
-  "/api/activity/summary",
-  "/api/trades?limit=30",
-];
+const REST_PATHS = ["/api/activity"];
 const MAX_TEXT_BODY_CHARS = 50_000;
 const MAX_FRAME_CHARS = 100_000;
 const DEFAULT_WS_SECONDS = 15;

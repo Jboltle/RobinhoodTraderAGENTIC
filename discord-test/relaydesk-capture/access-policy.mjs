@@ -5,14 +5,7 @@ export const RELAYDESK_ORIGIN = `https://${RELAYDESK_HOST}`;
 
 export const REQUEST_TIMEOUT_MS = 15_000;
 
-const ALLOWED_READS = [
-  { path: /^\/api\/activity$/, params: ["cursor"] },
-  { path: /^\/api\/activity\/summary$/, params: [] },
-  { path: /^\/api\/trades$/, params: ["limit"] },
-  { path: /^\/api\/profile$/, params: [] },
-  { path: /^\/api\/bots$/, params: [] },
-  { path: /^\/api\/signals\/[\w:.-]+\/history$/, params: [] },
-];
+const ALLOWED_READS = [{ path: /^\/api\/activity$/, params: ["cursor"] }];
 
 export function resolveAllowedUrl(path) {
   const url = new URL(path, RELAYDESK_ORIGIN);

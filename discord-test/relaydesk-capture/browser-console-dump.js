@@ -8,13 +8,7 @@
  */
 (async () => {
   const RELAYDESK_ORIGIN = "https://app.relaydesk.io";
-  const PATHS = [
-    "/api/profile",
-    "/api/bots",
-    "/api/activity",
-    "/api/activity/summary",
-    "/api/trades?limit=30",
-  ];
+  const PATHS = ["/api/activity"];
   const REQUEST_TIMEOUT_MS = 15_000;
   const MAX_TEXT_BODY_CHARS = 2000;
   const SHORTEST_SECRET_PIECE = 16;
