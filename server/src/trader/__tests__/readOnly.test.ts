@@ -15,6 +15,7 @@ import {
 import { BrokerUnavailableError, BrokerWritesDisabledError } from '../broker/errors.js';
 import { createMcpRegistry } from '../broker/registry.js';
 import { brokerStops } from '../brokerStops.js';
+import type { SubmittedOrder } from '../../shared/types.js';
 import type { AccountRow, Broker, BrokerAdapter, Instrument, OrderRequest } from '../broker/types.js';
 import { TraderEvents } from '../events.js';
 import { sweepLadders } from '../ladderMonitor.js';
@@ -310,7 +311,7 @@ describe('read_only deployment: the write paths cannot write', () => {
   it('submitOrder', async () => {
     const { fake, broker } = setup();
 
-    await expect(submitOrder(filledBuy().order!, broker)).rejects.toBeInstanceOf(
+    await expect(submitOrder(filledBuy().order as SubmittedOrder, broker)).rejects.toBeInstanceOf(
       BrokerWritesDisabledError
     );
 

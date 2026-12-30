@@ -180,7 +180,7 @@ test('the drawer approves a parked trade and stays open once it changes tab', as
   const drawer = screen.getByRole('dialog', { name: 'What happened' })
   expect(drawer.textContent).toContain('Buying NVDA here')
   fireEvent.click(within(drawer).getByRole('button', { name: 'Approve' }))
-  await waitFor(() => expect(api.approveTrade).toHaveBeenCalledWith('demon-1', ACCOUNT_ID))
+  await waitFor(() => expect(api.approveTrade).toHaveBeenCalledWith('demon-1', ACCOUNT_ID, undefined))
 
   // The stream delivers the outcome.
   act(() => {
@@ -233,7 +233,7 @@ test('a parked trade the feed no longer reaches is still listed and can be appro
   expect(screen.getByRole('button', { name: /^Needs attention/ }).textContent).toContain('1')
   const drawer = openDetails(/^Details of NVDA/)
   fireEvent.click(within(drawer).getByRole('button', { name: 'Approve' }))
-  await waitFor(() => expect(api.approveTrade).toHaveBeenCalledWith('demon-1', ACCOUNT_ID))
+  await waitFor(() => expect(api.approveTrade).toHaveBeenCalledWith('demon-1', ACCOUNT_ID, undefined))
 
   // Resolved, it is no longer kept in the list; the open drawer says how it ended.
   deliverDecisions(queryClient, [{ ...PENDING, kind: 'submitted', reason: 'bought 4 NVDA' }])

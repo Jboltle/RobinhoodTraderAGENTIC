@@ -199,6 +199,42 @@ describe('a buy that waits for the user', () => {
     expect((await run({ callout: { limitPrice: null } }))?.order).toMatchObject({ limitPrice: 2, limitFromQuote: true, budgetUsd: 500 });
   });
 
+  describe('without a price from the Caller or the broker', () => {
+    const asking = { executionMode: 'approval', buyUnpricedCallouts: true } as const;
+    const unpriced = { callout: { limitPrice: null } };
+
+    it('waits without a size or a limit, with the most it may spend', async () => {
+      const { broker, run } = setUp({ settings: asking, broker: makeFakeBroker({ optionMark: null }) });
+      const decision = await run(unpriced);
+      expect(decision).toMatchObject({
+        kind: 'pending_approval', code: null,
+        order: { orderType: 'limit', quantity: null, limitPrice: null, limitFromQuote: true, budgetUsd: 500, option: OPTION },
+      });
+      expect(decision?.reason).toMatch(/BUY XYZ 150C 2026-03-20\. .*no live price when it came in\. You can approve it once there is one/);
+      expect(broker.placeOrder).not.toHaveBeenCalled();
+    });
+
+    it('waits too when the deployment holds orders, and when the quote cannot be read', async () => {
+      const failing = makeFakeBroker({ overrides: { getBuyQuote: vi.fn(async () => { throw new Error('bad quote'); }) } });
+      const settings = { buyUnpricedCallouts: true };
+      const { run } = setUp({ settings, executionMode: 'approval', broker: failing });
+      expect(await run(unpriced)).toMatchObject({ kind: 'pending_approval', order: { quantity: null, limitPrice: null } });
+    });
+
+    it('keeps that the callout is risky, so approving holds it to the risky limit', async () => {
+      const event = { isAlwaysRisky: true, exceptions: { allowRiskyTrades: true, riskyMaxUsd: 210 } };
+      const { run } = setUp({ settings: asking, event, broker: makeFakeBroker({ optionMark: null }) });
+      expect(await run(unpriced)).toMatchObject({ kind: 'pending_approval', order: { quantity: null, isRisky: true } });
+    });
+
+    it('is skipped when the account skips these, or when no price step fits within its slippage', async () => {
+      const skipping = setUp({ settings: { ...asking, buyUnpricedCallouts: false }, broker: makeFakeBroker({ optionMark: null }) });
+      expect(await skipping.run(unpriced)).toMatchObject({ kind: 'risk_rejected', code: 'no_stated_price' });
+      const noStep = setUp({ settings: { ...asking, slippagePct: 2 }, broker: makeFakeBroker({ optionMark: 0.145 }) });
+      expect(await noStep.run(unpriced)).toMatchObject({ kind: 'risk_rejected', code: 'no_quote' });
+    });
+  });
+
   it('says when the stated price could not be checked', async () => {
     const { run } = setUp({ settings: { executionMode: 'approval' }, broker: makeFakeBroker({ optionMark: null }) });
     expect((await run())?.order).toMatchObject({ limitPrice: 1, isUnchecked: true });

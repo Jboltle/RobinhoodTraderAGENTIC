@@ -22,6 +22,7 @@ import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { BrokerWritesDisabledError } from '../broker/errors.js';
 import { brokerStops } from '../brokerStops.js';
 import { createMcpRegistry, type McpRegistry } from '../broker/registry.js';
+import type { SubmittedOrder } from '../../shared/types.js';
 import type { AccountRow, BrokerOrder, OrderRequest } from '../broker/types.js';
 import { TraderEvents } from '../events.js';
 import { sweepFills } from '../fills.js';
@@ -394,13 +395,13 @@ describe.each(NOT_PAPER)('paper_only: a paper account beside %s', (_name, other)
     it('submitOrder: refused for the other account, placed for the paper one', async () => {
       const { brokers, behind } = makeWorld(other);
 
-      await expect(submitOrder(openLot('filled').order!, brokers.for(other).broker)).rejects.toBeInstanceOf(
+      await expect(submitOrder(openLot('filled').order as SubmittedOrder, brokers.for(other).broker)).rejects.toBeInstanceOf(
         BrokerWritesDisabledError
       );
       expect(writes(behind(other))).toBe(0);
 
       // What a monitor's order on the paper account would meet, were one attempted: nothing.
-      await submitOrder(openLot('filled').order!, brokers.for(PAPER).broker);
+      await submitOrder(openLot('filled').order as SubmittedOrder, brokers.for(PAPER).broker);
       expect(placedOrders(behind(PAPER), 'option')).toHaveLength(1);
     });
 

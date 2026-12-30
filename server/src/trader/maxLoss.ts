@@ -597,7 +597,7 @@ function findEquityEntry(
         d.order!.symbol === symbol &&
         d.order!.limitPrice !== null
     )
-    .map((d) => ({ price: d.order!.limitPrice!, quantity: d.order!.quantity }));
+    .map((d) => ({ price: d.order!.limitPrice!, quantity: d.order!.quantity ?? 0 }));
   return weightedAverageEntry(lots, openQuantity);
 }
 
@@ -620,7 +620,7 @@ function findOptionEntry(
         order.option.expiration === position.expiration
       );
     })
-    .map((d) => ({ price: d.order!.limitPrice!, quantity: d.order!.quantity }));
+    .map((d) => ({ price: d.order!.limitPrice!, quantity: d.order!.quantity ?? 0 }));
   return weightedAverageEntry(lots, openQuantity);
 }
 

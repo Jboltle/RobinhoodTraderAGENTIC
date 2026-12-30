@@ -215,7 +215,7 @@ export function riskyLimitUsd({ riskyMaxPct, riskyMaxUsd }: RiskyLimits, account
  * A risky buy cut to what fits in `limitUsd`. Unlike an ordinary buy it is
  * never rounded up to one contract: throws when not even one fits.
  */
-export function withinRiskyLimit(order: SubmittedOrder, limitUsd: number): SubmittedOrder {
+export function withinRiskyLimit<Order extends SubmittedOrder>(order: Order, limitUsd: number): Order {
   const isOption = order.assetType === 'option';
   const unitCostUsd = (order.limitPrice ?? Infinity) * (isOption ? SHARES_PER_CONTRACT : 1);
   const fits = Math.floor(limitUsd / unitCostUsd);

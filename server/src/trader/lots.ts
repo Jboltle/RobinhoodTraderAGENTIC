@@ -6,7 +6,7 @@
  * is the buy message's author, so one Caller's trim cannot reach another's
  * contracts in the same symbol.
  */
-import type { ExitPortion, OptionContract, SubmittedOrder } from '../shared/types.js';
+import type { ExitPortion, OptionContract, TradeOrder } from '../shared/types.js';
 import type { BrokerPosition } from './broker/types.js';
 
 export interface LotLink {
@@ -22,7 +22,7 @@ export interface LotRow {
   readonly action: 'buy' | 'sell' | null;
   readonly authorId: string | null;
   readonly at: string;
-  readonly order: SubmittedOrder | null;
+  readonly order: TradeOrder | null;
   /** Saved as sent, with no answer from the broker yet. */
   readonly isSending?: boolean;
 }
@@ -38,7 +38,7 @@ export interface OpenOptionLot {
   readonly entryPrice: number;
   readonly openedAt: string;
   readonly stopOrderId: string | null;
-  readonly buyOrder: SubmittedOrder;
+  readonly buyOrder: TradeOrder;
   /** Contracts already sold at each own-target gain, including working sells. */
   readonly soldAtGain: Readonly<Record<number, number>>;
   /** Every own-target sell tried for this lot and when, dead and failed ones included. */
@@ -81,9 +81,9 @@ function countsAsSold({ order, isSending }: LotRow, { includeUnanswered = false 
 }
 
 /** A buy cancelled or expired after a partial fill still holds what filled. */
-function buyFilledQty(order: SubmittedOrder): number {
+function buyFilledQty(order: TradeOrder): number {
   if (order.filledQuantity != null && order.filledQuantity > 0) return Math.floor(order.filledQuantity);
-  return order.status?.toLowerCase() === 'filled' ? Math.floor(order.quantity) : 0;
+  return order.status?.toLowerCase() === 'filled' ? Math.floor(order.quantity ?? 0) : 0;
 }
 
 export const UNKNOWN_CALLER = '';

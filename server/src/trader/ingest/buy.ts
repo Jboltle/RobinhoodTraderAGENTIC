@@ -8,6 +8,7 @@
  */
 import { identifyCaller } from '../../relaydesk/callerIdentity.js';
 import {
+  hasSize,
   optionLabel,
   type Callout,
   type Decision,
@@ -15,6 +16,7 @@ import {
   type ResolvedTradeSettings,
   type SubmittedOrder,
   type TradeExecutionMode,
+  type TradeOrder,
 } from '../../shared/types.js';
 import { BrokerUnavailableError } from '../broker/errors.js';
 import { executionModeFor } from '../broker/paperAccount.js';
@@ -37,7 +39,7 @@ import {
 } from '../pipeline/execute.js';
 import { checkRisk, deriveRiskState, entryRefusal, startOfDay } from '../pipeline/riskFilter.js';
 import { summarize, summarizePendingApproval } from '../pipeline/summarize.js';
-import { quoteBuyLimit, withinTimeLimit } from '../pipeline/unpricedBuy.js';
+import { NoLivePriceError, quoteBuyLimit, withinTimeLimit } from '../pipeline/unpricedBuy.js';
 import { sendOrder } from '../sendOrder.js';
 import { hasMaxLoss } from '../settingsRules.js';
 import { LATE_AFTER_MS } from './judge.js';
@@ -68,7 +70,7 @@ export function postponeReason(err: unknown): string {
   return isForUser ? err.message : NO_ANSWER;
 }
 
-type Outcome = Pick<Decision, 'kind' | 'code' | 'reason'> & { readonly order?: SubmittedOrder };
+type Outcome = Pick<Decision, 'kind' | 'code' | 'reason'> & { readonly order?: TradeOrder };
 type Refusal = Pick<Outcome, 'code' | 'reason'>;
 
 interface OptionBuy extends Callout {
@@ -76,8 +78,9 @@ interface OptionBuy extends Callout {
   readonly option: OptionContract;
 }
 
-interface SizedBuy {
-  readonly order: SubmittedOrder;
+interface PreparedBuy {
+  /** Without a size only when the account asks first and nobody has given a price. */
+  readonly order: TradeOrder;
   /** Why the user has to look at it first, whatever the account's mode. */
   readonly doubts: readonly string[];
 }
@@ -117,15 +120,16 @@ async function decide(deps: BuyDeps, accountId: string, work: BuyWork): Promise<
   if (!buyer.isConnected) throw new BuyPostponedError(NOT_CONNECTED);
 
   const { broker } = deps.brokers.for(buyer.account);
-  const sized = await sizeBuy(deps, buyer, callout, broker).catch((err: unknown): Outcome => {
+  const prepared = await prepareBuy(deps, buyer, callout, broker).catch((err: unknown): Outcome => {
     if (!(err instanceof CapitalConstraintError || err instanceof NoQuoteError)) throw err;
     return { ...tradeFailure(err), reason: err.message };
   });
-  if ('kind' in sized) return sized;
+  if ('kind' in prepared) return prepared;
 
-  const doubts = [...calledAgain(work, holdings), ...sized.doubts];
-  if (doubts.length > 0 || asksFirst(deps, buyer)) return waiting(deps, buyer, sized.order, doubts);
-  return (await refuseAtTheLastMoment(deps, accountId, work, callout)) ?? (await send(deps, accountId, work, sized.order, broker));
+  const { order } = prepared;
+  const doubts = [...calledAgain(work, holdings), ...prepared.doubts];
+  if (!hasSize(order) || doubts.length > 0 || asksFirst(deps, buyer)) return waiting(deps, buyer, order, doubts);
+  return (await refuseAtTheLastMoment(deps, accountId, work, callout)) ?? (await send(deps, accountId, work, order, broker));
 }
 
 // =============================================================================
@@ -196,7 +200,7 @@ const callerName = (label: string | null): string => identifyCaller(label)?.disp
 // How much, and at what price?
 // =============================================================================
 
-async function sizeBuy(deps: BuyDeps, buyer: EventBuyer, callout: OptionBuy, broker: Broker): Promise<SizedBuy | Outcome> {
+async function prepareBuy(deps: BuyDeps, buyer: EventBuyer, callout: OptionBuy, broker: Broker): Promise<PreparedBuy | Outcome> {
   const { settings } = buyer;
   const account = await withinTimeLimit(broker.getAccount(), 'the account');
   requireBuyingPower(account.buyingPowerUsd);
@@ -205,7 +209,7 @@ async function sizeBuy(deps: BuyDeps, buyer: EventBuyer, callout: OptionBuy, bro
 
   const { ticker: symbol, option } = callout;
   const check = await checkEntry(broker, { ticker: symbol, option, statedPrice: callout.limitPrice });
-  const limitPrice = callout.limitPrice ?? (await quoteBuyLimit({ symbol, assetType: 'option', option }, settings.slippagePct, broker));
+  const limitPrice = callout.limitPrice ?? (await limitFromQuote(deps, buyer, callout, broker));
   const risk = {
     allow: true,
     assetType: 'option',
@@ -215,11 +219,12 @@ async function sizeBuy(deps: BuyDeps, buyer: EventBuyer, callout: OptionBuy, bro
     maxSingleContractPct: settings.maxSingleContractPct,
     closeOrTrimPct: settings.closeOrTrimPct,
   } as const;
-  const order: SubmittedOrder = {
+  const order: TradeOrder = {
     symbol,
     side: 'buy',
     assetType: 'option',
-    quantity: await sizeOptionsOrder(symbol, 'buy', risk, callout, account.buyingPowerUsd, broker),
+    quantity:
+      limitPrice === null ? null : await sizeOptionsOrder(symbol, 'buy', risk, callout, account.buyingPowerUsd, broker),
     orderType: 'limit',
     limitPrice,
     option,
@@ -230,9 +235,24 @@ async function sizeBuy(deps: BuyDeps, buyer: EventBuyer, callout: OptionBuy, bro
     ...(check.kind === 'ok' && check.isUnchecked && { isUnchecked: true }),
   };
   return {
-    order: callout.isRisky ? withinRiskyLimit(order, riskyLimitUsd(settings, account)) : order,
+    order: callout.isRisky && hasSize(order) ? withinRiskyLimit(order, riskyLimitUsd(settings, account)) : order,
     doubts: check.kind === 'ok' ? [] : [check.reason],
   };
+}
+
+/** Null when the broker has no price and the user is asked anyway: approving it takes one. */
+async function limitFromQuote(
+  deps: BuyDeps,
+  buyer: EventBuyer,
+  { ticker, option }: OptionBuy,
+  broker: Broker
+): Promise<number | null> {
+  try {
+    return await quoteBuyLimit({ symbol: ticker, assetType: 'option', option }, buyer.settings.slippagePct, broker);
+  } catch (err) {
+    if (err instanceof NoLivePriceError && asksFirst(deps, buyer)) return null;
+    throw err;
+  }
 }
 
 async function dailyLossRefusal(
@@ -261,7 +281,7 @@ async function dailyLossRefusal(
 const asksFirst = ({ executionMode }: BuyDeps, { account, settings }: EventBuyer): boolean =>
   settings.executionMode === 'approval' || executionModeFor(executionMode, account) !== 'immediate';
 
-function waiting(deps: BuyDeps, { account }: EventBuyer, order: SubmittedOrder, doubts: readonly string[]): Outcome {
+function waiting(deps: BuyDeps, { account }: EventBuyer, order: TradeOrder, doubts: readonly string[]): Outcome {
   const isHeldByDeployment = executionModeFor(deps.executionMode, account) !== 'immediate';
   const reasons = [...doubts, ...(isHeldByDeployment ? [`Held by TRADE_EXECUTION_MODE=${deps.executionMode}`] : [])];
   return {

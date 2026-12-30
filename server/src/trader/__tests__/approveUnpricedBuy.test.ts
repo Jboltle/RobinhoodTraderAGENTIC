@@ -4,7 +4,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Decision, SubmittedOrder } from '../../shared/types.js';
+import type { Decision, SubmittedOrder, TradeOrder } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { BrokerUnavailableError } from '../broker/errors.js';
 import type { BuyQuote } from '../broker/types.js';
@@ -37,6 +37,8 @@ const HELD_AT_MARKET: SubmittedOrder = {
   limitPrice: null,
   limitFromQuote: undefined,
 };
+/** Neither the Caller nor the broker gave a price when the callout came in. */
+const HELD_WITHOUT_PRICE: TradeOrder = { ...HELD_OPTION, quantity: null, limitPrice: null, budgetUsd: 200 };
 const HELD_STOCK: SubmittedOrder = { ...HELD_OPTION, assetType: 'equity', option: null, quantity: 10, limitPrice: 21 };
 
 let harness: Harness;
@@ -48,15 +50,15 @@ beforeEach(() => {
   harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: true });
 });
 
-const post = (verb: 'approve' | 'reject' = 'approve') =>
+const post = (verb: 'approve' | 'reject' = 'approve', body: unknown = {}) =>
   harness.as(TOKEN, {
     method: 'POST',
     url: `/api/trades/${MESSAGE_ID}/${verb}`,
     headers: { 'content-type': 'application/json', [VIEWED_ACCOUNT_HEADER]: ACCOUNT_ID },
-    payload: '{}',
+    payload: JSON.stringify(body),
   });
 
-function hold(order: SubmittedOrder, broker: BrokerStubOptions): void {
+function hold(order: TradeOrder, broker: BrokerStubOptions): void {
   harness.configureBroker(ACCOUNT_ID, { connected: true, ...broker });
   harness.db.seedDecision(ACCOUNT_ID, {
     at: new Date(Date.now() - TWO_HOURS_MS).toISOString(),
@@ -309,7 +311,140 @@ describe('approving a held unpriced buy', () => {
   });
 });
 
+const liveLimit = async () =>
+  (
+    await harness.as(TOKEN, {
+      method: 'GET',
+      url: `/api/trades/${MESSAGE_ID}/live-limit`,
+      headers: { [VIEWED_ACCOUNT_HEADER]: ACCOUNT_ID },
+    })
+  ).json() as { liveLimit: { quantity: number; limitPrice: number } | null; reason: string | null };
+
+describe('a buy that waited without a price', () => {
+  const stored = async () => (await harness.db.listDecisions(ACCOUNT_ID, 10))[0]!;
+  const setPrice = (price: number | null) =>
+    harness.fakeBroker(ACCOUNT_ID).getBuyQuote.mockResolvedValue(price === null ? null : { price, minTicks: null });
+
+  beforeEach(() => hold(HELD_WITHOUT_PRICE, { optionMark: null }));
+
+  it('shows its size and limit once there is a price, and changes nothing by looking', async () => {
+    const before = await stored();
+    expect(await liveLimit()).toEqual({ liveLimit: null, reason: null });
+
+    setPrice(0.8);
+    // $200 at $0.84.
+    expect(await liveLimit()).toEqual({ liveLimit: { quantity: 2, limitPrice: 0.84 }, reason: null });
+    expect(await stored()).toEqual(before);
+    expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('buys the size that was shown, at the live limit', async () => {
+    setPrice(0.8);
+    expect((await post('approve', { quantity: 2 })).statusCode).toBe(200);
+
+    expect(placedOrders(harness.fakeBroker(ACCOUNT_ID), 'option')).toMatchObject([{ type: 'limit', limitPrice: 0.84, quantity: 2 }]);
+    const { kind, order, reason } = await stored();
+    expect({ kind, order }).toMatchObject({ kind: 'submitted', order: { quantity: 2, limitPrice: 0.84 } });
+    expect(reason).not.toMatch(/market|changed|cut/);
+  });
+
+  it.each([
+    { name: 'never more than was shown when the price fell', price: 0.1, shown: 2, bought: 2 },
+    { name: 'fewer when the price rose past its budget, and says so', price: 1.5, shown: 2, bought: 1 },
+    { name: 'no more than its budget, whatever the request says', price: 0.8, shown: 500, bought: 2 },
+  ])('buys $name', async ({ price, shown, bought }) => {
+    setPrice(price);
+    expect((await post('approve', { quantity: shown })).statusCode).toBe(200);
+
+    expect(placedOrders(harness.fakeBroker(ACCOUNT_ID), 'option')).toMatchObject([{ quantity: bought }]);
+    expect((await stored()).reason.includes(`quantity cut from ${shown} to ${bought}`)).toBe(shown !== bought);
+  });
+
+  it('is not approved without a price, and can still be rejected', async () => {
+    const before = await stored();
+    const response = await post('approve', { quantity: 2 });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ code: 'still_pending', error: expect.stringMatching(/no quote.*approve it again/) });
+    expect(await stored()).toEqual(before);
+    expect((await post('reject')).statusCode).toBe(200);
+    expect(await stored()).toMatchObject({ kind: 'rejected', order: { quantity: null } });
+  });
+
+  it.each([{}, { quantity: 0 }, { quantity: 1.5 }, { quantity: -2 }, { quantity: '2' }, null])(
+    'is not approved without a usable size: %j',
+    async (body) => {
+      setPrice(0.8);
+      const response = await post('approve', body);
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ code: 'still_pending', error: expect.stringContaining('Reload the page') });
+      expect(harness.fakeBroker(ACCOUNT_ID).placeOrder).not.toHaveBeenCalled();
+    }
+  );
+
+  it('ends when the account has stopped buying these', async () => {
+    setPrice(0.8);
+    harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: false });
+    expect((await post('approve', { quantity: 2 })).json()).toMatchObject({ decision: { kind: 'risk_rejected', code: 'no_stated_price' } });
+  });
+
+  it('says in plain words why there is no limit', async () => {
+    const broker = harness.fakeBroker(ACCOUNT_ID);
+    broker.getBuyQuote.mockRejectedValueOnce(new BrokerUnavailableError('Sign in to your broker again'));
+    expect(await liveLimit()).toEqual({ liveLimit: null, reason: 'Sign in to your broker again' });
+    setPrice(0.8);
+    broker.getAccount.mockRejectedValueOnce(new Error('{"trace":"x-raw"}'));
+    expect((await liveLimit()).reason).toMatch(/did not answer$/);
+    setPrice(9);
+    expect((await liveLimit()).reason).toMatch(/limit for a single contract/);
+    harness.configureBroker(ACCOUNT_ID, { connected: false });
+    await harness.db.deleteBrokerTokens(ACCOUNT_ID);
+    expect((await liveLimit()).reason).toMatch(/is not connected$/);
+  });
+
+  it('has no live limit once it no longer waits', async () => {
+    setPrice(0.8);
+    await post('reject');
+    expect(await liveLimit()).toMatchObject({ error: expect.any(String) });
+  });
+
+  it("asks no other user's broker, and shows nobody else the trade", async () => {
+    const other = { id: 'user-2', email: 'other@example.com' };
+    harness.db.addUser(other, 'other-token');
+    harness.db.seedBrokerTokens(firstAccountId(other.id), fakeTokens('other-access'));
+    harness.configureBroker(firstAccountId(other.id), { connected: true, optionMark: 0.8 });
+
+    expect(await liveLimit()).toEqual({ liveLimit: null, reason: null });
+    expect(harness.fakeBroker(firstAccountId(other.id)).getBuyQuote).not.toHaveBeenCalled();
+    const peek = await harness.as('other-token', { method: 'GET', url: `/api/trades/${MESSAGE_ID}/live-limit` });
+    expect(peek.statusCode).toBe(404);
+  });
+});
+
+describe('the live limit of other waiting buys', () => {
+  it('is held to the risky limit when it came from a risky callout', async () => {
+    harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: true, allowRiskyTrades: true, riskyMaxUsd: 90 });
+    hold({ ...HELD_WITHOUT_PRICE, isRisky: true }, { optionMark: 0.8 });
+    expect(await liveLimit()).toMatchObject({ liveLimit: { quantity: 1 } });
+    harness.fakeBroker(ACCOUNT_ID).getBuyQuote.mockResolvedValue({ price: 1, minTicks: null });
+    expect(await liveLimit()).toMatchObject({ liveLimit: null, reason: expect.stringContaining('Your risky limit is $90.00') });
+  });
+
+  it('is not there for one with a stated price', async () => {
+    const { limitFromQuote: _, ...priced } = HELD_OPTION;
+    hold(priced, { optionMark: 0.8 });
+    expect(await liveLimit()).toMatchObject({ error: expect.any(String) });
+  });
+});
+
 describe('approving anything else is unchanged', () => {
+  it('takes no other size from the request for a trade that has one', async () => {
+    hold(HELD_OPTION, { optionMark: 0.8 });
+    expect((await post('approve', { quantity: 1 })).statusCode).toBe(200);
+    expect(placedOrders(harness.fakeBroker(ACCOUNT_ID), 'option')).toMatchObject([{ quantity: 2 }]);
+  });
+
   it("a priced buy goes out at the caller's price with no quote or account read, and the setting off", async () => {
     harness.db.seedSettings(ACCOUNT_ID, { ...BUYING, entryPct: 2, buyUnpricedCallouts: false, slippagePct: 10 });
     const { limitFromQuote: _, ...priced } = HELD_OPTION;

@@ -24,12 +24,14 @@ import type {
   CalloutItem,
   Decision,
   DecisionKind,
+  LiveLimitAnswer,
   PerformanceRow,
   SubmittedOrder,
 } from '../lib/api'
 import { callerPrice, priceGapPct } from '../lib/callerPrice'
 import { DEAD_ORDER_STATES, isOrderUnknown } from '../lib/decisions'
 import { callersByAuthorId, resolveTradeCaller, type TradeCallerFace } from '../lib/following'
+import { liveLimitKey, useLiveLimit, waitsForPrice } from '../lib/liveLimit'
 
 /** Decision kinds that belong in the trades table at all. */
 const TRADE_KINDS = new Set<DecisionKind>([
@@ -490,7 +492,11 @@ function DetailRow({ data }: { data: TradeRowData }) {
             <>
               <Detail
                 label="Order"
-                value={`${order.side} ${order.quantity} ${order.symbol} (${order.assetType}, ${order.orderType})`}
+                value={
+                  order.quantity === null
+                    ? `${order.side} ${order.symbol} (${order.assetType}, ${order.orderType}), no size set`
+                    : `${order.side} ${order.quantity} ${order.symbol} (${order.assetType}, ${order.orderType})`
+                }
               />
               {order.limitPrice != null && (
                 <Detail label="Limit" value={`$${order.limitPrice.toFixed(2)}`} />
@@ -633,13 +639,19 @@ function ApprovalControls({ decision }: { decision: Decision }) {
       queryClient.invalidateQueries({ queryKey: ['callouts'] }),
       queryClient.invalidateQueries({ queryKey: ['book'] }),
     ])
+  const needsPrice = waitsForPrice(decision)
+  const priceRead = useLiveLimit(decision, accountId)
+  const liveLimit = priceRead.isError ? null : (priceRead.data?.liveLimit ?? null)
   const act = useMutation({
     mutationFn: (action: 'approve' | 'reject') =>
       action === 'approve'
-        ? approveTrade(decision.messageId, accountId)
+        ? approveTrade(decision.messageId, accountId, needsPrice ? liveLimit?.quantity : undefined)
         : rejectTrade(decision.messageId, accountId),
     onSuccess: refreshCopies,
-    onError: () => void refreshCopies(),
+    onError: () => {
+      void refreshCopies()
+      void queryClient.invalidateQueries({ queryKey: liveLimitKey(accountId, decision.messageId) })
+    },
     onSettled: () => {
       sending.current = false
     },
@@ -668,7 +680,7 @@ function ApprovalControls({ decision }: { decision: Decision }) {
     <span className="flex flex-wrap items-center gap-2" onClick={(e) => e.stopPropagation()}>
       <button
         type="button"
-        disabled={act.isPending || decision.order === null}
+        disabled={act.isPending || decision.order === null || (needsPrice && liveLimit === null)}
         title={decision.order === null ? 'There is no order to place for this one' : undefined}
         onClick={() => send('approve')}
         className="rounded-md bg-gain/15 px-2.5 py-1 text-xs font-medium text-gain transition-colors hover:bg-gain/25 disabled:opacity-50"
@@ -683,6 +695,11 @@ function ApprovalControls({ decision }: { decision: Decision }) {
       >
         Reject
       </button>
+      {needsPrice && (
+        <span className="basis-full whitespace-normal text-xs text-ink-400">
+          {describeLiveLimit(priceRead.data, priceRead.error)}
+        </span>
+      )}
       {act.isError && (
         <span role="alert" className="basis-full whitespace-normal text-xs text-loss">
           {act.error.message}
@@ -690,6 +707,15 @@ function ApprovalControls({ decision }: { decision: Decision }) {
       )}
     </span>
   )
+}
+
+function describeLiveLimit(answer: LiveLimitAnswer | undefined, error: Error | null): string {
+  if (error) return `The price could not be read: ${error.message}`
+  if (!answer) return 'Asking your broker for a price…'
+  const { liveLimit, reason } = answer
+  if (!liveLimit) return reason ?? 'Your broker has no live price yet. You can approve this once it has one.'
+  const limit = liveLimit.limitPrice.toFixed(4).replace(/0{1,2}$/, '')
+  return `Buy ${liveLimit.quantity}, limit about $${limit}. The final limit may differ slightly.`
 }
 
 /** Outcome chip for a decision; shared with the callout feed cards. */

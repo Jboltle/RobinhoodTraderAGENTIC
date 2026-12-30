@@ -26,6 +26,7 @@ import {
   type OptionType,
   type ResolvedTradeSettings,
   type SubmittedOrder,
+  type TradeOrder,
   type TradeExecutionMode,
 } from '../shared/types.js';
 import { bearerToken, registerAuth, requireAccount, requireUser } from './auth.js';
@@ -45,6 +46,7 @@ import { stillHeld, type OpenOptionLot } from './lots.js';
 import { isSentOrder, resolveEquityEntry, resolveOptionEntry } from './maxLoss.js';
 import {
   CapitalConstraintError,
+  NoQuoteError,
   riskyLimitUsd,
   sharesHeld,
   tradeFailure,
@@ -53,7 +55,7 @@ import {
 import { summarize, summarizeApprovalChanges } from './pipeline/summarize.js';
 import { refuseBuyer } from './ingest/buy.js';
 import { UNPRICED_BUYS_OFF, entryRefusal } from './pipeline/riskFilter.js';
-import { needsFreshQuote, requoteHeldBuy } from './pipeline/unpricedBuy.js';
+import { NoLivePriceError, liveLimitOf, needsFreshQuote, requoteHeldBuy, type LiveLimit } from './pipeline/unpricedBuy.js';
 import {
   DEFAULT_RECAP_WINDOW_DAYS,
   RECAP_WINDOW_DAYS_CHOICES,
@@ -79,6 +81,8 @@ const DEFAULT_CALLOUTS_LIMIT = 100;
 const ALREADY_HANDLED = 'that trade was already approved or rejected; reload to see what happened to it';
 /** Tells the dashboard that nothing was sent and the trade can be approved again. */
 const STILL_PENDING_CODE = 'still_pending';
+const NO_SIZE_SHOWN =
+  'This trade had no price when it came in, so it has no size yet. Reload the page: once your broker has a price, it shows the size to approve.';
 const APPROVE_AGAIN = 'The trade is still waiting: approve it again to retry.';
 /**
  * How far back the performance view looks for the order that opened a
@@ -483,6 +487,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (pending.order === null) {
       return reply.status(409).send({ error: 'that trade has no sized order to submit' });
     }
+    const held = heldAsShown(pending.order, request.body);
+    if (held === null) return reply.status(409).send({ error: NO_SIZE_SHOWN, code: STILL_PENDING_CODE });
     // The deployment's kill switch wins over the user's click: the row stays
     // pending so it can be approved once the deployment trades again.
     if (executionModeFor(deps.executionMode, account) !== 'immediate') {
@@ -504,7 +510,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // The settings may have changed while it waited. It goes on waiting: the
     // user is one setting away from being able to approve it.
     if (pending.order.side === 'buy') {
-      const refusal = await buyRefusal(deps, account.id, messageId, pending.order);
+      const refusal = await buyRefusal(deps, account.id, messageId, held);
       if (refusal !== null && ENDS_THE_WAIT.has(refusal.code)) {
         const closed = await closeWithoutSending(deps, account.id, pending, {
           kind: 'risk_rejected',
@@ -519,13 +525,25 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       }
     }
 
-    const result = needsFreshQuote(pending.order)
-      ? await approveUnpricedBuy(deps, account.id, pending, pending.order, broker)
-      : await approveAsHeld(deps, account.id, pending, pending.order, broker);
+    const result = needsFreshQuote(held)
+      ? await approveUnpricedBuy(deps, account.id, pending, held, broker)
+      : await approveAsHeld(deps, account.id, pending, held, broker);
     if (result === null) return reply.status(409).send({ error: ALREADY_HANDLED });
     return 'stillPending' in result
       ? reply.status(409).send({ error: result.stillPending, code: STILL_PENDING_CODE })
       : reply.send(result);
+  });
+
+  // The size and limit a waiting buy without a stated price would get now, from
+  // the account's own broker. Saves nothing; the page asks while it shows the trade.
+  fastify.get('/api/trades/:messageId/live-limit', async (request, reply) => {
+    const account = requireAccount(request);
+    const { messageId } = request.params as { messageId: string };
+    const order = (await findPendingApproval(deps, account.id, messageId))?.order ?? null;
+    if (order === null || !needsFreshQuote(order)) {
+      return reply.status(404).send({ error: 'no trade waiting for a live price for that callout' });
+    }
+    return reply.send(await readLiveLimit(deps, account, messageId, order));
   });
 
   fastify.post('/api/trades/:messageId/reject', async (request, reply) => {
@@ -1043,6 +1061,45 @@ async function findPendingApproval(
   const decisions = await deps.db.decisionsByMessageId(accountId, [messageId]);
   const decision = decisions.get(messageId);
   return decision?.kind === 'pending_approval' ? decision : null;
+}
+
+const ShownSizeSchema = z.object({ quantity: z.number().int().positive() });
+
+/**
+ * The held order at the size the user agreed to: its own, or for a buy that
+ * waited without a price the one on their screen. Null when they saw none.
+ */
+function heldAsShown(order: TradeOrder, body: unknown): SubmittedOrder | null {
+  const quantity = order.quantity ?? ShownSizeSchema.safeParse(body).data?.quantity;
+  return quantity === undefined ? null : { ...order, quantity };
+}
+
+interface LiveLimitAnswer {
+  /** Null while the trade cannot be approved. */
+  readonly liveLimit: LiveLimit | null;
+  /** Why not, for the page; null when the broker just has no price yet. */
+  readonly reason: string | null;
+}
+
+async function readLiveLimit(
+  deps: ServerDeps,
+  account: AccountRow,
+  messageId: string,
+  order: TradeOrder
+): Promise<LiveLimitAnswer> {
+  try {
+    const broker = await connectedBrokerTools(deps, account);
+    if (broker === null) return { liveLimit: null, reason: notConnectedError(deps, account) };
+    const settings = await settingsForBuy(deps, account.id, messageId);
+    return { liveLimit: await liveLimitOf(order, settings, broker), reason: null };
+  } catch (err) {
+    if (err instanceof NoLivePriceError) return { liveLimit: null, reason: null };
+    if (err instanceof NoQuoteError || err instanceof CapitalConstraintError || err instanceof DatabaseError || err instanceof BrokerUnavailableError) {
+      return { liveLimit: null, reason: err.message };
+    }
+    log.warn('live limit could not be read', { accountId: account.id, error: errorText(err) });
+    return { liveLimit: null, reason: `${account.label} did not answer` };
+  }
 }
 
 /**
