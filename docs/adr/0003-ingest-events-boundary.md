@@ -108,9 +108,14 @@ payload's fields in
   - while a gap is unacknowledged;
   - while an earlier event of that Caller is unjudged; or
   - while the operator still has to check an entry that nobody could buy and
-    that may be in that ticker. #18 lists the seven codes that count, under
-    "Entries the operator has to check". The operator is alerted about each one,
-    and acknowledging it ends both the alert and the flagging.
+    that may be in that ticker. #18 lists the eight codes that count, under
+    "Entries the operator has to check". One is `refused_by_database`, an event
+    that Postgres could not store. The operator is alerted about each one, and
+    acknowledging it ends both the alert and the flagging.
+  - An entry flags only exits posted at the same time or later, unless its date
+    can't be trusted: `invalid_time`, `refused_by_database`, no readable time,
+    or more than a minute after we received it. It then flags every exit in its
+    ticker. An event of that Caller that has no verdict yet does the same.
 - **"Sold X of Y" is a running total, not the size of the latest sale.**
   Compared with the highest total so far in that trade, it only shows whether
   the Caller sold something new:
@@ -141,6 +146,11 @@ payload's fields in
 - **Judging makes no broker calls.** Today's price check runs before fan-out
   and can hold up every later callout while a broker session stalls. It moves
   into each account's work.
+- **Prices come only from the account's own broker**, never through another
+  user's login. This is a default: the owner was told on Dec 29, 2026, hasn't
+  replied yet and can still change it. If that broker gives no price, an entry
+  with a stated price is still bought, at that price at most and marked as not
+  checked. One without isn't bought.
 - **The verdict and the work it creates are one transaction.** It writes the
   disposition, one work row for every account in scope, and `processed_at`. A
   crash before the commit leaves nothing behind, so judging again is safe. A
@@ -197,13 +207,33 @@ payload's fields in
   - What is left is worked out while all of the position's purchases are locked,
     less every sale that is sending, working or unanswered. Two quick updates
     therefore never count the same contracts twice.
+  - A trim that waits for approval keeps its % and `held_before`: what was open
+    when it was worked out, less what the waiting trims before it ask for. A
+    trim that sells at once subtracts nothing for the waiting ones. Contracts
+    that fill later never raise a waiting trim's share.
   - #18 has the rest, under "How much a trim sells": fractions, waiting trims
     and trims beside other exits.
+- **An automatic "Close or trim" update never stops a buy** (owner's decision,
+  Dec 29, 2026). It trims only what has filled, and the rest of the buy keeps
+  working at its price limit. With nothing filled, it does nothing. What fills
+  later isn't trimmed for that update. The Caller's own trim cancels the
+  unfilled rest, and a Sell always does.
+- **A sale beside a working buy is a limit sale**, one price step above the
+  highest limit of the account's working buys of that contract. Alpaca's docs
+  say it refuses a market sale there. A paper test has to confirm it for
+  options.
+  - What a trim's sale has not sold after 10 seconds is cancelled, also after a
+    restart. The time counts from saving it, or from its approval.
+  - If the broker refuses an update's sale, that update is over and isn't
+    repeated. Its work row doesn't wait for the buy to end, so a Sell right
+    after it isn't held up.
 - **An unpriced entry is skipped unless the account turned it on.**
   - Off, the default: `risk_rejected` with `no_stated_price`.
   - On: a limit buy at the live price plus at most the account's `slippagePct`,
     rounded down to the contract's price step. With no usable quote, or when
     the rounded limit falls below the quote, `risk_rejected` with `no_quote`.
+  - On, and the account asks first: with no quote the buy still waits, without a
+    size or limit. It can't be approved until there is a live price.
 - **No entry is ever a market order.** The Callout schema has no market buys,
   and accepts a missing price only when it is marked `unpriced`. The last step
   before the broker (`submitOrder`) and a database check then each refuse a buy
@@ -264,14 +294,48 @@ payload's fields in
   work row stays open until every one is settled or "not found".
 - **A cancel is only a request.** The buy an exit wants to cancel may refuse, or
   fill meanwhile. The result is read from the order itself. The exit sells what
-  has filled. What fills later gets one more sale after a Sell. After a Trim it
-  joins what is left, for the next trim. #18 has the table, under "When the buy
-  has to be cancelled".
+  has filled. After a Trim, what fills later joins what is left, for the next
+  trim. After a Sell it is sold too. Whatever a Sell has not sold after two
+  minutes becomes a sale waiting for approval, one for each purchase. #18 has
+  the table, under "When the buy has to be cancelled".
 - **When several exits fire at once, the first to reserve the contracts sells
   them**, and the next is sized from what is left. An exit that closes the whole
   purchase, such as a stop or a Caller's Sell, first cancels an unfilled limit
   sale to take its contracts back. Targets and trims never do. #18 has the
   rules, under "When several exits fire at once".
+- **An exit that closes a purchase first cancels all our working buys of that
+  contract, for any Caller**, because any of them can block the sale. That
+  covers a Caller's Sell, every stop, the time and end-of-day closes, the Close
+  button and Max Loss.
+  - It still sells only its own purchase. What another Caller's buy has filled
+    stays, with its own exits.
+  - With nothing to sell, it leaves other Callers' buys alone.
+  - It waits once for all the cancels, up to 10 seconds, or 5 for Max Loss.
+- **A buy the user placed at the broker is never cancelled.** An exit that
+  closes a purchase and is blocked by one keeps trying, with one alert:
+  - Its limit sale one step above that buy stays open while the buy works. When
+    the buy ends, that sale is cancelled, and what is left goes out as a market
+    sale only once the cancel has ended.
+  - If the broker refuses, it tries again at every check, each time with a new
+    number in its key. Max Loss, stops and timed closes try while they are still
+    due, Close until everything is sold or the market closes, and a Caller's
+    Sell for two minutes.
+  - A limit sale of a stop or Max Loss that is already placed stays if the price
+    recovers.
+  - Closing exits leave each other's limit sale above that buy alone.
+
+  Both of these rules are our defaults, not the owner's decisions. He was told
+  on Dec 29, 2026 and can still change them.
+- **Contracts without a recorded purchase are sized in a fixed read order**, for
+  the Close and Trim buttons and Max Loss:
+  1. Note our buys and sales of that contract, and read the open orders.
+  2. Read the broker's position, then our buys' fills. The other way round, a
+     contract that fills in between would be sold as nobody's.
+  3. Lock the account and read our rows again. If something was saved since
+     step 1, start again.
+
+  The sale lists every buy whose fill was read, also one read as 0, in
+  `countedPurchaseIds`. It is never linked to those buys.
 - **A purchase's own exits follow the same rules**, keyed by `system_key`
   instead of an event.
 
@@ -282,11 +346,18 @@ database.
 
 - **It waits for nobody.** It skips the account's queue and can take over from
   any other sale. It works per purchase: it cancels that purchase's unfilled
-  limit sales, waits at most 5 seconds, then sells what is free whatever became
-  of the cancels.
+  limit sales and our working buys of the contract, waits at most 5 seconds,
+  then sells what is free whatever became of the cancels. It leaves alone a
+  closing limit sale beside the user's own buy.
 - **It sells only what is free**: never more than is still open of the purchase,
   nor more than the broker's position less what working sales could still sell.
   If the position can't be read it sells nothing, alerts and tries again.
+- **For contracts without a recorded purchase it doesn't lock the account.** If
+  our rows changed while it was reading, it reads once more, then sells the
+  lower of the two numbers.
+- **Without a price it sells nothing.** After 2 minutes without one in market
+  hours, the user is told once, with Close beside it. This is a default: the
+  owner was told on Dec 29, 2026, hasn't replied yet and can still change it.
 - **A missing record does not stop it.** It tries to save first, waiting only
   briefly for a lock. If that fails it saves without the purchase links. If the
   database can't answer at all, **it sells anyway**, alerts the operator and
@@ -391,13 +462,9 @@ record.
 - Both broker adapters have to accept an order id we saved. Today Robinhood's
   makes a random one inside the call and resends by itself after most errors,
   and Alpaca's sends no id.
-- #23 has the tables and checks this needs, as of `743561e`, except
-  `acknowledged_at` on verdicts, the ticker of an entry the operator has to
-  check, the contract a flagged exit names, and a feed that has a test name and
-  a Caller.
-- #21 reads trims and exits from messages, as of `721758f`. On the captured
-  messages, `b4d05ad` flagged 240 full-exit cards by mistake. The fix has not
-  been checked on real cards yet, and nothing calls the mapper.
+- #23 has the tables and checks this needs, as of `2e33d8d`.
+- #21 reads trims and exits from messages. It is merged, but nothing calls the
+  mapper yet.
 - In market hours, a callout the socket doesn't announce waits up to 5 seconds
   for the next check, plus the fetch. Outside them a check runs every 4 minutes,
   which also keeps #30's alert for 5 minutes without a read quiet. #31 does
@@ -405,11 +472,13 @@ record.
 - #31 stores no Caller yet, as of `eea6ddc`. Until it does, nothing it stores
   can be followed or sold.
 - Not every exit is copied. #21 flags what it can't read completely, which is
-  most exits written by hand: it sold on 1 of the 96 captured, before its latest
-  fixes. Those have not been run on the capture yet. A purchase on the Caller's
-  exits alone then stays open until the user acts or Max Loss fires. So every
-  live account needs a Max Loss, whatever its exit choice (owner's decision, Dec
-  29, 2026).
+  most exits written by hand: at `2d45398` it sold on 41 of the 96 captured. Its
+  three stricter rules added since have not been run on the capture. A purchase
+  on the Caller's exits alone then stays open until the user acts or Max Loss
+  fires. So every live account needs a Max Loss, whatever its exit choice
+  (owner's decision, Dec 29, 2026).
+- One Caller's exit can stop another Caller's buy in the same contract. We
+  accept a missed buy over an exit that can't get out.
 - After downtime, late buys land as `missed` and late exits wait for approval.
   Nothing late trades on its own, so an exit can sit until the user acts.
 - **An exit that needs an answer will also send a text message** (owner's
