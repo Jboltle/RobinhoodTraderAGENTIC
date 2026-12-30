@@ -13,6 +13,7 @@ export interface RefusedEvent {
   readonly code: string | null;
 }
 
+export const REFUSAL_ALERT_INTERVAL_MS = 5 * 60_000;
 const WHAT_TO_DO = 'What to do: docs/ops/ingest-health-alerts.md#when-an-alert-fires.';
 
 function describe({ externalId, signalId, signalName, callerName, isEntry, code }: RefusedEvent): string {
@@ -24,8 +25,24 @@ function describe({ externalId, signalId, signalName, callerName, isEntry, code 
   return `EVENT REFUSED: the database could not store ${externalId} from ${caller}, ${feed}. Error code ${code}. ${effect}`;
 }
 
-/** One alert for all of them: whatever refuses one event can refuse a whole page. */
-export function reportRefusedEvents(refused: readonly RefusedEvent[], alerts: OneOffAlerts): void {
-  // Retries in the background and never rejects.
-  void alerts.send([...refused.map(describe), WHAT_TO_DO].join('\n'));
+/**
+ * Alerts about the first refusal at once, and then about all later ones together
+ * every few minutes. A lasting cause refuses every page of a catch-up, and other
+ * alerts wait behind these.
+ */
+export function createRefusalAlerts(alerts: OneOffAlerts): (refused: readonly RefusedEvent[]) => void {
+  let unsent: RefusedEvent[] = [];
+  let isCollecting = false;
+  const sendAll = (): void => {
+    isCollecting = unsent.length > 0;
+    if (!isCollecting) return;
+    // Retries in the background and never rejects.
+    void alerts.send([...unsent.map(describe), WHAT_TO_DO].join('\n'));
+    unsent = [];
+    setTimeout(sendAll, REFUSAL_ALERT_INTERVAL_MS).unref();
+  };
+  return (refused) => {
+    unsent.push(...refused);
+    if (!isCollecting) sendAll();
+  };
 }

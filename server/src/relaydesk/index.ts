@@ -19,7 +19,7 @@ import { createRelayDeskAuth } from './auth.js';
 import { reportFeedChanges } from './feedAlerts.js';
 import { FetchRequests } from './fetchRequests.js';
 import { runIngest } from './ingest.js';
-import { reportRefusedEvents } from './refusedAlerts.js';
+import { createRefusalAlerts } from './refusedAlerts.js';
 import { regularCheck, toCheckIntervalMs } from './regularCheck.js';
 import { SignalFetches } from './signalFetches.js';
 import { SignalSocket } from './signalSocket.js';
@@ -49,7 +49,7 @@ async function openPostgresStore(alerts: OneOffAlerts): Promise<PostgresIngestSt
   const store = new PostgresIngestStore(
     () => connectPostgres({ max: 1, connection: { options: CONNECTION_OPTIONS } }),
     (changes) => reportFeedChanges(changes, alerts),
-    (refused) => reportRefusedEvents(refused, alerts)
+    createRefusalAlerts(alerts)
   );
   await store.assertReady();
   return store;
