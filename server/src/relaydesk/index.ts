@@ -34,6 +34,13 @@ const DB_CLOSE_TIMEOUT_S = 2;
 /** After SIGTERM. A stuck write or token refresh must not outlive the platform's patience. */
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 
+/** Unlike a gap these events may still arrive, but too late to trade on. */
+function reportStalled(missedSince: Date, alerts: OneOffAlerts): void {
+  const since = missedSince.toISOString();
+  log.error('CATCH-UP STALLED: missed RelayDesk events are still not stored. Check RelayDesk for exits since then.', { since });
+  void alerts.send(`CATCH-UP STALLED: RelayDesk events missed since ${since} are still not stored. Check RelayDesk for exits.`);
+}
+
 /** Tell the operator that callouts, exits included, may be missing for good. */
 function reportGaps(gaps: readonly IngestGap[], alerts: OneOffAlerts): void {
   const periods = gaps.map(({ from, to, reason }) => ({ from: from.toISOString(), to: to.toISOString(), reason }));
@@ -84,6 +91,7 @@ async function main(): Promise<void> {
       source: new ActivityClient({ auth }),
       store: postgresStore ?? new MemoryIngestStore(),
       onGaps: (gaps) => reportGaps(gaps, alerts),
+      onStalled: (missedSince) => reportStalled(missedSince, alerts),
     });
     const requests = new FetchRequests();
     const signals = new SignalFetches(requests);

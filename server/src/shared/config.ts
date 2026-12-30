@@ -106,7 +106,10 @@ export const config = {
   // Backend is inferred from this id in llm.ts. Optional `openai/`,
   // `anthropic/`, or `ollama/` prefix overrides the heuristic. Still required
   // on the Jev engine: recap insights and the rollback parser use it.
-  llmModel: requiredString('LLM_MODEL'),
+  // Read on use: the RelayDesk worker shares this file and has no model.
+  get llmModel(): string {
+    return requiredString('LLM_MODEL');
+  },
   ollamaBaseUrl: env.OLLAMA_BASE_URL ?? 'http://localhost:11434',
   anthropicApiKey: env.ANTHROPIC_API_KEY ?? '',
   openaiApiKey: env.OPENAI_API_KEY ?? '',
@@ -204,6 +207,7 @@ export const isAllowed = (v: string, allowlist: readonly string[]): boolean =>
 export function assertConfigValid(): void {
   const missing: string[] = [];
   if (!config.supabaseDbUrl) missing.push('SUPABASE_DB_URL');
+  if (!env.LLM_MODEL?.trim()) missing.push('LLM_MODEL');
   if (!config.rhTokensVaultKey) missing.push('RH_TOKENS_VAULT_KEY');
   if (config.decisionEngine === 'jev' && !config.jevApiKey) missing.push('JEV_API_KEY');
 

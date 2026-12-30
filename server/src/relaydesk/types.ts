@@ -16,7 +16,7 @@ export interface IngestEvent {
   readonly signalId: string | null;
   /** The signal's name as sent, for display. It identifies no one. */
   readonly callerLabel: string | null;
-  /** The activity item as received, apart from characters jsonb cannot hold. */
+  /** The activity item as received, apart from characters and extreme nesting that jsonb cannot hold. */
   readonly raw: Record<string, unknown>;
 }
 

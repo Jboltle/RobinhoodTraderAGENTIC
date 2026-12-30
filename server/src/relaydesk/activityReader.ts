@@ -12,6 +12,7 @@ import type { ActivitySource } from './activityClient.js';
 import { toIngestEvent } from './ingestEvent.js';
 import { selectUnseen, variantIdOf, type ReusedId } from './reusedIds.js';
 import type { IngestStore } from './store.js';
+import { isBrokenRule, type StoreError } from './storeError.js';
 import type { ActivityPage, GapReason, IngestEvent, IngestGap } from './types.js';
 
 const log = createLogger('relaydesk-reader');
@@ -25,10 +26,20 @@ export const LIVE_WINDOW_MS = 3 * MINUTE_MS;
 export const LIVE_PAGE_LIMIT = 5;
 /** Read this far past the last stored event, for one published late. */
 export const FILL_OVERLAP_MS = 5 * MINUTE_MS;
-/** Failed requests count too. At 25 alerts to a page, about a month of them. */
-export const FILL_REQUEST_LIMIT = 300;
+/** At 25 alerts to a page, about a month of them. Only pages that get further back count. */
+export const FILL_PAGE_LIMIT = 300;
+/** For older pages that fail, or lead no further back, while the newest one works. */
+export const FILL_FAILURE_LIMIT_MS = 3 * 60 * MINUTE_MS;
 /** Then the cursor itself may have expired, so start again from the newest page. */
 export const FILL_CURSOR_ATTEMPTS = 3;
+/** A missed period that has not got shorter for this long needs a person. */
+export const FILL_STALL_MS = 10 * MINUTE_MS;
+/**
+ * Between passes over a period with events that break a database rule. All passes
+ * share one page limit, so a longer period leaves less time to fix the rule:
+ * about a day for a single page, but under half an hour for 120.
+ */
+export const REFUSED_RETRY_MS = 5 * MINUTE_MS;
 
 /** RelayDesk answered, but not with activity we can use. */
 export class UnusableFeedError extends Error {
@@ -40,6 +51,8 @@ interface ActivityReaderDeps {
   readonly store: IngestStore;
   /** Periods never read. At startup, also those from earlier runs that no one has acknowledged. */
   readonly onGaps: (gaps: readonly IngestGap[]) => void;
+  /** Events since then are still missing, and reading back to them has made no progress. Once per standstill. */
+  readonly onStalled: (missedSince: Date) => void;
 }
 
 /** A page as read from the store's point of view. */
@@ -90,9 +103,25 @@ interface Fill {
   isHistoryEnded: boolean;
   /** How far back reading has got. */
   reached: Date | null;
-  requestCount: number;
+  /** The furthest this pass has got: `reached` goes back to the newest page when the cursor fails. */
+  furthest: Date | null;
+  /** Of this and earlier passes. */
+  pageCount: number;
+  /** By `performance.now()`. Null while it gets further back. */
+  stuckSince: number | null;
   cursorFailures: number;
   previousPageIds: string;
+  /** This pass met events that break a database rule, so another must follow. */
+  hasRefused: boolean;
+  /** By `performance.now()`. */
+  resumesAt: number;
+}
+
+/** The furthest back a missed period has been read, and when that last changed. */
+interface FillProgress {
+  readonly reached: Date | null;
+  readonly changedAt: number;
+  isStallReported: boolean;
 }
 
 const newFill = (from: Date): Fill => ({
@@ -100,9 +129,13 @@ const newFill = (from: Date): Fill => ({
   cursor: null,
   isHistoryEnded: false,
   reached: null,
-  requestCount: 0,
+  furthest: null,
+  pageCount: 0,
+  stuckSince: null,
   cursorFailures: 0,
   previousPageIds: '',
+  hasRefused: false,
+  resumesAt: 0,
 });
 
 /** Field names only: an item can hold the Caller's own message text. */
@@ -119,6 +152,9 @@ const isWhollyBefore = (events: readonly IngestEvent[], limitMs: number): boolea
   const timesMs = pastTimesMs(events);
   return timesMs.length > 0 && timesMs.every((timeMs) => timeMs < limitMs);
 };
+
+const isFurtherBack = (reached: Date | null, than: Date | null): boolean =>
+  reached !== null && (than === null || reached < than);
 
 /** By position, not the lowest: an old item higher up the page says nothing about what follows. */
 function lastPastTime(events: readonly IngestEvent[]): Date | null {
@@ -141,12 +177,13 @@ export class ActivityReader {
   /** Null until progress is loaded. Everything up to here is stored or covered by the fill. */
   private storedThrough: Date | null = null;
   private fill: Fill | null = null;
+  private fillProgress: FillProgress | null = null;
   private readonly reportedProblems = new Set<string>();
 
   constructor(private readonly deps: ActivityReaderDeps) {}
 
   get hasMissedPeriod(): boolean {
-    return this.fill !== null;
+    return this.fill !== null && performance.now() >= this.fill.resumesAt;
   }
 
   /**
@@ -154,6 +191,7 @@ export class ActivityReader {
    * or the feed cannot be used, but not before storing what it could.
    */
   async fetchNew(signal: AbortSignal): Promise<IngestEvent[]> {
+    this.watchFill();
     const storedThrough = this.storedThrough ?? (await this.loadProgress());
     const read = newLiveRead();
     let failure: unknown = null;
@@ -164,9 +202,14 @@ export class ActivityReader {
     }
 
     const isAnythingRead = read.held.length > 0 || read.stored.length > 0;
-    if (!read.isJoined && isAnythingRead) await this.openFill(storedThrough, read);
+    // After a broken rule the period is open already, and opening it here would start it over at every fetch.
+    if (!read.isJoined && isAnythingRead && !isBrokenRule(failure)) await this.openFill(storedThrough, read);
     read.stored.push(...(await this.storeOldestFirst(read.held)));
-    if (failure) throw failure;
+    if (failure) {
+      // While nothing at all can be read, the time is not up for older pages.
+      if (this.fill && !isBrokenRule(failure)) this.fill.stuckSince = null;
+      throw failure;
+    }
     await this.deps.store.markChecked();
     return read.stored;
   }
@@ -184,27 +227,52 @@ export class ActivityReader {
       read.hasTouchedStored = true;
       read.stored.push(...(await this.storeOldestFirst(read.held.splice(0))));
     }
-    // Reads one page further than it must, for an event published late. A fill does that anyway.
-    const isNothingFurther = unseen.length === 0 || this.fill !== null || read.isHistoryEnded;
+    // Reads one page further than it must, for an event published late.
+    const isNothingFurther = read.isHistoryEnded || unseen.every((event) => this.isAheadOfFill(event));
     read.isJoined = (touchesStored && isNothingFurther) || isWhollyBefore(events, storedThrough.getTime() - FILL_OVERLAP_MS);
 
     const problem = read.pageCount === 1 ? findFeedProblem(sent, events) : null;
     if (problem) throw new UnusableFeedError(problem);
   }
 
+  /** The fill will still get there. It would miss an event published late in the part it has read. */
+  private isAheadOfFill({ occurredAt }: IngestEvent): boolean {
+    if (!this.fill) return false;
+    const { reached } = this.fill;
+    return reached === null || (occurredAt !== null && occurredAt <= reached);
+  }
+
+  /** Works from outside the fill, because a fill that gets no turn cannot report itself. */
+  private watchFill(): void {
+    if (!this.fill) return;
+    const { from, reached } = this.fill;
+    const last = this.fillProgress;
+    if (!last || isFurtherBack(reached, last.reached)) {
+      this.fillProgress = { reached, changedAt: performance.now(), isStallReported: false };
+    } else if (!last.isStallReported && performance.now() - last.changedAt >= FILL_STALL_MS) {
+      last.isStallReported = true;
+      this.deps.onStalled(from);
+    }
+  }
+
   /** Read one page of the missed period. A failure is safe to repeat. */
   async fillNext(signal: AbortSignal): Promise<void> {
     const { fill } = this;
     if (!fill) return;
-    if (fill.isHistoryEnded) return this.closeFill(fill, 'history_ended');
-    if (fill.requestCount >= FILL_REQUEST_LIMIT) return this.closeFill(fill, 'limit_reached');
+    const isOutOfTime = fill.stuckSince !== null && performance.now() - fill.stuckSince >= FILL_FAILURE_LIMIT_MS;
+    if (fill.pageCount >= FILL_PAGE_LIMIT || isOutOfTime) return this.closeFill(fill, 'limit_reached');
+    if (fill.isHistoryEnded) return this.endPass(fill, 'history_ended');
 
-    fill.requestCount += 1;
     const sent = await this.fetchFillPage(fill, signal);
     const { events, unseen } = await this.readPage(sent);
-    if (isWhollyBefore(events, fill.from.getTime() - FILL_OVERLAP_MS)) return this.closeFill(fill, null);
+    if (isWhollyBefore(events, fill.from.getTime() - FILL_OVERLAP_MS)) return this.endPass(fill, null);
 
-    await this.storeOldestFirst(unseen);
+    try {
+      await this.storeOldestFirst(unseen);
+    } catch (err) {
+      // The next pass tries again. The rest of the period must not wait for it.
+      if (!isBrokenRule(err)) throw err;
+    }
     const pageIds = idsOf(events);
     // The same page again means the cursor is not moving us back.
     const isStuck = events.length > 0 && pageIds === fill.previousPageIds;
@@ -212,6 +280,13 @@ export class ActivityReader {
     fill.cursor = sent.nextCursor;
     fill.isHistoryEnded = isLastPage(sent) || isStuck;
     fill.reached = lastPastTime(events) ?? fill.reached;
+    if (isFurtherBack(fill.reached, fill.furthest)) {
+      fill.furthest = fill.reached;
+      fill.pageCount += 1;
+      fill.stuckSince = null;
+    } else {
+      fill.stuckSince ??= performance.now();
+    }
     if (fill.reached) await this.deps.store.saveCatchUpProgress(fill.reached);
   }
 
@@ -254,7 +329,43 @@ export class ActivityReader {
   /** `events` is newest first. An entry must not arrive after its own exit. */
   private async storeOldestFirst(events: readonly IngestEvent[]): Promise<IngestEvent[]> {
     if (events.length === 0) return [];
-    const storedIds = new Set(await this.deps.store.insertNew([...events].reverse()));
+    try {
+      return this.noteStored(events, await this.deps.store.insertNew([...events].reverse()));
+    } catch (err) {
+      if (!isBrokenRule(err)) throw err;
+    }
+    await this.keepPeriodOpen(events);
+    return this.storeOneByOne(events);
+  }
+
+  /** Stores what it can, then rejects if an event broke a database rule. */
+  private async storeOneByOne(events: readonly IngestEvent[]): Promise<IngestEvent[]> {
+    const stored: IngestEvent[] = [];
+    let refusal: StoreError | null = null;
+    for (const event of [...events].reverse()) {
+      try {
+        stored.unshift(...this.noteStored([event], await this.deps.store.insertNew([event])));
+      } catch (err) {
+        if (!isBrokenRule(err)) throw err;
+        refusal = err;
+        this.reportRefused(event, err);
+      }
+    }
+    if (refusal) throw refusal;
+    return stored;
+  }
+
+  /** Before anything newer than these events is stored, so that they are read again even after a restart. */
+  private async keepPeriodOpen(events: readonly IngestEvent[]): Promise<void> {
+    const fromMs = Math.min(this.storedThrough?.getTime() ?? Date.now(), ...pastTimesMs(events));
+    if (!this.fill || fromMs < this.fill.from.getTime() - FILL_OVERLAP_MS) {
+      this.fill = newFill(await this.deps.store.openCatchUp(new Date(fromMs)));
+    }
+    this.fill.hasRefused = true;
+  }
+
+  private noteStored(events: readonly IngestEvent[], ids: readonly string[]): IngestEvent[] {
+    const storedIds = new Set(ids);
     const stored = events.filter((event) => storedIds.has(event.externalId));
     for (const event of stored) this.logStored(event);
     const newestMs = Math.max(this.storedThrough?.getTime() ?? 0, ...pastTimesMs(events));
@@ -265,7 +376,8 @@ export class ActivityReader {
   /** Must finish before any event newer than the missed period is stored. */
   private async openFill(storedThrough: Date, { cursor, isHistoryEnded, reached }: LiveRead): Promise<void> {
     const from = await this.deps.store.openCatchUp(storedThrough);
-    this.fill = { ...newFill(from), cursor, isHistoryEnded, reached };
+    const hasRefused = this.fill?.hasRefused ?? false;
+    this.fill = { ...newFill(from), cursor, isHistoryEnded, reached, furthest: reached, hasRefused };
     log.info('filling a missed period', { from: from.toISOString() });
   }
 
@@ -276,29 +388,40 @@ export class ActivityReader {
       return page;
     } catch (err) {
       if (signal.aborted) throw err;
+      fill.stuckSince ??= performance.now();
       fill.cursorFailures += 1;
       if (fill.cursorFailures >= FILL_CURSOR_ATTEMPTS) {
         fill.cursor = null;
         fill.cursorFailures = 0;
+        fill.previousPageIds = '';
       }
       throw err;
     }
+  }
+
+  /** At the end of the period. Starts over while the database still refuses some of its events. */
+  private async endPass(fill: Fill, unfinished: GapReason | null): Promise<void> {
+    if (!fill.hasRefused) return this.closeFill(fill, unfinished);
+    const resumesAt = performance.now() + REFUSED_RETRY_MS;
+    this.fill = { ...newFill(fill.from), pageCount: fill.pageCount, resumesAt };
   }
 
   private async closeFill(fill: Fill, unfinished: GapReason | null): Promise<void> {
     const gap = unfinished ? await this.findGap(fill, unfinished) : null;
     await this.deps.store.closeCatchUp(fill.from, gap);
     this.fill = null;
+    this.fillProgress = null;
     if (gap) this.deps.onGaps([gap]);
     else log.info('missed period filled', { from: fill.from.toISOString() });
   }
 
-  private async findGap({ from, reached }: Fill, reason: GapReason): Promise<IngestGap | null> {
-    const to = reached ?? new Date();
+  private async findGap({ from, reached, hasRefused }: Fill, reason: GapReason): Promise<IngestGap | null> {
+    // A refused event can be anywhere in the period.
+    const to = hasRefused || !reached ? new Date() : reached;
     if (to <= from) return null;
-    // On a first run RelayDesk's history may simply be shorter than the window.
-    const hadStoredBefore = await this.deps.store.hasEventAtOrBefore(from);
-    return hadStoredBefore ? { from, to, reason } : null;
+    // On a first run RelayDesk's history may simply be shorter than the window. A refused event is surely missing.
+    const isMissing = hasRefused || (await this.deps.store.hasEventAtOrBefore(from));
+    return isMissing ? { from, to, reason } : null;
   }
 
   private logStored({ externalId, occurredAt, signalId, callerLabel, raw }: IngestEvent): void {
@@ -311,12 +434,17 @@ export class ActivityReader {
     });
   }
 
+  private reportRefused({ externalId }: IngestEvent, { code, message }: StoreError): void {
+    const problem = 'an event breaks a database rule; it is read again until it is stored or its period is given up';
+    this.logErrorOnce(`${externalId} ${code}`, problem, { externalId, code, error: message });
+  }
+
   private reportReusedId({ event, storedAs }: ReusedId): void {
     const { externalId } = event;
     const problem = storedAs
       ? 'RelayDesk reused an id for a different event; stored as a second event'
-      : 'RelayDesk changed an entry already stored; kept the first version';
-    this.logErrorOnce(variantIdOf(event), problem, { externalId, storedAs, eventType: event.raw.eventType });
+      : 'RelayDesk changed an event already stored; kept the first version';
+    this.logErrorOnce(`${variantIdOf(event)} ${problem}`, problem, { externalId, storedAs, eventType: event.raw.eventType });
   }
 
   /** Once per problem and item shape: the item stays on the newest page for many fetches. */

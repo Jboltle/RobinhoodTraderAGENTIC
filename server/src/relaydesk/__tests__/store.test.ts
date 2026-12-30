@@ -9,6 +9,7 @@ import { CALLER_NAME, NOW } from './activityItems.js';
 
 const PRIVATE_TEXT = 'private text';
 const DATE_OUT_OF_RANGE = '22008';
+const CHECK_VIOLATION = '23514';
 
 interface Statement {
   readonly text: string;
@@ -196,15 +197,18 @@ describe('PostgresIngestStore', () => {
     expect(onRefused).toHaveBeenLastCalledWith([{ ...refused, externalId: 'before', isEntry: false }]);
   });
 
-  it('does not take a database that is down for a bad event', async () => {
+  it.each([
+    ['a database that is down', 'connect refused', 'ECONNREFUSED'],
+    ['a rule of the schema', 'violates check constraint "some_rule"', CHECK_VIOLATION],
+  ])('does not take %s for a bad event', async (_label, message, code) => {
     const store = new PostgresIngestStore(() =>
       fakeClient(statements, async ({ text }) => {
         if (!text.includes('insert into "ingest_events"')) return [];
-        throw databaseError('connect refused', 'ECONNREFUSED');
+        throw databaseError(message, code);
       })
     );
 
-    await expect(store.insertNew([eventFrom('a'), eventFrom('b')])).rejects.toThrow('connect refused (ECONNREFUSED)');
+    await expect(store.insertNew([eventFrom('a'), eventFrom('b')])).rejects.toThrow(`${message} (${code})`);
     expect(eventInserts()).toHaveLength(1);
   });
 

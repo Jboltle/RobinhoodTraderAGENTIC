@@ -24,6 +24,9 @@ export const REQUESTED_WAIT_MAX_MS = 15 * 60 * SECOND_MS;
 /** jsonb rejects NUL and unpaired surrogates, in keys as well as values. */
 const UNSTORABLE_CHARACTERS = /\0|\p{Surrogate}/gu;
 const REPLACEMENT_CHARACTER = '\uFFFD';
+/** Real items have a few levels. Thousands overflow the stack here or in Postgres, which would block the whole page. */
+const MAX_DEPTH = 100;
+export const TOO_DEEP = '[nested too deeply to store]';
 
 export type TokenSource = Pick<RelayDeskAuth, 'getIdToken' | 'refresh'>;
 
@@ -68,18 +71,20 @@ const rateLimitHeaders = (headers: Headers): Record<string, string> =>
 
 const toStorableText = (text: string): string => text.replace(UNSTORABLE_CHARACTERS, REPLACEMENT_CHARACTER);
 
-function toStorable(value: unknown): unknown {
+function toStorable(value: unknown, depth = 0): unknown {
   if (typeof value === 'string') return toStorableText(value);
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value;
-  return Object.fromEntries(Object.entries(value).map(([key, field]) => [toStorableText(key), field]));
+  if (typeof value !== 'object' || value === null) return value;
+  if (depth >= MAX_DEPTH) return TOO_DEEP;
+  if (Array.isArray(value)) return value.map((element: unknown) => toStorable(element, depth + 1));
+  return Object.fromEntries(
+    Object.entries(value).map(([key, field]) => [toStorableText(key), toStorable(field, depth + 1)])
+  );
 }
-
-const parseStorableJson = (text: string): unknown => JSON.parse(text, (_key, value: unknown) => toStorable(value));
 
 function parsePage(text: string, status: number): ActivityPage {
   let body: unknown;
   try {
-    body = parseStorableJson(text);
+    body = toStorable(JSON.parse(text));
   } catch {
     throw new RelayDeskRequestError('RelayDesk activity response is not JSON', status);
   }

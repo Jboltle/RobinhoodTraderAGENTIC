@@ -30,7 +30,7 @@ beforeEach(async () => {
   store = new MemoryIngestStore();
   const requests = new FetchRequests();
   signals = new SignalFetches(requests);
-  const reader = new ActivityReader({ source: { fetchPage }, store, onGaps: () => undefined });
+  const reader = new ActivityReader({ source: { fetchPage }, store, onGaps: () => undefined, onStalled: () => undefined });
   const worker = new IngestWorker({ reader, requests, onFetched: (stored) => signals.noteStored(stored) });
   void worker.run(shutdown.signal);
   void regularCheck(requests, CHECK_INTERVAL_MS).run(shutdown.signal);

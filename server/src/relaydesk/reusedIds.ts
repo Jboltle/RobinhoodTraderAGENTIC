@@ -9,8 +9,10 @@ import { isEntry, type IngestEvent } from './types.js';
 
 const VARIANT_HASH_LENGTH = 16;
 
-/** The fields that make it a different event. Others, such as bot counts, change as RelayDesk works on it. */
-export const IDENTITY_FIELDS = ['eventType', 'contract', 'occurredAt', 'reasonCode'] as const;
+/** A change to one of these is worth a look. Others, such as bot counts, change as RelayDesk works on it. */
+const WATCHED_FIELDS = ['eventType', 'contract', 'occurredAt', 'reasonCode'] as const;
+/** What we compare a later version with. The last is the Caller's own text, which must stay out of the log. */
+export const IDENTITY_FIELDS = [...WATCHED_FIELDS, 'messagePreview'] as const;
 export type EventIdentity = Partial<Record<(typeof IDENTITY_FIELDS)[number], unknown>>;
 
 export interface ReusedId {
@@ -22,20 +24,36 @@ export interface ReusedId {
 /** An entry's reason code can follow our own bots' results, so it does not count for entries. */
 const fingerprint = (identity: EventIdentity): string =>
   JSON.stringify(
-    IDENTITY_FIELDS.filter((field) => field !== 'reasonCode' || !isEntry(identity)).map(
+    WATCHED_FIELDS.filter((field) => field !== 'reasonCode' || !isEntry(identity)).map(
       (field) => identity[field] ?? null
     )
   );
 
+/** RelayDesk could write the same time in another format. */
+function toInstant(time: unknown): unknown {
+  const timeMs = typeof time === 'string' ? Date.parse(time) : NaN;
+  return Number.isNaN(timeMs) ? (time ?? null) : timeMs;
+}
+
+/**
+ * Tells events apart. A message stays the same event while its text and time
+ * do, whatever RelayDesk adds to it later: stored twice, an exit could sell twice.
+ */
+function eventKey(identity: EventIdentity): string {
+  const { eventType, contract, occurredAt, reasonCode, messagePreview } = identity;
+  const content = messagePreview ? [messagePreview] : [contract, isEntry(identity) ? null : reasonCode];
+  return JSON.stringify([eventType, toInstant(occurredAt), ...content].map((value) => value ?? null));
+}
+
 export const variantIdOf = ({ externalId, raw }: IngestEvent): string =>
-  `${externalId}~${createHash('sha256').update(fingerprint(raw)).digest('hex').slice(0, VARIANT_HASH_LENGTH)}`;
+  `${externalId}~${createHash('sha256').update(eventKey(raw)).digest('hex').slice(0, VARIANT_HASH_LENGTH)}`;
 
 /**
  * Pick the events to store. `events` is oldest first; `stored` holds what the
  * database has under each event's id and variant id, null when it is unknown.
  *
- * A changed entry is logged but not stored: as a second event it would be
- * bought a second time.
+ * A changed version of the same event is logged but not stored: as a second
+ * event it would be bought or sold a second time. That goes for any entry.
  */
 export function selectUnseen(
   events: readonly IngestEvent[],
@@ -55,11 +73,14 @@ export function selectUnseen(
       take(event);
       continue;
     }
+    if (first === null || fingerprint(first) === fingerprint(event.raw)) continue;
     const variantId = variantIdOf(event);
-    if (first === null || fingerprint(first) === fingerprint(event.raw) || known.has(variantId)) continue;
-    const isChangedEntry = isEntry(first) && isEntry(event.raw);
-    reused.push({ event, storedAs: isChangedEntry ? null : variantId });
-    if (!isChangedEntry) take({ ...event, externalId: variantId });
+    const second = known.get(variantId);
+    if (second === null || (second && fingerprint(second) === fingerprint(event.raw))) continue;
+    const isSameEvent =
+      second !== undefined || (isEntry(first) && isEntry(event.raw)) || eventKey(first) === eventKey(event.raw);
+    reused.push({ event, storedAs: isSameEvent ? null : variantId });
+    if (!isSameEvent) take({ ...event, externalId: variantId });
   }
   return { unseen, reused };
 }

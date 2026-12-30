@@ -295,7 +295,7 @@ export class PostgresIngestStore implements IngestStore {
     });
   }
 
-  /** A signal the database refuses must not keep the event itself out. */
+  /** A signal whose value the database refuses must not keep the event itself out. A broken rule does, until it is fixed. */
   private async recordSignals(events: readonly IngestEvent[]): Promise<void> {
     try {
       const known = await this.run(async (db) =>
