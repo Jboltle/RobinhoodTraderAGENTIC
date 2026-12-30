@@ -20,6 +20,7 @@ import {
   jsonb,
   numeric,
   pgTable,
+  primaryKey,
   smallint,
   text,
   timestamp,
@@ -139,6 +140,22 @@ export const trades = pgTable('trades', {
   approvedAt: isoTimestamp('approved_at'),
   timestamp: isoTimestamp('timestamp').notNull().defaultNow(),
 });
+
+/** The purchases a sale takes its contracts from. */
+export const exitLots = pgTable(
+  'exit_lots',
+  {
+    exitTradeId: uuid('exit_trade_id')
+      .notNull()
+      .references(() => trades.id, { onDelete: 'cascade' }),
+    entryTradeId: uuid('entry_trade_id')
+      .notNull()
+      .references(() => trades.id, { onDelete: 'cascade' }),
+    quantity: numericAsNumber('quantity').notNull(),
+    gainPcts: numeric('gain_pcts').array(),
+  },
+  (table) => [primaryKey({ columns: [table.exitTradeId, table.entryTradeId] })]
+);
 
 /** A user's password hash. Replacing it writes a new id, which ends the old one's sessions. */
 export const userPasswords = pgTable('user_passwords', {

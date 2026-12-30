@@ -24,6 +24,7 @@ import {
   type FakeBrokerOptions,
 } from '../../__tests__/harness.js';
 import { brokerStops } from '../../brokerStops.js';
+import { DatabaseError } from '../../db/errors.js';
 import { TraderEvents } from '../../events.js';
 import type { McpRegistry } from '../../broker/registry.js';
 import type { Broker, BrokerOrder } from '../../broker/types.js';
@@ -723,6 +724,72 @@ describe('fan-out — approval mode', () => {
     });
     expect(decision!.order!.quantity).toBeGreaterThan(0);
     expect(decision!.reason).toContain(`${decision!.order!.quantity}x QQQ`);
+  });
+
+  describe('an exit', () => {
+    const envelope = envelopeFromFixture(TRIM_QQQ_FIRST);
+    /** The broker holds 5; a purchase without an `authorId` has no Caller on record. */
+    async function exitOver(purchases: readonly { lotId: string; bought: number; authorId?: string }[], failure?: unknown) {
+      const { db, deps, broker, events } = setup({ ...TRIM_QQQ_FIRST.expectedCallout, exitPortion: { kind: 'all' } });
+      db.seedSettings(USER, { ...TRADING_SETTINGS, executionMode: 'approval' });
+      for (const { lotId, bought, authorId } of purchases) {
+        const at = '2026-06-11T13:00:00.000Z';
+        if (authorId) db.seedMessage({ messageId: lotId, sentAt: at, authorId });
+        db.seedDecision(USER, {
+          at, messageId: lotId, kind: 'submitted', code: null, reason: 'filled', ticker: 'QQQ', action: 'buy',
+          order: {
+            symbol: 'QQQ', side: 'buy', assetType: 'option', quantity: bought, orderType: 'limit', limitPrice: 1,
+            option: { optionType: 'call', strike: 707, expiration: '2026-06-11' },
+            orderId: lotId, status: 'filled', filledQuantity: bought, averageFillPrice: 1,
+          },
+        });
+      }
+      if (failure !== undefined) vi.spyOn(db, 'recordDecision').mockRejectedValueOnce(failure);
+      const shown = vi.spyOn(events, 'emitDecision');
+      await createMessageProcessor(deps).process(envelope);
+      expect(placedOrders(broker, 'option')).toHaveLength(0);
+      const saved = (await db.listDecisions(USER, 10)).find(({ messageId }) => messageId === envelope.messageId);
+      return { saved, shown: shown.mock.calls.map(([, decision]) => decision) };
+    }
+
+    it('sells from a purchase whose Caller is not on record, and no more than was bought there', async () => {
+      const { saved } = await exitOver([{ lotId: 'buy-unknown', bought: 3 }]);
+      expect(saved).toMatchObject({
+        kind: 'pending_approval',
+        order: { quantity: 3, lots: [{ lotId: 'buy-unknown', quantity: 3 }] },
+      });
+    });
+
+    it('leaves such a purchase alone while its own Caller has one', async () => {
+      const { saved } = await exitOver([
+        { lotId: 'buy-unknown', bought: 3 },
+        { lotId: 'buy-caller', bought: 2, authorId: 'test-author' },
+      ]);
+      expect(saved?.order).toMatchObject({ quantity: 2, lots: [{ lotId: 'buy-caller', quantity: 2 }] });
+    });
+
+    it('sells nothing while the only known Caller of the contract is another', async () => {
+      const { saved } = await exitOver([
+        { lotId: 'buy-unknown', bought: 3 },
+        { lotId: 'buy-other', bought: 2, authorId: 'other-caller' },
+      ]);
+      expect(saved).toMatchObject({ kind: 'risk_rejected', reason: expect.stringMatching(/this caller/) });
+    });
+
+    it('that cannot be saved is shown as failed, with the reason, and never as waiting', async () => {
+      const { saved, shown } = await exitOver([], new Error('refused'));
+      expect(saved).toMatchObject({
+        kind: 'execution_failed',
+        code: 'execution_error',
+        reason: 'This trade could not be saved. No order was sent.',
+      });
+      expect(shown).toEqual([saved]);
+    });
+
+    it('says the database did not answer when that is why', async () => {
+      const { saved } = await exitOver([], new DatabaseError('The database did not answer. Try again in a moment.', true, null));
+      expect(saved?.reason).toBe('The database did not answer. Try again in a moment. No order was sent.');
+    });
   });
 });
 

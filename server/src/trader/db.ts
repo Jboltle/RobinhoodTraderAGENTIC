@@ -71,6 +71,7 @@ import {
   accounts,
   allowedEmails,
   callers,
+  exitLots,
   messages,
   recapInsights,
   recaps,
@@ -82,9 +83,9 @@ import {
   users,
 } from './db/schema.js';
 import { realizedOptionPnl } from './dailyLoss.js';
-import { brokenConstraint, guardDatabase, isMissingTable } from './db/errors.js';
+import { brokenConstraint, guardDatabase, isMissingTable, isSaleRefusal } from './db/errors.js';
 import { applyStartupSchema } from './db/startupSchema.js';
-import { openOptionLots, type LotRow, type OpenOptionLot } from './lots.js';
+import { openOptionLots, type LotRow, type OpenLotsOptions, type OpenOptionLot } from './lots.js';
 import { parseAlpacaCredentials, serializeAlpacaCredentials, type AlpacaStoredCredentials } from './alpaca/credentials.js';
 import { decryptTokens, encryptTokens } from './robinhood/tokenCrypto.js';
 import type { RecapParse, RecapParseStatus } from './recaps/parser.js';
@@ -209,6 +210,8 @@ export interface ApprovalOutcome {
   readonly approvedAt: string;
 }
 
+const SENT_BUT_NOT_SAVED = 'This sale was sent, but its details were not saved. Check it in your broker account.';
+
 /** What a claimed trade says until the broker's answer is saved. */
 export const unknownOrder = (order: SubmittedOrder, approvedAt: string): ApprovalOutcome => ({
   kind: 'execution_failed',
@@ -299,9 +302,14 @@ export interface TraderDb {
    */
   listDecisionsToShow(accountId: string, limit: number): Promise<Decision[]>;
   /** Filled option buys this account still holds, minus the sells that name them. */
-  listOpenOptionLots(accountId: string): Promise<OpenOptionLot[]>;
+  listOpenOptionLots(accountId: string, options?: OpenLotsOptions): Promise<OpenOptionLot[]>;
   /** Realized option P&L on sells filled since `since`, from the lot ledger. Negative is a loss. */
   realizedOptionPnlSince(accountId: string, since: Date): Promise<number>;
+  /**
+   * Save a decision once, a sale together with the purchases it sells from.
+   * Rejects when those purchases do not account for a sale, except one the
+   * broker already has: that is a fact, and is saved anyway.
+   */
   recordDecision(accountId: string, decision: Decision): Promise<void>;
   /**
    * Move a pending-approval row to its post-approval state, in place.
@@ -571,8 +579,8 @@ class DrizzleTraderDb implements TraderDb {
     return row ? toSettings(row) : defaultSettings();
   }
 
-  async listOpenOptionLots(accountId: string): Promise<ReturnType<typeof openOptionLots>> {
-    return openOptionLots(await this.lotRows(accountId));
+  async listOpenOptionLots(accountId: string, options?: OpenLotsOptions): Promise<OpenOptionLot[]> {
+    return openOptionLots(await this.lotRows(accountId), options);
   }
 
   async realizedOptionPnlSince(accountId: string, since: Date): Promise<number> {
@@ -640,21 +648,53 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async recordDecision(accountId: string, decision: Decision): Promise<void> {
-    // Backstop for the poller claim: one decision per account per message
-    // (trades_account_system_key) — a second write for the same pair is
-    // dropped. user_id is the account's owner, read in the same statement.
-    await this.db.insert(trades).values({
-      userId: sql`(select ${accounts.userId} from ${accounts} where ${accounts.id} = ${accountId})`,
-      accountId,
-      messageId: decision.messageId,
-      kind: decision.kind,
-      code: decision.code,
-      reason: decision.reason,
-      ticker: decision.ticker,
-      action: decision.action,
-      orderPayload: decision.order,
-      timestamp: new Date(decision.at),
-    }).onConflictDoNothing({ target: [trades.accountId, trades.messageId] });
+    try {
+      await this.insertDecision(accountId, decision);
+    } catch (err) {
+      if (!decision.order?.orderId || !isSaleRefusal(err)) throw err;
+      log.warn('saving a sent sale that its purchases do not account for', { accountId, messageId: decision.messageId });
+      await this.recordRefusedSale(accountId, decision, decision.order.orderId);
+    }
+  }
+
+  /**
+   * Backstop for the poller claim: one decision per account per message
+   * (trades_account_system_key). A second write for the same pair is dropped.
+   */
+  private async insertDecision(accountId: string, decision: Decision): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const [saved] = await tx
+        .insert(trades)
+        .values(tradeValues(accountId, decision))
+        .onConflictDoNothing(ONE_PER_MESSAGE)
+        .returning({ id: trades.id });
+      if (saved) await linkPurchases(tx, saved.id, decision.order);
+    });
+  }
+
+  /**
+   * The database checks a sale when it is saved as sent, not when a sale of
+   * unknown outcome turns out to have been sent. So this one takes both steps.
+   * Run again after a dropped connection, it finishes the second.
+   */
+  private async recordRefusedSale(accountId: string, sale: Decision, orderId: string): Promise<void> {
+    await this.insertDecision(accountId, {
+      ...sale,
+      kind: 'execution_failed',
+      code: 'order_unknown',
+      reason: SENT_BUT_NOT_SAVED,
+    });
+    await this.db
+      .update(trades)
+      .set({ kind: sale.kind, code: sale.code, reason: sale.reason })
+      .where(
+        and(
+          eq(trades.accountId, accountId),
+          eq(trades.messageId, sale.messageId),
+          eq(trades.code, 'order_unknown'),
+          sql`${trades.orderPayload} ->> 'orderId' = ${orderId}`
+        )
+      );
   }
 
   async resolvePendingApproval(
@@ -662,7 +702,7 @@ class DrizzleTraderDb implements TraderDb {
     messageId: string,
     outcome: ApprovalOutcome
   ): Promise<boolean> {
-    return this.moveApproval(accountId, messageId, eq(trades.kind, 'pending_approval'), outcome);
+    return (await moveApproval(this.db, accountId, messageId, eq(trades.kind, 'pending_approval'), outcome)) !== null;
   }
 
   async claimPendingApproval(
@@ -671,37 +711,19 @@ class DrizzleTraderDb implements TraderDb {
     order: SubmittedOrder,
     approvedAt: string
   ): Promise<boolean> {
-    return this.resolvePendingApproval(accountId, messageId, unknownOrder(order, approvedAt));
+    const claim = unknownOrder(order, approvedAt);
+    return this.db.transaction(async (tx) => {
+      const tradeId = await moveApproval(tx, accountId, messageId, eq(trades.kind, 'pending_approval'), claim);
+      if (tradeId === null) return false;
+      // Approving can cut the sale, and its purchases with it.
+      await tx.delete(exitLots).where(eq(exitLots.exitTradeId, tradeId));
+      await linkPurchases(tx, tradeId, order);
+      return true;
+    });
   }
 
   async settleClaimedApproval(accountId: string, messageId: string, outcome: ApprovalOutcome): Promise<void> {
-    await this.moveApproval(accountId, messageId, eq(trades.code, 'order_unknown'), outcome);
-  }
-
-  private async moveApproval(
-    accountId: string,
-    messageId: string,
-    from: SQL,
-    outcome: ApprovalOutcome
-  ): Promise<boolean> {
-    const updated = await this.db
-      .update(trades)
-      .set({
-        kind: outcome.kind,
-        code: outcome.code,
-        reason: outcome.reason,
-        orderPayload: outcome.order,
-        approvedAt: new Date(outcome.approvedAt),
-      })
-      .where(
-        and(
-          eq(trades.accountId, accountId),
-          eq(trades.messageId, messageId),
-          from
-        )
-      )
-      .returning({ messageId: trades.messageId });
-    return updated.length > 0;
+    await moveApproval(this.db, accountId, messageId, eq(trades.code, 'order_unknown'), outcome);
   }
 
   async updateOrder(accountId: string, messageId: string, order: SubmittedOrder): Promise<void> {
@@ -1444,6 +1466,61 @@ class DrizzleTraderDb implements TraderDb {
 
 /** What feedVersion answers where the Discord tables are missing: the feed is empty and stays so. */
 const EMPTY_FEED_VERSION = 'no-feed';
+
+type Transaction = Parameters<Parameters<PostgresJsDatabase['transaction']>[0]>[0];
+
+const ONE_PER_MESSAGE = { target: [trades.accountId, trades.messageId] };
+
+/** user_id is the account's owner, read in the same statement. */
+const tradeValues = (accountId: string, decision: Decision) => ({
+  userId: sql`(select ${accounts.userId} from ${accounts} where ${accounts.id} = ${accountId})`,
+  accountId,
+  messageId: decision.messageId,
+  kind: decision.kind,
+  code: decision.code,
+  reason: decision.reason,
+  ticker: decision.ticker,
+  action: decision.action,
+  orderPayload: decision.order,
+  timestamp: new Date(decision.at),
+});
+
+/** The moved trade's id, or null when it was not in the state named by `from`. */
+async function moveApproval(
+  db: PostgresJsDatabase | Transaction,
+  accountId: string,
+  messageId: string,
+  from: SQL,
+  outcome: ApprovalOutcome
+): Promise<string | null> {
+  const [moved] = await db
+    .update(trades)
+    .set({
+      kind: outcome.kind,
+      code: outcome.code,
+      reason: outcome.reason,
+      orderPayload: outcome.order,
+      approvedAt: new Date(outcome.approvedAt),
+    })
+    .where(and(eq(trades.accountId, accountId), eq(trades.messageId, messageId), from))
+    .returning({ id: trades.id });
+  return moved?.id ?? null;
+}
+
+/** The purchases a sale names, as rows the database checks. The order keeps its own copy until its readers move over. */
+async function linkPurchases(tx: Transaction, saleId: string, order: SubmittedOrder | null): Promise<void> {
+  if (order?.side !== 'sell' || !order.lots?.length) return;
+  // In id order everywhere, or two sales of the same purchases deadlock.
+  const links = [...order.lots]
+    .sort((a, b) => a.lotId.localeCompare(b.lotId))
+    .map((lot) => ({
+      exitTradeId: saleId,
+      entryTradeId: lot.lotId,
+      quantity: lot.quantity,
+      gainPcts: lot.gainPct === undefined ? null : [String(lot.gainPct)],
+    }));
+  await tx.insert(exitLots).values(links);
+}
 
 /** The query, or `otherwise` on a database without one of its (Discord) tables. */
 async function whereTableExists<Rows>(query: PromiseLike<Rows>, otherwise: () => Rows | Promise<Rows>): Promise<Rows> {

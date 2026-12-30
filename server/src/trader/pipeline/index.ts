@@ -22,7 +22,9 @@ import { executionModeFor } from '../broker/paperAccount.js';
 import type { QuoteSource } from '../broker/quotes.js';
 import { supportedAccounts, type McpRegistry } from '../broker/registry.js';
 import type { AccountRow, Broker, BrokerAccount } from '../broker/types.js';
+import { databaseErrorReason, saveFailure } from '../db/errors.js';
 import {
+  UNKNOWN_CALLER,
   allocateFifo,
   entryMismatch,
   isFullClose,
@@ -905,6 +907,7 @@ async function cancelUnfilledEntries(
   }
 }
 
+/** The contracts this exit may sell: the Caller's own, or those of a purchase whose Caller is not on record. */
 async function lotsForExit(
   deps: PipelineDeps,
   accountId: string,
@@ -912,10 +915,11 @@ async function lotsForExit(
   symbol: string,
   option: NonNullable<Callout['option']>
 ): Promise<{ kind: 'fallback' } | { kind: 'blocked' } | { kind: 'sized'; held: number; lots: OpenOptionLot[] }> {
-  const open = await deps.db.listOpenOptionLots(accountId);
+  const open = await deps.db.listOpenOptionLots(accountId, { includeUnknownCallers: true });
   const same = open.filter((lot) => sameOption(lot, symbol, option));
   if (same.length === 0) return { kind: 'fallback' };
-  const mine = same.filter((lot) => lot.authorId === authorId);
+  const hasKnownCaller = same.some((lot) => lot.authorId !== UNKNOWN_CALLER);
+  const mine = hasKnownCaller ? same.filter((lot) => lot.authorId === authorId) : same;
   if (mine.length === 0) return { kind: 'blocked' };
   return { kind: 'sized', held: mine.reduce((sum, lot) => sum + lot.openQty, 0), lots: mine };
 }
@@ -1023,20 +1027,36 @@ function approvalRequired(
   return settings.executionMode === 'approval' || executionModeFor(deployment, account) !== 'immediate';
 }
 
-async function finalize(accountId: string, deps: PipelineDeps, decision: Decision): Promise<Decision> {
-  deps.events.emitStage(accountId, {
-    messageId: decision.messageId,
-    ticker: decision.ticker,
-    stage: 'done',
-  });
+/** Save the decision, and return what was saved: a trade that cannot wait for approval has failed. */
+async function saveDecision(accountId: string, deps: PipelineDeps, decision: Decision): Promise<Decision> {
+  const { messageId } = decision;
   const save = (): Promise<void> => deps.db.recordDecision(accountId, decision);
   if (decision.kind === 'submitted' || decision.code === 'order_unknown') {
-    await saveSentOrder(save, { accountId, messageId: decision.messageId, orderId: decision.order?.orderId });
-  } else {
-    await save().catch((err: unknown) =>
-      log.error('could not persist decision', { accountId, messageId: decision.messageId, error: errMsg(err) })
-    );
+    await saveSentOrder(save, { accountId, messageId, orderId: decision.order?.orderId });
+    return decision;
   }
+  try {
+    await save();
+    return decision;
+  } catch (err) {
+    log.error('could not persist decision', { accountId, messageId, error: databaseErrorReason(err) });
+    if (decision.kind !== 'pending_approval') return decision;
+    return saveDecision(accountId, deps, {
+      ...decision,
+      kind: 'execution_failed',
+      code: 'execution_error',
+      reason: `${saveFailure(err)} No order was sent.`,
+    });
+  }
+}
+
+async function finalize(accountId: string, deps: PipelineDeps, made: Decision): Promise<Decision> {
+  deps.events.emitStage(accountId, {
+    messageId: made.messageId,
+    ticker: made.ticker,
+    stage: 'done',
+  });
+  const decision = await saveDecision(accountId, deps, made);
   deps.events.emitDecision(accountId, decision);
   log.info('pipeline complete', {
     accountId,

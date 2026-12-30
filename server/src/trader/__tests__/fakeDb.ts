@@ -401,8 +401,8 @@ export function createFakeDb(): FakeDb {
       const shown = [...waiting, ...latest].map((r) => r.decision);
       return record('listDecisionsToShow', accountId, shown.sort((a, b) => b.at.localeCompare(a.at)));
     },
-    async listOpenOptionLots(accountId) {
-      return record('listOpenOptionLots', accountId, openOptionLots(lotRows(accountId)));
+    async listOpenOptionLots(accountId, options) {
+      return record('listOpenOptionLots', accountId, openOptionLots(lotRows(accountId), options));
     },
     async realizedOptionPnlSince(accountId, since) {
       return record('realizedOptionPnlSince', accountId, realizedOptionPnl(lotRows(accountId), since));

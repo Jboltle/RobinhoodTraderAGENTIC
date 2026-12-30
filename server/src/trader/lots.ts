@@ -73,8 +73,18 @@ function buyFilledQty(order: SubmittedOrder): number {
   return order.status?.toLowerCase() === 'filled' ? Math.floor(order.quantity) : 0;
 }
 
+export interface OpenLotsOptions {
+  /** Also list purchases whose Caller is not on record, with an empty authorId. */
+  readonly includeUnknownCallers?: boolean;
+}
+
+export const UNKNOWN_CALLER = '';
+
 /** Open option lots for one user, oldest first. */
-export function openOptionLots(rows: readonly LotRow[]): OpenOptionLot[] {
+export function openOptionLots(
+  rows: readonly LotRow[],
+  { includeUnknownCallers = false }: OpenLotsOptions = {}
+): OpenOptionLot[] {
   const consumed = new Map<string, number>();
   const byGain = new Map<string, Map<number, number>>();
   const ownTargetSells = new Map<string, { gainPct: number; at: string }[]>();
@@ -100,7 +110,7 @@ export function openOptionLots(rows: readonly LotRow[]): OpenOptionLot[] {
   const lots: OpenOptionLot[] = [];
   for (const row of rows) {
     const order = row.order;
-    if (row.action !== 'buy' || !order?.option || !row.authorId) continue;
+    if (row.action !== 'buy' || !order?.option || (!row.authorId && !includeUnknownCallers)) continue;
     const originalQty = buyFilledQty(order);
     const openQty = originalQty - (consumed.get(row.id) ?? 0);
     if (openQty < 1) continue;
@@ -109,7 +119,7 @@ export function openOptionLots(rows: readonly LotRow[]): OpenOptionLot[] {
     lots.push({
       lotId: row.id,
       messageId: row.messageId,
-      authorId: row.authorId,
+      authorId: row.authorId ?? UNKNOWN_CALLER,
       symbol: order.symbol.toUpperCase(),
       option: order.option,
       openQty,

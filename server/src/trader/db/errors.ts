@@ -70,6 +70,22 @@ export function brokenConstraint(err: unknown): string | null {
   return driver instanceof postgres.PostgresError ? (driver.constraint_name ?? null) : null;
 }
 
+/** What the user reads when the database refuses a sale, by the rule it broke. */
+const SALE_REFUSALS: Readonly<Record<string, string>> = {
+  trades_sale_covered:
+    "This sale doesn't match a purchase made through this app. Sell it in your broker's app if you still want to.",
+  trades_sale_not_oversold: 'These are already being sold, or the broker has not confirmed yet that they were bought.',
+};
+
+/** The database refused a sale because its purchases do not account for it. */
+export const isSaleRefusal = (err: unknown): boolean => (brokenConstraint(err) ?? '') in SALE_REFUSALS;
+
+/** Why a trade could not be saved. Safe to show. */
+export function saveFailure(err: unknown): string {
+  if (err instanceof DatabaseError && err.isPassing) return err.message;
+  return SALE_REFUSALS[brokenConstraint(err) ?? ''] ?? 'This trade could not be saved.';
+}
+
 export const isMissingTable = (err: unknown): boolean => driverCode(err) === UNDEFINED_TABLE;
 
 function isPassing(code: string | null): boolean {

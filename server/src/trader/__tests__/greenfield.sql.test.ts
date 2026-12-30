@@ -14,7 +14,7 @@ import type { FastifyInstance } from 'fastify';
 import postgres from 'postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { Decision, SubmittedOrder, TradeSettings } from '../../shared/types.js';
+import type { Callout, Decision, SubmittedOrder, TradeSettings } from '../../shared/types.js';
 import { VIEWED_ACCOUNT_HEADER } from '../auth.js';
 import { createQuoteSource } from '../broker/quotes.js';
 import type { Broker, BrokerOrder, OptionInstrument } from '../broker/types.js';
@@ -22,6 +22,7 @@ import { hashPassword } from '../credentials.js';
 import { createTraderDb, ensureTraderSchema, type TraderDb } from '../db.js';
 import { TraderEvents } from '../events.js';
 import { sweepMaxLoss } from '../maxLoss.js';
+import { runForAccount } from '../pipeline/index.js';
 import type { RobinhoodMcpClient } from '../robinhood/mcpClient.js';
 import { buildServer } from '../server.js';
 import { SETTINGS_RULES } from '../settingsRules.js';
@@ -291,6 +292,167 @@ describe.skipIf(!RUN)('the trader on the RelayDesk tables', () => {
       expect(approved.json()).toMatchObject({ decision: { kind: 'submitted' } });
       expect(broker.placeOrder).toHaveBeenCalledOnce();
       expect((await tradesOf(accountId)).map(({ kind }) => kind)).toEqual(['submitted']);
+    });
+  });
+
+  describe('an exit copied from a Caller, with trading off and no entry amount', () => {
+    const CALLER = { authorId: 'author-exit', authorName: 'Caller A' };
+    const QQQ = { optionType: 'call', strike: 710, expiration: '2026-10-16' } as const;
+    const EXIT: Callout = {
+      isCallout: true, assetType: 'option', action: 'sell', isAddition: false, ticker: 'QQQ', orderType: 'market',
+      limitPrice: null, sizeHint: null, positionSize: null, option: QQQ, confidence: 0.95, rationale: 'test',
+    };
+    const STOCK_EXIT: Callout = { ...EXIT, assetType: 'equity', ticker: 'XYZ', option: null };
+    let callerId: string;
+    let shown: Decision[];
+
+    const bought = async (): Promise<string> => {
+      await db.recordDecision(accountId, {
+        at: REGULAR_HOURS.toISOString(), messageId: 'bought', kind: 'submitted', code: null, reason: 'bought', ticker: 'QQQ', action: 'buy',
+        order: {
+          symbol: 'QQQ', side: 'buy', assetType: 'option', quantity: 4, orderType: 'limit', limitPrice: 2, option: QQQ,
+          orderId: 'buy-1', status: 'filled', filledQuantity: 4, averageFillPrice: 2,
+        },
+      });
+      return (await row('bought')).id as string;
+    };
+    /** The Discord tables name a purchase's Caller; plain greenfield tables have none. */
+    const hasMessages = async (): Promise<boolean> =>
+      (await sql<{ exists: boolean }[]>`select to_regclass('public.messages') is not null as exists`)[0]!.exists;
+    const nameTheBuyer = async (): Promise<void> => {
+      if (!(await hasMessages())) return;
+      await sql`
+        insert into public.messages (id, channel_id, author_id, author_name, sent_at)
+        values ('bought', 'channel', ${CALLER.authorId}, ${CALLER.authorName}, now()) on conflict do nothing`;
+    };
+    const row = async (messageId: string) =>
+      (await sql`select * from public.trades where account_id = ${accountId} and system_key = ${messageId}`)[0]!;
+    const linksOf = (messageId: string) => sql`
+      select link.entry_trade_id, link.quantity::int from public.exit_lots link
+        join public.trades sale on sale.id = link.exit_trade_id
+       where sale.account_id = ${accountId} and sale.system_key = ${messageId}`;
+
+    const exitAs = async (executionMode: 'approval' | 'immediate', callout = EXIT, messageId = 'exit') => {
+      await setColumns({ execution_mode: executionMode });
+      const account = (await db.listConnectedAccounts()).find(({ id }) => id === accountId)!;
+      const events = new TraderEvents();
+      vi.spyOn(events, 'emitDecision').mockImplementation((_id, decision) => void shown.push(decision));
+      return runForAccount(
+        account,
+        { messageId, channelId: 'channel', guildId: null, ...CALLER, authorAvatarUrl: null, content: 'out', timestamp: new Date().toISOString() },
+        callerId,
+        { status: 'callout', callout, parseError: null },
+        { parser: { parse: vi.fn() }, db, events, brokers, quotes: createQuoteSource({ db, brokers }), executionMode: 'immediate' }
+      );
+    };
+
+    beforeEach(async () => {
+      shown = [];
+      await sql`delete from public.trades where account_id = ${accountId}`;
+      await db.saveBrokerTokens(accountId, { tokens: { access_token: 'access', token_type: 'Bearer' } });
+      await setColumns({ trading_enabled: false, entry_pct: null, max_loss_pct: 20, close_or_trim_pct: 50, regular_hours_only: false });
+      callerId = await db.upsertCaller({ ...CALLER, displayName: CALLER.authorName, avatarUrl: null, lastSeenAt: REGULAR_HOURS.toISOString() });
+      await db.saveFollowing(accountId, [callerId]);
+      broker.getPositions.mockResolvedValue([equityPosition('XYZ', 10, 40), optionPosition('QQQ', 'call', 710, '2026-10-16', 4)]);
+    });
+
+    describe.each([
+      { whose: 'a purchase of this Caller', prepare: nameTheBuyer },
+      { whose: 'a purchase whose Caller is not known', prepare: async () => undefined },
+    ])('of $whose', ({ prepare }) => {
+      let lotId: string;
+      beforeEach(async () => {
+        if (await hasMessages()) await sql`delete from public.messages where id = 'bought'`;
+        await prepare();
+        lotId = await bought();
+      });
+
+      it('waits for approval when the account asks first, and is sent once when approved', async () => {
+        await exitAs('approval');
+
+        expect(broker.placeOrder).not.toHaveBeenCalled();
+        expect(await row('exit')).toMatchObject({ kind: 'pending_approval', order_payload: { side: 'sell', quantity: 2 } });
+        expect(await linksOf('exit')).toEqual([{ entry_trade_id: lotId, quantity: 2 }]);
+        expect(await row('bought')).toMatchObject({ open_quantity: '4' });
+
+        const answers = await Promise.all([1, 2].map(() => send('POST', '/api/trades/exit/approve', {})));
+
+        expect(answers.map(({ statusCode }) => statusCode).sort()).toEqual([200, 409]);
+        expect(broker.placeOrder.mock.calls.map(([{ side, quantity }]) => [side, quantity])).toEqual([['sell', 2]]);
+        expect(await row('exit')).toMatchObject({ kind: 'submitted', order_payload: { quantity: 2 } });
+        expect(await linksOf('exit')).toEqual([{ entry_trade_id: lotId, quantity: 2 }]);
+        expect(await row('bought')).toMatchObject({ open_quantity: '2' });
+      });
+
+      it('is sent once and saved with its purchase when the account does not ask', async () => {
+        await exitAs('immediate');
+
+        expect(broker.placeOrder.mock.calls.map(([{ side, quantity }]) => [side, quantity])).toEqual([['sell', 2]]);
+        expect(await row('exit')).toMatchObject({ kind: 'submitted', order_payload: { side: 'sell', quantity: 2, orderId: expect.any(String) } });
+        expect(await linksOf('exit')).toEqual([{ entry_trade_id: lotId, quantity: 2 }]);
+        expect(await row('bought')).toMatchObject({ open_quantity: '2' });
+      });
+
+      it('is cut on approval to what other sales left, and its links with it', async () => {
+        await setColumns({ close_or_trim_pct: 75 });
+        await exitAs('approval');
+        await setColumns({ close_or_trim_pct: 50 });
+        await exitAs('immediate', EXIT, 'exit-2');
+        broker.placeOrder.mockClear();
+
+        expect((await send('POST', '/api/trades/exit/approve', {})).json()).toMatchObject({ decision: { kind: 'submitted' } });
+
+        expect(broker.placeOrder.mock.calls.map(([{ quantity }]) => quantity)).toEqual([2]);
+        expect(await linksOf('exit')).toEqual([{ entry_trade_id: lotId, quantity: 2 }]);
+        expect(await row('bought')).toMatchObject({ open_quantity: '0' });
+      });
+
+      it('rejected, it sells nothing and gives the contracts back', async () => {
+        await exitAs('approval');
+        expect((await send('POST', '/api/trades/exit/reject', {})).statusCode).toBe(200);
+
+        expect(broker.placeOrder).not.toHaveBeenCalled();
+        expect(await row('exit')).toMatchObject({ kind: 'rejected' });
+        expect(await row('bought')).toMatchObject({ open_quantity: '4' });
+      });
+    });
+
+    describe.each([
+      { what: 'contracts', callout: EXIT },
+      { what: 'stock', callout: STOCK_EXIT },
+    ])('of $what with no recorded purchase', ({ callout }) => {
+      it('is shown and saved with the reason when the account asks first, never as something to approve', async () => {
+        await exitAs('approval', callout);
+
+        expect(broker.placeOrder).not.toHaveBeenCalled();
+        const saved = await row('exit');
+        expect(saved).toMatchObject({ kind: 'execution_failed', reason: expect.stringMatching(/doesn't match a purchase.*No order was sent\./) });
+        expect(saved.reason).not.toMatch(NOT_FOR_THE_PAGE);
+        expect(shown.map(({ kind, reason }) => [kind, reason])).toEqual([[saved.kind, saved.reason]]);
+      });
+
+      it('keeps the record of the order when the account does not ask', async () => {
+        await exitAs('immediate', callout);
+
+        expect(broker.placeOrder).toHaveBeenCalledOnce();
+        expect(await row('exit')).toMatchObject({ kind: 'submitted', code: null, order_payload: { side: 'sell', orderId: expect.any(String) } });
+        // The save can run again when the connection dropped: still one row, still sent.
+        await db.recordDecision(accountId, shown.at(-1)!);
+        expect(await tradesOf(accountId)).toEqual([{ kind: 'submitted', system_key: 'exit', code: null }]);
+      });
+    });
+
+    it('a sale at an own target is saved with its purchase and its target', async () => {
+      const lotId = await bought();
+      await db.recordDecision(accountId, {
+        at: REGULAR_HOURS.toISOString(), messageId: 'ladder:1', kind: 'submitted', code: null, reason: 'target', ticker: 'QQQ', action: 'sell',
+        order: {
+          symbol: 'QQQ', side: 'sell', assetType: 'option', quantity: 1, orderType: 'market', limitPrice: null, option: QQQ,
+          orderId: 'sell-1', status: 'queued', lots: [{ lotId, quantity: 1, gainPct: 50 }],
+        },
+      });
+      expect(await sql`select entry_trade_id, gain_pcts from public.exit_lots where exit_trade_id = ${(await row('ladder:1')).id}`)
+        .toEqual([{ entry_trade_id: lotId, gain_pcts: ['50'] }]);
     });
   });
 });

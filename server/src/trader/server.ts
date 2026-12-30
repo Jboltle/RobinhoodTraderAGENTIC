@@ -1048,7 +1048,7 @@ async function parkedOrderStillHeld(
     return shares < 1 ? null : { ...order, quantity: shares };
   }
   if (order.side !== 'sell' || !order.lots || order.lots.length === 0) return order;
-  const lots = stillHeld(order.lots, await deps.db.listOpenOptionLots(accountId));
+  const lots = stillHeld(order.lots, await deps.db.listOpenOptionLots(accountId, { includeUnknownCallers: true }));
   const quantity = lots.reduce((sum, link) => sum + link.quantity, 0);
   return quantity < 1 ? null : { ...order, quantity, lots };
 }
