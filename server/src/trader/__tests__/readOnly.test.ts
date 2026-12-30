@@ -13,7 +13,6 @@ import {
   type TradeExecutionMode,
 } from '../../shared/types.js';
 import { BrokerUnavailableError, BrokerWritesDisabledError } from '../broker/errors.js';
-import { createQuoteSource } from '../broker/quotes.js';
 import { createMcpRegistry } from '../broker/registry.js';
 import { brokerStops } from '../brokerStops.js';
 import type { AccountRow, Broker, BrokerAdapter, Instrument, OrderRequest } from '../broker/types.js';
@@ -91,7 +90,7 @@ const ADAPTERS = [
 
 const registryOver = (adapter: AdapterUnderTest, mode: TradeExecutionMode): Broker =>
   createMcpRegistry(
-    [{ id: 'robinhood', quotesOptions: true, open: () => ({ session: SESSION, broker: adapter.broker }) }],
+    [{ id: 'robinhood', open: () => ({ session: SESSION, broker: adapter.broker }) }],
     mode
   ).for(fakeAccount(USER)).broker;
 
@@ -146,7 +145,6 @@ describe('paper_only deployment with the Alpaca adapter', () => {
       [
         {
           id: 'alpaca',
-          quotesOptions: true,
           open: () => ({ session: SESSION, broker: behind }),
         },
       ],
@@ -222,7 +220,6 @@ describe('a registry over several adapters', () => {
     const opened: AccountRow[] = [];
     const adapter = (id: BrokerAdapter['id']): BrokerAdapter => ({
       id,
-      quotesOptions: true,
       open(account) {
         opened.push(account);
         return { session: SESSION, broker: behind[id] };
@@ -274,7 +271,7 @@ describe('a registry over several adapters', () => {
 
   it('an account whose adapter this deployment does not have is unavailable, not opened by another', () => {
     const robinhoodOnly = createMcpRegistry(
-      [{ id: 'robinhood', quotesOptions: true, open: () => ({ session: SESSION, broker: makeFakeBroker() }) }],
+      [{ id: 'robinhood', open: () => ({ session: SESSION, broker: makeFakeBroker() }) }],
       'immediate'
     );
 
@@ -349,7 +346,6 @@ describe('read_only deployment: the write paths cannot write', () => {
     const placed = await sweepLadders({
       db,
       brokers,
-      quotes: createQuoteSource({ db, brokers }),
       events: new TraderEvents(),
       executionMode: 'immediate',
     });

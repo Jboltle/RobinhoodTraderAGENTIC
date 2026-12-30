@@ -15,14 +15,25 @@ import { startLadderMonitor } from './ladderMonitor.js';
 import { startMaxLossMonitor } from './maxLoss.js';
 import { INSTANCE_ID, startPoller } from './poller.js';
 import { reparseStaleRecaps } from './recaps/sweep.js';
-import { createQuoteSource } from './broker/quotes.js';
 import { createMcpRegistry, restoreSessions } from './broker/registry.js';
 import { deployedAdapters } from './adapters.js';
-import { createAlpaca } from './alpaca/client.js';
+import { adoptDeploymentKeys, createDeploymentAlpaca } from './alpaca/deploymentKeys.js';
 import { createExpansionRegistry } from './expansion/registry.js';
+import { createLoginSaver, type LoginSaver } from './robinhood/loginSaver.js';
 import { buildServer } from './server.js';
 
 const log = createLogger('trader');
+
+/** After SIGTERM; shorter than the launcher's own limit (src/index.ts). */
+const SHUTDOWN_LIMIT_MS = 4_000;
+
+/** A refreshed login that is lost here has to be connected again by hand. */
+function finishSavingOnExit(logins: LoginSaver): void {
+  process.once('SIGTERM', () => {
+    setTimeout(() => process.exit(0), SHUTDOWN_LIMIT_MS);
+    void logins.flush().then(() => process.exit(0));
+  });
+}
 
 async function main(): Promise<void> {
   assertConfigValid();
@@ -33,15 +44,16 @@ async function main(): Promise<void> {
 
   const db = createTraderDb();
   const events = new TraderEvents();
-  const alpacaClient = createAlpaca({
+  const alpaca = createDeploymentAlpaca({
     apiKey: config.alpacaApiKey,
     apiSecret: config.alpacaApiSecret,
     paper: config.alpacaPaper,
   });
-  const brokers = createMcpRegistry(deployedAdapters(db, alpacaClient), config.tradeExecutionMode, (account) =>
+  const logins = createLoginSaver(db);
+  finishSavingOnExit(logins);
+  const brokers = createMcpRegistry(deployedAdapters(db, logins), config.tradeExecutionMode, (account) =>
     db.markNeedsReconnect(account.id)
   );
-  const quotes = createQuoteSource({ db, brokers });
   const expansions = createExpansionRegistry();
 
   // DECISION_ENGINE=parser rolls the trade path back to the LLM parser.
@@ -60,12 +72,11 @@ async function main(): Promise<void> {
     db,
     events,
     brokers,
-    quotes,
     executionMode,
     expansions,
   });
 
-  log.info('alpaca', { enabled: alpacaClient !== null, paper: config.alpacaPaper });
+  log.info('alpaca', { enabled: alpaca !== null, paper: config.alpacaPaper });
   log.info('expansions', {
     futuresCallers: expansions.futuresCallersConfigured(),
   });
@@ -77,10 +88,7 @@ async function main(): Promise<void> {
     events,
     brokers,
     executionMode,
-    alpaca:
-      alpacaClient === null
-        ? null
-        : { client: alpacaClient, ownerEmail: config.alpacaOwnerEmail },
+    alpaca: alpaca && { ...alpaca, ownerEmail: config.alpacaOwnerEmail },
   });
 
   // Listen before anything else: on a deployed box the OAuth flow can only
@@ -98,6 +106,8 @@ async function main(): Promise<void> {
   await ensureTraderSchema();
   isReady = true;
   log.info('trader ready');
+
+  void adoptDeploymentKeys(db, alpaca);
 
   // Warm every connected account's session before the first callout arrives.
   // Contained: a bad first query must not take the already-listening process
@@ -128,17 +138,15 @@ async function main(): Promise<void> {
   // Fill read-back: keeps placed orders' broker state current. Read-only, so
   // it runs under every TRADE_EXECUTION_MODE.
   startFillMonitor({ db, brokers, events, lookbackMs: config.fillLookbackMs, executionMode });
-  startLadderMonitor({ db, brokers, quotes, events, executionMode });
+  startLadderMonitor({ db, brokers, events, executionMode });
 
-  // The tracked-callout book: marks, simulated ladder fills and expiry
-  // settlement for every Caller entry. Read-only like the fill monitor.
-  startBookMonitor({ db, quotes, events });
+  // The tracked-callout book: closes the Callers' entries whose contract expired.
+  startBookMonitor({ db, events });
 
   // Max Loss: process-lifetime flatten loop. Independent of the dashboard.
   startMaxLossMonitor({
     db,
     brokers,
-    quotes,
     events,
     enqueue: (accountId, run) => processor.enqueue(accountId, run),
   });

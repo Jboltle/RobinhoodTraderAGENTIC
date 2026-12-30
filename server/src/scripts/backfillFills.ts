@@ -9,14 +9,14 @@
  * Read-only against the broker, safe under every TRADE_EXECUTION_MODE. Accounts
  * whose broker session needs consent are skipped and reported.
  */
-import { assertConfigValid, config } from '../shared/config.js';
+import { assertConfigValid } from '../shared/config.js';
 import { createLogger, errorFields } from '../shared/logger.js';
 import { deployedAdapters } from '../trader/adapters.js';
 import { createTraderDb } from '../trader/db.js';
 import { TraderEvents } from '../trader/events.js';
 import { sweepFills } from '../trader/fills.js';
 import { createMcpRegistry } from '../trader/broker/registry.js';
-import { createAlpaca } from '../trader/alpaca/client.js';
+import { createLoginSaver } from '../trader/robinhood/loginSaver.js';
 
 const log = createLogger('scripts:backfill-fills');
 const DEFAULT_DAYS = 90;
@@ -31,13 +31,10 @@ async function main(): Promise<void> {
   const before = await db.listOpenOrders(since);
   log.info('backfill start', { since: since.toISOString(), openOrders: before.length });
 
-  const alpacaClient = createAlpaca({
-    apiKey: config.alpacaApiKey,
-    apiSecret: config.alpacaApiSecret,
-    paper: config.alpacaPaper,
-  });
-  const brokers = createMcpRegistry(deployedAdapters(db, alpacaClient), 'read_only');
+  const logins = createLoginSaver(db);
+  const brokers = createMcpRegistry(deployedAdapters(db, logins), 'read_only');
   const result = await sweepFills({ db, brokers, events: new TraderEvents() }, since);
+  await logins.flush();
   const after = await db.listOpenOrders(since);
   log.info('backfill done', { ...result, stillOpen: after.length });
   for (const row of after) {

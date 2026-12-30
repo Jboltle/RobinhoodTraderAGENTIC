@@ -10,6 +10,8 @@ const OWNER = { id: 'user-owner', email: 'owner@example.com' };
 const TOKEN = 'token-for-owner';
 const ROBINHOOD = fakeAccount('account-robinhood', OWNER.id);
 
+const DEPLOYMENT_KEYS = { apiKey: 'PKSHARED', apiSecret: 'shared-secret' };
+
 function connect(paper: boolean) {
   const client: AlpacaHttpClient = {
     paper,
@@ -25,7 +27,7 @@ function connect(paper: boolean) {
     tradingDelete: vi.fn(),
     dataGet: vi.fn(),
   };
-  const harness = makeHarness({ executionMode: 'paper_only', alpaca: { client, ownerEmail: null } });
+  const harness = makeHarness({ executionMode: 'paper_only', alpaca: { client, keys: { ...DEPLOYMENT_KEYS, paper }, ownerEmail: null } });
   harness.db.addUser(OWNER, TOKEN, ROBINHOOD.id);
   const response = harness.as(TOKEN, {
     method: 'POST',
@@ -42,6 +44,8 @@ describe('POST /api/alpaca/paper', () => {
     expect((await response).statusCode).toBe(200);
     const added = (await harness.db.listAccounts(OWNER.id)).accounts.find(({ account }) => account.adapter === 'alpaca');
     expect(added && isPaperAccount(added.account)).toBe(true);
+    expect(added?.connected).toBe(true);
+    expect(await harness.db.getAlpacaCredentials(added!.account.id)).toEqual({ ...DEPLOYMENT_KEYS, paper: true });
   });
 
   it('refuses a live key: the account it would add is stored as paper', async () => {

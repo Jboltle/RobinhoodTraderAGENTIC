@@ -25,6 +25,10 @@ export class SupabaseOAuthProvider implements OAuthClientProvider {
   private cachedState: PersistedState | undefined;
   private loadPromise: Promise<PersistedState> | undefined;
   private oauthState: string | undefined;
+  /** Which of the user's logins `cachedState` came from. */
+  private version = 0;
+  /** The user has been sent to Robinhood: the next tokens are a new login, not a refresh. */
+  private isNewLogin = false;
 
   constructor(private readonly opts: SupabaseOAuthProviderOptions) {}
 
@@ -61,7 +65,7 @@ export class SupabaseOAuthProvider implements OAuthClientProvider {
   async saveClientInformation(info: OAuthClientInformationMixed): Promise<void> {
     const state = await this.load();
     state.client = info as OAuthClientInformationFull;
-    await this.persistConnected(state);
+    this.saveConnected(state);
   }
 
   async tokens(): Promise<OAuthTokens | undefined> {
@@ -71,18 +75,25 @@ export class SupabaseOAuthProvider implements OAuthClientProvider {
   async saveTokens(tokens: OAuthTokens): Promise<void> {
     const state = await this.load();
     state.tokens = tokens;
-    await this.persist();
-    log.info('saved Robinhood OAuth tokens', { accountId: this.opts.accountId });
+    if (this.isNewLogin) {
+      // Waited for: the user is told they are connected once this is through.
+      this.version = await this.opts.logins.saveNow(this.opts.accountId, state);
+      this.isNewLogin = false;
+    } else {
+      this.saveSoon(state);
+    }
+    log.info('got Robinhood OAuth tokens', { accountId: this.opts.accountId });
   }
 
   async redirectToAuthorization(url: URL): Promise<void> {
+    this.isNewLogin = true;
     await this.opts.onAuthorizationUrl(url);
   }
 
   async saveCodeVerifier(verifier: string): Promise<void> {
     const state = await this.load();
     state.codeVerifier = verifier;
-    await this.persistConnected(state);
+    this.saveConnected(state);
   }
 
   async codeVerifier(): Promise<string> {
@@ -100,15 +111,18 @@ export class SupabaseOAuthProvider implements OAuthClientProvider {
     if (scope === 'all' || scope === 'client') state.client = undefined;
     if (scope === 'all' || scope === 'tokens') state.tokens = undefined;
     if (scope === 'all' || scope === 'verifier') state.codeVerifier = undefined;
-    await this.persist();
+    this.saveSoon(state);
     log.warn('invalidated credentials', { scope, accountId: this.opts.accountId });
   }
 
   private async load(): Promise<PersistedState> {
     if (this.cachedState) return this.cachedState;
-    this.loadPromise ??= this.opts.db
-      .getBrokerTokens(this.opts.accountId)
-      .then((state) => state ?? {})
+    this.loadPromise ??= this.opts.logins
+      .current(this.opts.accountId)
+      .then(({ state, version }) => {
+        this.version = version;
+        return state;
+      })
       // Passed on, and read again next time. Taking a failed read for "no
       // login" would start a new one and save it over the login that is there.
       .catch((err: unknown) => {
@@ -124,12 +138,11 @@ export class SupabaseOAuthProvider implements OAuthClientProvider {
    * without them it would count as a connected account, and only this process
    * can finish it anyway.
    */
-  private async persistConnected(state: PersistedState): Promise<void> {
-    if (state.tokens) await this.persist();
+  private saveConnected(state: PersistedState): void {
+    if (state.tokens) this.saveSoon(state);
   }
 
-  private async persist(): Promise<void> {
-    if (!this.cachedState) return;
-    await this.opts.db.saveBrokerTokens(this.opts.accountId, this.cachedState);
+  private saveSoon(state: PersistedState): void {
+    this.opts.logins.saveSoon(this.opts.accountId, state, this.version);
   }
 }

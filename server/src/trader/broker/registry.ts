@@ -65,7 +65,6 @@ export function createMcpRegistry(
         broker = {
           session: opened.session,
           broker: guardWrites(watched, mode),
-          quotesOptions: adapter.quotesOptions,
         };
         brokers.set(account.id, broker);
         guardedAs.set(account.id, mode);
@@ -119,7 +118,7 @@ type ConnectedAccounts = Pick<TraderDb, 'listConnectedAccounts'>;
 /**
  * The connected accounts this deployment can act on: who a callout fans out
  * to and who each monitor sweeps. An account whose adapter is not deployed
- * here (an Alpaca row where the Alpaca keys are absent) is left out, so
+ * here is left out, so
  * it costs the others nothing and writes no row per callout; restoreSessions
  * names it once at boot.
  */

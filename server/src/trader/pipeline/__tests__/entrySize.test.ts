@@ -2,7 +2,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { Callout, SubmittedOrder } from '../../../shared/types.js';
-import { createQuoteSource } from '../../broker/quotes.js';
 import { TraderEvents } from '../../events.js';
 import type { RobinhoodMcpClient } from '../../robinhood/mcpClient.js';
 import { BUYING, callerIdOf, createFakeDb, fakeTokens } from '../../__tests__/fakeDb.js';
@@ -72,7 +71,6 @@ async function orderFor(callout: Callout): Promise<SubmittedOrder | null> {
     db,
     events: new TraderEvents(),
     brokers,
-    quotes: createQuoteSource({ db, brokers }),
     executionMode: 'immediate',
   }).process({
     messageId: 'message-1',

@@ -9,7 +9,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TradeSettingsSchema, type OptionContract } from '../../shared/types.js';
 import { brokerStops } from '../brokerStops.js';
-import { createQuoteSource } from '../broker/quotes.js';
 import type { Broker, BrokerOrder, BrokerPosition } from '../broker/types.js';
 import { TraderEvents } from '../events.js';
 import { sweepLadders } from '../ladderMonitor.js';
@@ -392,7 +391,6 @@ describe('own-target ladder over a stop that had already filled', () => {
     const deps = {
       db,
       brokers,
-      quotes: createQuoteSource({ db, brokers }),
       events: new TraderEvents(),
       executionMode: 'immediate' as const,
       now: () => new Date('2026-06-11T15:00:00.000Z'),

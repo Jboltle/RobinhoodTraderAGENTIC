@@ -128,6 +128,8 @@ export interface SubmittedOrder {
   /** Per-unit fill price (premium scale for options). */
   averageFillPrice?: number | null
   filledAt?: string | null
+  /** The Caller stated a price and the account's broker gave none to compare it with. */
+  isUnchecked?: boolean
 }
 
 export type DecisionKind =

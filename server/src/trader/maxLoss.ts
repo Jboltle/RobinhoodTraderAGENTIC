@@ -23,7 +23,6 @@ import { submitOrder } from './pipeline/execute.js';
 import { isRegularUsTradingHours } from './pipeline/riskFilter.js';
 import { BrokerUnavailableError, BrokerWritesDisabledError, OrderUnconfirmedError } from './broker/errors.js';
 import { instrumentKey, instrumentOf } from './broker/instrument.js';
-import { markFor, type QuoteSource } from './broker/quotes.js';
 import { supportedAccounts, type McpRegistry } from './broker/registry.js';
 import type {
   AccountRow,
@@ -115,8 +114,6 @@ export function lossBreached(input: LossInput): boolean {
 export interface MaxLossDeps {
   readonly db: TraderDb;
   readonly brokers: McpRegistry;
-  /** Prices the lots of an account whose own broker prices no option. */
-  readonly quotes: QuoteSource;
   readonly events: TraderEvents;
   readonly enqueue: <T>(accountId: string, run: () => Promise<T>) => Promise<T>;
   readonly now?: () => Date;

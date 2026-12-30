@@ -436,6 +436,8 @@ export interface SubmittedOrder {
   readonly budgetUsd?: number;
   /** A buy from a risky callout: approval holds it to the account's risky limit again. */
   readonly isRisky?: boolean;
+  /** The account's broker gave no price to compare the stated one with. Absent on a trade that was checked. */
+  readonly isUnchecked?: boolean;
   /** Populated for options orders; null for equity. */
   readonly option: OptionContract | null;
   /** Robinhood order id (null until the broker accepts the request). */

@@ -27,7 +27,7 @@ export function summarizePendingApproval(order: SubmittedOrder): string {
   const requote = order.limitFromQuote
     ? ' The callout stated no price, so this limit is the live price plus your slippage, and is set from a new quote when you approve.'
     : '';
-  return `Approval required: ${order.side.toUpperCase()} ${describeOrder(order)}.${requote} No order submitted.`;
+  return `Approval required: ${order.side.toUpperCase()} ${describeOrder(order)}.${requote}${uncheckedNote(order)} No order submitted.`;
 }
 
 /**
@@ -39,8 +39,11 @@ export function summarize(order: SubmittedOrder, authorName: string | null): str
   const verb = order.side === 'buy' ? 'Bought' : 'Sold';
   const orderRef = order.orderId ? `, order ${order.orderId}` : '';
   const from = authorName === null ? '' : ` From @${authorName}.`;
-  return `${verb} ${describeOrder(order)}. Status: ${order.status ?? 'submitted'}${orderRef}.${from}`;
+  return `${verb} ${describeOrder(order)}. Status: ${order.status ?? 'submitted'}${orderRef}.${from}${uncheckedNote(order)}`;
 }
+
+const uncheckedNote = (order: SubmittedOrder): string =>
+  order.isUnchecked ? ' Not checked: your broker gave no price.' : '';
 
 /**
  * What an approved buy sent differently from the trade the user looked at, for

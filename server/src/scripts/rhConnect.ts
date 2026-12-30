@@ -12,6 +12,7 @@
 import { config } from '../shared/config.js';
 import { createLogger } from '../shared/logger.js';
 import { createTraderDb } from '../trader/db.js';
+import { createLoginSaver } from '../trader/robinhood/loginSaver.js';
 import { RobinhoodMcpClient } from '../trader/robinhood/mcpClient.js';
 import { RobinhoodTools, TOOL_NAMES } from '../trader/robinhood/tools.js';
 
@@ -40,7 +41,8 @@ async function main(): Promise<void> {
 
   log.info('connecting to Robinhood MCP', { url: config.robinhoodMcpUrl, accountId: account.id });
 
-  const mcp = new RobinhoodMcpClient({ accountId: account.id, db });
+  const logins = createLoginSaver(db);
+  const mcp = new RobinhoodMcpClient({ accountId: account.id, db, logins });
   await mcp.ensureConnected();
 
   const advertised = mcp.getToolNames();
@@ -85,6 +87,7 @@ async function main(): Promise<void> {
         '— update src/trader/robinhood/tools.ts TOOL_NAMES to the values shown above'
     );
   }
+  await logins.flush();
   log.info('done');
 }
 

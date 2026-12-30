@@ -33,9 +33,7 @@ import {
   BrokerWritesDisabledError,
   SymbolNotFoundError,
 } from '../../broker/errors.js';
-import { createQuoteSource } from '../../broker/quotes.js';
 import { guardWrites } from '../../broker/writeGuard.js';
-import { drainOnce } from '../../poller.js';
 import type { RobinhoodMcpClient } from '../../robinhood/mcpClient.js';
 import { JevCalloutDecider } from '../decide.js';
 import { unitsForPortion, submitOrder } from '../execute.js';
@@ -104,15 +102,6 @@ function makeRegistry(brokerByUser: Map<string, FakeBroker>): McpRegistry {
   }));
 }
 
-/** The registry and the quote source over it, wired as trader/index.ts does. */
-function makeBrokerDeps(
-  db: FakeDb,
-  brokerByUser: Map<string, FakeBroker>
-): Pick<PipelineDeps, 'brokers' | 'quotes'> {
-  const brokers = makeRegistry(brokerByUser);
-  return { brokers, quotes: createQuoteSource({ db, brokers }) };
-}
-
 function makeParser(callout: Callout | Error): CalloutParser {
   return {
     parse:
@@ -150,7 +139,7 @@ function setup(
     parser: makeParser(callout),
     db,
     events,
-    ...makeBrokerDeps(db, brokerByUser),
+    brokers: makeRegistry(brokerByUser),
     executionMode: 'immediate',
   };
   return { db, deps, broker: brokerByUser.get(users[0]!)!, events };
@@ -908,7 +897,6 @@ describe('fan-out — error paths', () => {
     expect(decision.reason).toMatch(/no such contract/);
     expect(placedOrders(broker, 'option')).toHaveLength(0);
     expect(markReads(broker, 'option')).toHaveLength(0);
-    expect(broker.getAccount).not.toHaveBeenCalled();
   });
 
   it('rejects a contract not on the chain even in approval mode, rather than asking for an approval that can only fail', async () => {
@@ -926,55 +914,6 @@ describe('fan-out — error paths', () => {
     expect(decision).toMatchObject({ kind: 'risk_rejected', code: 'price_mismatch' });
     expect(decision!.reason).toMatch(/no such contract/);
     expect(placedOrders(broker, 'option')).toHaveLength(0);
-  });
-
-  // The entry check borrows whichever connected session is ready, so one
-  // user's expired login does not leave everyone else's entry unchecked.
-  it('checks the entry through the next ready session when the first needs consent', async () => {
-    // A ticker no other test checks: entry verdicts are kept per message and contract.
-    const callout: Callout = { ...BTO_QQQ_PUT.expectedCallout, ticker: 'MNVDA' };
-    const db = createFakeDb();
-    const brokerByUser = new Map<string, FakeBroker>([
-      [USER, makeBroker()],
-      [
-        OTHER_USER,
-        makeBroker({
-          overrides: {
-            confirmInstrument: vi
-              .fn()
-              .mockRejectedValue(new SymbolNotFoundError('no option instrument matched MNVDA')),
-          },
-        }),
-      ],
-    ]);
-    for (const userId of [USER, OTHER_USER]) {
-      db.seedBrokerTokens(userId, fakeTokens(`token-${userId}`));
-      db.seedSettings(userId, { ...TRADING_SETTINGS });
-    }
-    const needsConsent = {
-      isConnected: vi.fn().mockReturnValue(false),
-      ensureReady: vi.fn().mockRejectedValue(new BrokerUnavailableError('authorization required')),
-    } as unknown as RobinhoodMcpClient;
-    const brokers = makeFakeRegistry((userId) => ({
-      session: userId === USER ? needsConsent : makeMcp(),
-      broker: brokerByUser.get(userId)!,
-    }));
-
-    await createMessageProcessor({
-      parser: makeParser(callout),
-      db,
-      events: new TraderEvents(),
-      brokers,
-      quotes: createQuoteSource({ db, brokers }),
-      executionMode: 'immediate',
-    }).process(envelopeFromFixture(BTO_QQQ_PUT));
-
-    expect(brokerByUser.get(USER)!.confirmInstrument).not.toHaveBeenCalled();
-    const [decision] = await db.listDecisions(OTHER_USER, 10);
-    expect(decision!.kind).toBe('risk_rejected');
-    expect(decision!.code).toBe('price_mismatch');
-    expect(decision!.reason).toMatch(/no such contract/);
-    expect(placedOrders(brokerByUser.get(OTHER_USER)!, 'option')).toHaveLength(0);
   });
 
   it('records broker_unavailable, not ticker_invalid, when the Robinhood session is down', async () => {
@@ -1053,319 +992,6 @@ describe('fan-out — error paths', () => {
   });
 });
 
-describe('fan-out — which session checks the entry', () => {
-  interface CheckSession {
-    readonly session: RobinhoodMcpClient;
-    readonly broker: FakeBroker;
-  }
-
-  const readySession = (broker: FakeBroker): CheckSession => ({ session: makeMcp(), broker });
-
-  // Each test checks its own ticker: entry verdicts are kept per message and contract.
-  const entryOn = (ticker: string): Callout => ({ ...BTO_QQQ_PUT.expectedCallout, ticker });
-
-  /** Connected accounts in the order given, each on its own session and broker. */
-  function setupSessions(callout: Callout, sessions: Record<string, CheckSession>) {
-    const db = createFakeDb();
-    for (const userId of Object.keys(sessions)) {
-      db.seedBrokerTokens(userId, fakeTokens(`token-${userId}`));
-      db.seedSettings(userId, { ...TRADING_SETTINGS });
-    }
-    const brokers = makeFakeRegistry((userId) => sessions[userId]!);
-    const quotes = createQuoteSource({ db, brokers });
-    const pick = vi.spyOn(quotes, 'broker');
-    const deps: PipelineDeps = {
-      parser: makeParser(callout),
-      db,
-      events: new TraderEvents(),
-      brokers,
-      quotes,
-      executionMode: 'immediate',
-    };
-    return { db, deps, pick };
-  }
-
-  /** Every call a fake broker received, in the order it was made. */
-  const callsInOrder = (broker: FakeBroker): unknown[][] =>
-    Object.entries(broker)
-      .flatMap(([method, mock]) =>
-        mock.mock.calls.map((args, index) => ({
-          call: [method, ...args],
-          order: mock.mock.invocationCallOrder[index]!,
-        }))
-      )
-      .sort((a, b) => a.order - b.order)
-      .map(({ call }) => call);
-
-  it('a healthy first session is picked once and asked spot, contract, mark; no other session is touched', async () => {
-    const contract = {
-      kind: 'option',
-      symbol: 'MAAPL',
-      optionType: 'put',
-      strike: 710,
-      expiration: '2026-06-08',
-    };
-    const first = readySession(makeBroker({ equityMark: 710 }));
-    const second = readySession(makeBroker());
-    const { db, deps, pick } = setupSessions(entryOn('MAAPL'), {
-      [USER]: first,
-      [OTHER_USER]: second,
-    });
-    // The first account follows nobody, so every call on its broker is the check's.
-    db.seedSettings(USER, { ...TRADING_SETTINGS, followedCallerIds: [] });
-
-    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
-
-    expect(pick).toHaveBeenCalledOnce();
-    expect(first.session.ensureReady).toHaveBeenCalledOnce();
-    expect(second.session.ensureReady).not.toHaveBeenCalled();
-    expect(callsInOrder(first.broker)).toEqual([
-      ['getMark', { kind: 'equity', symbol: 'MAAPL' }],
-      ['confirmInstrument', contract],
-      ['getMark', contract],
-    ]);
-    const [decision] = await db.listDecisions(OTHER_USER, 10);
-    expect(decision!.kind).toBe('submitted');
-    expect(placedOrders(second.broker, 'option')).toHaveLength(1);
-  });
-
-  // The default spot (150) is far from the 710 strike: a check that ran would
-  // hold these entries for approval, so a submitted one went unchecked.
-  it('skips the check, and still fans the message out, when a session fails with something other than BrokerUnavailableError', async () => {
-    const broken: CheckSession = {
-      session: {
-        isConnected: vi.fn().mockReturnValue(false),
-        ensureReady: vi.fn().mockRejectedValue(new Error('adapter session exploded')),
-      } as unknown as RobinhoodMcpClient,
-      broker: makeBroker(),
-    };
-    const { db, deps } = setupSessions(entryOn('MMSFT'), { [USER]: broken });
-
-    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
-
-    expect(markReads(broken.broker, 'equity')).toHaveLength(0);
-    const [decision] = await db.listDecisions(USER, 10);
-    expect(decision!.kind).toBe('submitted');
-    expect(placedOrders(broken.broker, 'option')).toHaveLength(1);
-  });
-
-  /** Ready when picked, then every quote fails: its login was revoked under it. */
-  const sessionDyingMidCheck = (): CheckSession =>
-    readySession(
-      makeBroker({
-        equityMark: () => {
-          throw new BrokerUnavailableError('Robinhood authorization required');
-        },
-      })
-    );
-
-  it('holds a mismatching entry for approval when the first session dies mid-check and the second is healthy', async () => {
-    const dying = sessionDyingMidCheck();
-    const healthy = readySession(makeBroker());
-    const { db, deps, pick } = setupSessions(entryOn('MAMZN'), {
-      [USER]: dying,
-      [OTHER_USER]: healthy,
-    });
-
-    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
-
-    for (const userId of [USER, OTHER_USER]) {
-      const [decision] = await db.listDecisions(userId, 10);
-      expect(decision!.kind).toBe('pending_approval');
-      expect(decision!.reason).toMatch(/caller 710 strike, MAMZN at 150\.00/);
-    }
-    expect(placedOrders(dying.broker, 'option')).toHaveLength(0);
-    expect(placedOrders(healthy.broker, 'option')).toHaveLength(0);
-    // Picked twice, and the session that failed was not handed back or asked again.
-    expect(pick).toHaveBeenCalledTimes(2);
-    expect(dying.session.ensureReady).toHaveBeenCalledOnce();
-    expect(markReads(dying.broker, 'equity')).toHaveLength(1);
-    expect(markReads(healthy.broker, 'equity')).toHaveLength(1);
-  });
-
-  it('retries on one other session only: a second death leaves the entry unchecked', async () => {
-    const third = readySession(makeBroker());
-    const { db, deps, pick } = setupSessions(entryOn('MGOOG'), {
-      [USER]: sessionDyingMidCheck(),
-      [OTHER_USER]: sessionDyingMidCheck(),
-      'user-3': third,
-    });
-
-    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
-
-    expect(pick).toHaveBeenCalledTimes(2);
-    expect(third.session.ensureReady).not.toHaveBeenCalled();
-    expect(markReads(third.broker, 'equity')).toHaveLength(0);
-    const [decision] = await db.listDecisions('user-3', 10);
-    expect(decision!.kind).toBe('submitted');
-  });
-
-  // A dead session is the only failure worth a second pick. Whatever else a
-  // read fails with is answered on that one session, as before the retry
-  // existed: the first account's broker sees these calls and no other does.
-  it.each([
-    {
-      failure: 'the spot read fails in transit',
-      ticker: 'MMETA',
-      failing: {
-        equityMark: () => {
-          throw new Error('fetch failed');
-        },
-      },
-      asked: ['getMark', 'confirmInstrument', 'getMark'],
-      outcome: { kind: 'submitted' },
-    },
-    {
-      failure: 'the contract lookup fails in transit',
-      ticker: 'MNFLX',
-      failing: {
-        overrides: { confirmInstrument: vi.fn().mockRejectedValue(new Error('MCP transport closed')) },
-      },
-      asked: ['getMark', 'confirmInstrument'],
-      outcome: { kind: 'submitted' },
-    },
-    {
-      failure: 'the contract is not on the chain',
-      ticker: 'MORCL',
-      failing: {
-        overrides: {
-          confirmInstrument: vi
-            .fn()
-            .mockRejectedValue(new SymbolNotFoundError('no option instrument matched MORCL')),
-        },
-      },
-      asked: ['getMark', 'confirmInstrument'],
-      outcome: { kind: 'risk_rejected', code: 'price_mismatch' },
-    },
-    {
-      // The strike was already read against spot (150), and that verdict stands.
-      failure: 'the mark read fails in transit',
-      ticker: 'MADBE',
-      failing: {
-        optionMark: () => {
-          throw new Error('fetch failed');
-        },
-      },
-      asked: ['getMark', 'confirmInstrument', 'getMark'],
-      outcome: { kind: 'pending_approval' },
-    },
-  ] satisfies ReadonlyArray<{
-    failure: string;
-    ticker: string;
-    failing: FakeBrokerOptions;
-    asked: string[];
-    outcome: Partial<Decision>;
-  }>)('does not pick another session when $failure', async ({ ticker, failing, asked, outcome }) => {
-    const first = readySession(makeBroker(failing));
-    const second = readySession(makeBroker());
-    const { db, deps, pick } = setupSessions(entryOn(ticker), {
-      [USER]: first,
-      [OTHER_USER]: second,
-    });
-    // The first account follows nobody, so every call on its broker is the check's.
-    db.seedSettings(USER, { ...TRADING_SETTINGS, followedCallerIds: [] });
-
-    await createMessageProcessor(deps).process(envelopeFromFixture(BTO_QQQ_PUT));
-
-    expect(pick).toHaveBeenCalledOnce();
-    expect(second.session.ensureReady).not.toHaveBeenCalled();
-    expect(markReads(second.broker, 'equity')).toHaveLength(0);
-    expect(callsInOrder(first.broker).map(([method]) => method)).toEqual(asked);
-    const [decision] = await db.listDecisions(OTHER_USER, 10);
-    expect(decision).toMatchObject(outcome);
-  });
-
-  describe('when the quote source cannot list the accounts', () => {
-    const LISTING_FAILED = 'Connection terminated unexpectedly';
-    const envelope = envelopeFromFixture(BTO_QQQ_PUT);
-
-    /**
-     * The message as a row the poller drains, checked through a quote source
-     * whose account listing fails on its `failingCall`th call and never again.
-     */
-    function setupDrain(callout: Callout, sessions: Record<string, CheckSession>, failingCall: number) {
-      const { db, deps } = setupSessions(callout, sessions);
-      let listings = 0;
-      const quotes = createQuoteSource({
-        db: {
-          listConnectedAccounts: async () => {
-            listings += 1;
-            if (listings === failingCall) throw new Error(LISTING_FAILED);
-            return db.listConnectedAccounts();
-          },
-        },
-        brokers: deps.brokers,
-      });
-      const processor = createMessageProcessor({ ...deps, quotes });
-      db.seedMessage({
-        messageId: envelope.messageId,
-        sentAt: envelope.timestamp,
-        channelId: envelope.channelId,
-        authorId: envelope.authorId,
-        authorName: envelope.authorName,
-        content: envelope.content,
-      });
-      const drain = (): Promise<number> =>
-        drainOnce({ db, processor, recapChannelIds: [], now: () => new Date(envelope.timestamp) });
-      return { db, drain };
-    }
-
-    /** The failed attempt left the row as it found it, so the retry cannot double anything. */
-    async function expectNothingWritten(db: FakeDb, sessions: Record<string, CheckSession>): Promise<void> {
-      expect(db.getMessage(envelope.messageId)).toMatchObject({
-        disposition: null,
-        parse: null,
-        processedAt: null,
-      });
-      expect(db.getTracked(envelope.messageId)).toBeNull();
-      for (const [userId, { broker }] of Object.entries(sessions)) {
-        expect(await db.listDecisions(userId, 10)).toEqual([]);
-        expect(placedOrders(broker, 'option')).toHaveLength(0);
-      }
-    }
-
-    /** The next drain checked the same message and held it: one row per account, no order. */
-    async function expectHeldOnRetry(
-      db: FakeDb,
-      sessions: Record<string, CheckSession>,
-      mismatch: RegExp
-    ): Promise<void> {
-      expect(db.getMessage(envelope.messageId)?.processedAt).not.toBeNull();
-      for (const [userId, { broker }] of Object.entries(sessions)) {
-        const decisions = await db.listDecisions(userId, 10);
-        expect(decisions).toHaveLength(1);
-        expect(decisions[0]!.kind).toBe('pending_approval');
-        expect(decisions[0]!.reason).toMatch(mismatch);
-        expect(placedOrders(broker, 'option')).toHaveLength(0);
-      }
-    }
-
-    it('fails the message when the first pick cannot list them, and holds the mismatching entry on the next drain', async () => {
-      const sessions = { [USER]: readySession(makeBroker()) };
-      const { db, drain } = setupDrain(entryOn('MCRM'), sessions, 1);
-
-      await expect(drain()).rejects.toThrow(LISTING_FAILED);
-      await expectNothingWritten(db, sessions);
-
-      expect(await drain()).toBe(1);
-      await expectHeldOnRetry(db, sessions, /caller 710 strike, MCRM at 150\.00/);
-      expect(await drain()).toBe(0);
-    });
-
-    it('fails the message when the retry pick cannot list them, and holds the mismatching entry on the next drain', async () => {
-      const sessions = { [USER]: sessionDyingMidCheck(), [OTHER_USER]: readySession(makeBroker()) };
-      const { db, drain } = setupDrain(entryOn('MINTC'), sessions, 2);
-
-      await expect(drain()).rejects.toThrow(LISTING_FAILED);
-      await expectNothingWritten(db, sessions);
-
-      expect(await drain()).toBe(1);
-      await expectHeldOnRetry(db, sessions, /caller 710 strike, MINTC at 150\.00/);
-      expect(await drain()).toBe(0);
-    });
-  });
-});
-
 describe('fan-out — several users', () => {
   beforeEach(() => vi.clearAllMocks());
 
@@ -1411,7 +1037,7 @@ describe('fan-out — several users', () => {
       parser: makeParser(BTO_QQQ_PUT.expectedCallout),
       db,
       events: new TraderEvents(),
-      ...makeBrokerDeps(db, brokerByUser),
+      brokers: makeRegistry(brokerByUser),
       executionMode: 'immediate',
     }).process(envelopeFromFixture(BTO_QQQ_PUT));
 
