@@ -5,13 +5,13 @@
 import type { BrokerAdapter } from './broker/types.js';
 import { createRobinhoodAdapter } from './robinhood/adapter.js';
 import type { BrokerTokenStore } from './robinhood/types.js';
-import { createAlpacaAdapter } from './alpaca/adapter.js';
+import { createAlpacaAdapter, type AlpacaCredentialStore } from './alpaca/adapter.js';
 import type { AlpacaHttpClient } from './alpaca/client.js';
 
-/**
- * Robinhood always. Alpaca only with a client (trader/alpaca/client.ts): without
- * it an Alpaca account is left out of trading on this deployment.
- */
-export function deployedAdapters(db: BrokerTokenStore, alpacaClient: AlpacaHttpClient | null): BrokerAdapter[] {
-  return [createRobinhoodAdapter(db), ...(alpacaClient === null ? [] : [createAlpacaAdapter(alpacaClient)])];
+/** Robinhood always; Alpaca always (deployment keys and/or per-account keys). */
+export function deployedAdapters(db: BrokerTokenStore & AlpacaCredentialStore, alpacaClient: AlpacaHttpClient | null): BrokerAdapter[] {
+  return [
+    createRobinhoodAdapter(db),
+    createAlpacaAdapter({ deploymentClient: alpacaClient, credentialsFor: (accountId) => db.getAlpacaCredentials(accountId) }),
+  ];
 }

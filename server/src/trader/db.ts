@@ -78,6 +78,7 @@ import {
 import { realizedOptionPnl } from './dailyLoss.js';
 import { applyStartupSchema } from './db/startupSchema.js';
 import { openOptionLots, type LotRow, type OpenOptionLot } from './lots.js';
+import { parseAlpacaCredentials, serializeAlpacaCredentials } from './alpaca/credentials.js';
 import { decryptTokens, encryptTokens } from './robinhood/tokenCrypto.js';
 import type { RecapParse, RecapParseStatus } from './recaps/parser.js';
 import type { PersistedState } from './robinhood/types.js';
@@ -328,6 +329,11 @@ export interface TraderDb {
   saveBrokerTokens(accountId: string, state: PersistedState): Promise<void>;
   /** Disconnect: the stored credentials go, the account, its settings and its trades stay. */
   deleteBrokerTokens(accountId: string): Promise<void>;
+  getAlpacaCredentials(accountId: string): Promise<import('./alpaca/credentials.js').AlpacaStoredCredentials | null>;
+  saveAlpacaCredentials(
+    accountId: string,
+    creds: import('./alpaca/credentials.js').AlpacaStoredCredentials
+  ): Promise<void>;
 
   // ---- Shared data: not account-scoped ---------------------------------------
 
@@ -798,6 +804,34 @@ class DrizzleTraderDb implements TraderDb {
       .update(accounts)
       .set({ credentials: null, disconnectedAt: new Date() })
       .where(eq(accounts.id, accountId));
+  }
+
+  async getAlpacaCredentials(accountId: string): Promise<import('./alpaca/credentials.js').AlpacaStoredCredentials | null> {
+    const [row] = await this.db
+      .select({ credentials: accounts.credentials, adapter: accounts.adapter })
+      .from(accounts)
+      .where(eq(accounts.id, accountId))
+      .limit(1);
+    if (!row?.credentials || row.adapter !== ALPACA_ADAPTER) return null;
+    const blob = Buffer.from(row.credentials, 'base64');
+    try {
+      return parseAlpacaCredentials(decryptTokens(blob, config.rhTokensVaultKey));
+    } catch {
+      return null;
+    }
+  }
+
+  async saveAlpacaCredentials(
+    accountId: string,
+    creds: import('./alpaca/credentials.js').AlpacaStoredCredentials
+  ): Promise<void> {
+    const blob = encryptTokens(serializeAlpacaCredentials(creds), config.rhTokensVaultKey);
+    const saved = await this.db
+      .update(accounts)
+      .set({ credentials: blob.toString('base64'), disconnectedAt: null, needsReconnect: false })
+      .where(eq(accounts.id, accountId))
+      .returning({ id: accounts.id });
+    if (saved.length === 0) throw new Error(`no account ${accountId} to store Alpaca credentials on`);
   }
 
   async markNeedsReconnect(accountId: string): Promise<void> {

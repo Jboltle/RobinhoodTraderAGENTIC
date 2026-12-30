@@ -644,6 +644,13 @@ export const submitBrokerRedirect = (redirectUrl: string): Promise<void> =>
 export const fetchAlpacaPaper = (accountId: string): Promise<AlpacaAccountSummary> =>
   postJson<{ account: AlpacaAccountSummary }>('/api/alpaca/paper', {}, accountId).then((r) => r.account)
 
+/** Connect Alpaca paper with this user's own API keys (encrypted on the account row). */
+export const connectAlpacaPaperKeys = (
+  accountId: string,
+  keys: { apiKey: string; apiSecret: string }
+): Promise<AlpacaAccountSummary> =>
+  postJson<{ account: AlpacaAccountSummary }>('/api/alpaca/connect', keys, accountId).then((r) => r.account)
+
 /** What POST /api/auth/login issues, and what lib/auth.tsx keeps. */
 export interface Session {
   token: string

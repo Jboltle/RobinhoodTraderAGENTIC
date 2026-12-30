@@ -177,6 +177,7 @@ export function createFakeDb(): FakeDb {
   const settings = new Map<string, ResolvedTradeSettings>();
   const trades: Array<{ accountId: string; decision: Decision; approvedAt?: string }> = [];
   const brokerTokens = new Map<string, PersistedState>();
+  const alpacaCredentials = new Map<string, import('../alpaca/credentials.js').AlpacaStoredCredentials>();
   /** Accounts with disconnected_at set: disconnected here, or found gone by a sync. */
   const disconnected = new Set<string>();
   const messages = new Map<string, FakeMessageRow>();
@@ -449,8 +450,17 @@ export function createFakeDb(): FakeDb {
     },
     async deleteBrokerTokens(accountId) {
       brokerTokens.delete(accountId);
+      alpacaCredentials.delete(accountId);
       disconnected.add(accountId);
       record('deleteBrokerTokens', accountId, undefined);
+    },
+    async getAlpacaCredentials(accountId) {
+      return record('getAlpacaCredentials', accountId, alpacaCredentials.get(accountId) ?? null);
+    },
+    async saveAlpacaCredentials(accountId, creds) {
+      alpacaCredentials.set(accountId, creds);
+      disconnected.delete(accountId);
+      record('saveAlpacaCredentials', accountId, undefined);
     },
 
     // ---- Shared --------------------------------------------------------------

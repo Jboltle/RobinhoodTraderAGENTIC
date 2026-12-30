@@ -3,7 +3,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, ExternalLink, X } from 'lucide-react'
 
 import { ACCOUNTS_QUERY_KEY, listAccounts, useAccounts } from '../lib/accounts'
-import { connectBroker, fetchAlpacaPaper, fetchBrokerStatus, submitBrokerRedirect } from '../lib/api'
+import {
+  connectAlpacaPaperKeys,
+  connectBroker,
+  fetchAlpacaPaper,
+  fetchBrokerStatus,
+  submitBrokerRedirect,
+} from '../lib/api'
 import type { BrokerStatus } from '../lib/api'
 
 const STATUS_POLL_MS = 5000
@@ -41,8 +47,8 @@ export function ConnectDialog({
 
   const [chosen, setChosen] = useState<Step | null>(null)
 
-  const firstStep: Step =
-    accounts.isPending ? 'loading' : accounts.data?.canConnectAlpacaPaper ? 'choose' : 'robinhood'
+  const sharedDeploymentAlpaca = accounts.data?.canConnectAlpacaPaper === true
+  const firstStep: Step = accounts.isPending ? 'loading' : force ? 'robinhood' : 'choose'
   const step = open ? (chosen ?? firstStep) : null
   const robinhoodOpen = step === 'robinhood'
   const alpacaOpen = step === 'alpaca'
@@ -93,14 +99,30 @@ export function ConnectDialog({
     },
   })
 
+  const [alpacaApiKey, setAlpacaApiKey] = useState('')
+  const [alpacaApiSecret, setAlpacaApiSecret] = useState('')
+
+  const connectAlpacaKeys = useMutation({
+    mutationFn: ({ accountId, apiKey, apiSecret }: { accountId: string; apiKey: string; apiSecret: string }) =>
+      connectAlpacaPaperKeys(accountId, { apiKey, apiSecret }),
+    onSuccess: () => {
+      setAlpacaApiKey('')
+      setAlpacaApiSecret('')
+      void queryClient.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEY })
+      onCloseRef.current()
+    },
+  })
+
   useEffect(() => {
-    if (!alpacaOpen || viewedAccountId === undefined) return
+    if (!alpacaOpen || viewedAccountId === undefined || !sharedDeploymentAlpaca) return
     addAlpaca.mutate(viewedAccountId)
-  }, [alpacaOpen, viewedAccountId])
+  }, [alpacaOpen, viewedAccountId, sharedDeploymentAlpaca])
 
   useEffect(() => {
     if (open) return
     setChosen(null)
+    setAlpacaApiKey('')
+    setAlpacaApiSecret('')
   }, [open])
 
   useEffect(() => {
@@ -198,7 +220,9 @@ export function ConnectDialog({
           >
             <span className="text-sm font-medium text-white">Alpaca paper</span>
             <span className="text-xs text-ink-400">
-              Add the deployment&apos;s Alpaca paper account. {NEW_ACCOUNT_NOTE}
+              {sharedDeploymentAlpaca
+                ? `Add the deployment's Alpaca paper account. ${NEW_ACCOUNT_NOTE}`
+                : 'Connect your Alpaca paper API keys.'}
             </span>
           </button>
         </div>
@@ -211,20 +235,88 @@ export function ConnectDialog({
               {NO_ACCOUNT_LIST_NOTICE}
             </p>
           )}
-          {addAlpaca.isPending && (
-            <p role="status" className="text-xs text-ink-400">
-              Adding Alpaca paper…
-            </p>
-          )}
-          {addAlpaca.isError && (
-            <p role="alert" className="text-xs text-loss">
-              {(addAlpaca.error as Error).message}
-            </p>
-          )}
-          {addAlpaca.isSuccess && (
-            <p role="status" className="text-sm text-ink-400">
-              Alpaca paper is in the account menu. {NEW_ACCOUNT_NOTE}
-            </p>
+          {sharedDeploymentAlpaca ? (
+            <>
+              {addAlpaca.isPending && (
+                <p role="status" className="text-xs text-ink-400">
+                  Adding Alpaca paper…
+                </p>
+              )}
+              {addAlpaca.isError && (
+                <p role="alert" className="text-xs text-loss">
+                  {(addAlpaca.error as Error).message}
+                </p>
+              )}
+              {addAlpaca.isSuccess && (
+                <p role="status" className="text-sm text-ink-400">
+                  Alpaca paper is in the account menu. {NEW_ACCOUNT_NOTE}
+                </p>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="text-xs text-ink-400">
+                Use paper keys from the{' '}
+                <a
+                  href="https://app.alpaca.markets/paper/dashboard/overview"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-brand underline"
+                >
+                  Alpaca paper dashboard
+                </a>
+                . Keys are encrypted and stored on your account only.
+              </p>
+              <form
+                className="flex flex-col gap-3"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  if (viewedAccountId === undefined) return
+                  const apiKey = alpacaApiKey.trim()
+                  const apiSecret = alpacaApiSecret.trim()
+                  if (!apiKey || !apiSecret) return
+                  connectAlpacaKeys.mutate({ accountId: viewedAccountId, apiKey, apiSecret })
+                }}
+              >
+                <label className="flex flex-col gap-1 text-xs text-ink-400">
+                  API Key ID
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={alpacaApiKey}
+                    onChange={(e) => setAlpacaApiKey(e.target.value)}
+                    className="rounded-lg border border-ink-600 bg-ink-900 px-3 py-2 text-sm text-white placeholder:text-ink-500 focus:border-brand focus:outline-none"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-xs text-ink-400">
+                  Secret key
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={alpacaApiSecret}
+                    onChange={(e) => setAlpacaApiSecret(e.target.value)}
+                    className="rounded-lg border border-ink-600 bg-ink-900 px-3 py-2 text-sm text-white placeholder:text-ink-500 focus:border-brand focus:outline-none"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  disabled={
+                    connectAlpacaKeys.isPending ||
+                    viewedAccountId === undefined ||
+                    !alpacaApiKey.trim() ||
+                    !alpacaApiSecret.trim()
+                  }
+                  className="w-fit rounded-lg bg-brand px-4 py-2 text-sm font-medium text-ink-900 transition-opacity disabled:opacity-50"
+                >
+                  {connectAlpacaKeys.isPending ? 'Connecting…' : 'Connect Alpaca paper'}
+                </button>
+              </form>
+              {connectAlpacaKeys.isError && (
+                <p role="alert" className="text-xs text-loss">
+                  {(connectAlpacaKeys.error as Error).message}
+                </p>
+              )}
+            </>
           )}
         </div>
       )}

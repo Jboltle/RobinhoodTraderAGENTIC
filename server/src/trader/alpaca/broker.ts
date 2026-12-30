@@ -92,7 +92,16 @@ interface AlpacaOrder {
 }
 
 export class AlpacaBroker implements Broker {
-  constructor(private readonly client: AlpacaHttpClient) {}
+  private clientCache: AlpacaHttpClient | undefined;
+
+  constructor(private readonly clientFor: () => Promise<AlpacaHttpClient>) {}
+
+  private async client(): Promise<AlpacaHttpClient> {
+    if (this.clientCache === undefined) {
+      this.clientCache = await this.clientFor();
+    }
+    return this.clientCache;
+  }
 
   /**
    * What the account can spend without borrowing: the lowest of cash, options
@@ -102,7 +111,7 @@ export class AlpacaBroker implements Broker {
    */
   async getAccount(): Promise<BrokerAccount> {
     try {
-      const account = await this.client.getAccount();
+      const account = await (await this.client()).getAccount();
       const limits = [account.cash, account.options_buying_power, account.buying_power]
         .map((amount) => finiteNumber(amount))
         .filter((amount): amount is number => amount !== null);
@@ -144,7 +153,7 @@ export class AlpacaBroker implements Broker {
     const symbol = compactOcc(contract);
     try {
       const params = new URLSearchParams({ symbols: symbol, feed: 'indicative' });
-      const body = await this.client.dataGet<{ snapshots?: Record<string, AlpacaOptionSnapshot> }>(
+      const body = await (await this.client()).dataGet<{ snapshots?: Record<string, AlpacaOptionSnapshot> }>(
         '/v1beta1/options/snapshots',
         params
       );
@@ -157,7 +166,7 @@ export class AlpacaBroker implements Broker {
   private async latestStockQuotes(symbols: readonly string[]): Promise<Record<string, AlpacaQuote | undefined>> {
     try {
       const params = new URLSearchParams({ symbols: symbols.join(',') });
-      const body = await this.client.dataGet<{ quotes?: Record<string, AlpacaQuote> }>(
+      const body = await (await this.client()).dataGet<{ quotes?: Record<string, AlpacaQuote> }>(
         '/v2/stocks/quotes/latest',
         params
       );
@@ -193,7 +202,7 @@ export class AlpacaBroker implements Broker {
 
   async getPositions(kind?: Instrument['kind']): Promise<readonly BrokerPosition[]> {
     try {
-      const rows = await this.client.tradingGet<AlpacaPosition[]>('/v2/positions');
+      const rows = await (await this.client()).tradingGet<AlpacaPosition[]>('/v2/positions');
       const positions = rows.flatMap((row) => brokerPosition(row) ?? []);
       return (['equity', 'option'] as const)
         .filter((wanted) => kind === undefined || kind === wanted)
@@ -206,12 +215,12 @@ export class AlpacaBroker implements Broker {
   async getOrders(orderId?: string): Promise<readonly BrokerOrder[] | null> {
     try {
       if (orderId !== undefined) {
-        const row = await this.client.tradingGet<AlpacaOrder>(`/v2/orders/${encodeURIComponent(orderId)}`);
+        const row = await (await this.client()).tradingGet<AlpacaOrder>(`/v2/orders/${encodeURIComponent(orderId)}`);
         const order = brokerOrder(row);
         return order === null ? [] : [order];
       }
       const params = new URLSearchParams({ status: 'all', limit: '500', direction: 'desc' });
-      const rows = await this.client.tradingGet<AlpacaOrder[]>('/v2/orders', params);
+      const rows = await (await this.client()).tradingGet<AlpacaOrder[]>('/v2/orders', params);
       return rows.flatMap((row) => brokerOrder(row) ?? []);
     } catch (err) {
       throw brokerFailure('the orders read', err);
@@ -227,7 +236,7 @@ export class AlpacaBroker implements Broker {
 
   async cancelOrder(orderId: string): Promise<void> {
     try {
-      await this.client.tradingDelete(`/v2/orders/${encodeURIComponent(orderId)}`);
+      await (await this.client()).tradingDelete(`/v2/orders/${encodeURIComponent(orderId)}`);
     } catch (err) {
       throw brokerFailure('the order cancel', err);
     }
@@ -244,7 +253,7 @@ export class AlpacaBroker implements Broker {
     if (order.type === 'limit') body.limit_price = String(order.limitPrice);
     if (order.type === 'stop') body.stop_price = String(order.stopPrice);
     try {
-      const placed = await this.client.tradingPost<AlpacaOrder>('/v2/orders', body);
+      const placed = await (await this.client()).tradingPost<AlpacaOrder>('/v2/orders', body);
       return placedOrder('equity order', placed.id, placed.status);
     } catch (err) {
       throw brokerFailure('the equity order', err);
@@ -264,7 +273,7 @@ export class AlpacaBroker implements Broker {
       body.limit_price = String(roundPremiumToTick(order.limitPrice ?? 0, order.side, null));
     }
     try {
-      const placed = await this.client.tradingPost<AlpacaOrder>('/v2/orders', body);
+      const placed = await (await this.client()).tradingPost<AlpacaOrder>('/v2/orders', body);
       return placedOrder('option order', placed.id, placed.status);
     } catch (err) {
       throw brokerFailure('the option order', err);

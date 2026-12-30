@@ -448,7 +448,7 @@ function alpaca({ snapshot, stockQuote }: { snapshot?: unknown; stockQuote?: unk
         ? { snapshots: { [search.get('symbols')!]: snapshot } }
         : { quotes: { XYZ: stockQuote } },
   } as unknown as AlpacaHttpClient;
-  return { broker: new AlpacaBroker(client), sent };
+  return { broker: new AlpacaBroker(async () => client), sent };
 }
 
 const buyOption = ({ broker }: AdapterUnderTest) => runOn(broker, parsesTo(FULL_SIZE_ENTRY), 'full size XYZ 100c');
