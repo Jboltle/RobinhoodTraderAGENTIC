@@ -27,12 +27,19 @@ const decision = (kind: Decision['kind'], order: Partial<SubmittedOrder> = {}, c
 
 const waiting = decision('pending_approval', { status: null })
 const unknown = decision('execution_failed', {}, 'order_unknown')
+const sending = decision('sending', { orderId: null, status: null })
+const unanswered = decision('sending', { orderId: null, status: null }, 'order_unknown')
 const working = decision('submitted')
 const partlyFilled = decision('submitted', { status: 'partially_filled', filledQuantity: 1 })
 const moreFilled = decision('submitted', { status: 'partially_filled', filledQuantity: 3 })
 const filled = decision('submitted', { status: 'filled', filledQuantity: 4 })
 
 test.each([
+  ['waiting, then sent', waiting, sending],
+  ['sent, then unknown', sending, unanswered],
+  ['sent, then working', sending, working],
+  ['unanswered, then found', unanswered, working],
+  ['sent, then refused', sending, decision('execution_failed', { status: 'failed' })],
   ['waiting, then unknown', waiting, unknown],
   ['unknown, then working', unknown, working],
   ['working, then partly filled', working, partlyFilled],

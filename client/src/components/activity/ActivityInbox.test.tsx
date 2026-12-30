@@ -346,10 +346,10 @@ test('with live updates down, the page says waiting trades may be missing', asyn
   expect((await screen.findByRole('alert')).textContent).toMatch(/waiting for your approval may be missing/)
 })
 
-test('an approved trade whose order state is unknown says so and needs attention', async () => {
+test.each(['sending', 'execution_failed'] as const)('a trade saved as %s whose order state is unknown says so and needs attention', async (kind) => {
   const unknown: Decision = {
     ...PENDING,
-    kind: 'execution_failed',
+    kind,
     code: 'order_unknown',
     reason: 'The order may have been placed: check your broker account.',
   }
@@ -366,6 +366,17 @@ test('an approved trade whose order state is unknown says so and needs attention
   const drawer = openDetails(/^Details of NVDA/)
   expect(drawer.textContent).not.toContain('0 of 4')
   expect(within(drawer).queryByRole('button', { name: 'Approve' })).toBeNull()
+})
+
+test('a trade whose order was just sent counts as a trade and asks nothing of the user', async () => {
+  const sent: Decision = { ...PENDING, kind: 'sending', reason: 'Sent to your broker. Waiting for its answer.' }
+  const queryClient = renderInbox('all')
+  await screen.findByText(PENDING.reason)
+  deliverDecisions(queryClient, [sent])
+
+  await screen.findByText(sent.reason)
+  expect(screen.getByRole('button', { name: /^Needs attention/ }).textContent).not.toContain('1')
+  expect(screen.getAllByText('sent').length).toBeGreaterThan(0)
 })
 
 test('the drawer says when a waiting trade was called, also without its message', async () => {

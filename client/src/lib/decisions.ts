@@ -2,7 +2,7 @@ import type { Decision } from './api'
 
 type MaybeDecision = Decision | null | undefined
 
-/** Approved, but the broker never confirmed it: the order may have been placed. */
+/** Sent, but the broker never confirmed it: the order may have been placed. */
 export const isOrderUnknown = (decision: MaybeDecision): boolean => decision?.code === 'order_unknown'
 
 /** Only the user can settle it: by answering, or by checking their broker account. */
@@ -12,7 +12,7 @@ export const needsUser = (decision: MaybeDecision): boolean =>
 /** Broker states after which an order will never change again, besides `filled`. */
 export const DEAD_ORDER_STATES = new Set(['cancelled', 'canceled', 'rejected', 'failed', 'expired'])
 
-const FINALITY = { waiting: 0, unknown: 1, working: 2, settled: 3 } as const
+const FINALITY = { waiting: 0, sending: 1, unknown: 2, working: 3, settled: 4 } as const
 
 function isWorking({ kind, order }: Decision): boolean {
   if (kind !== 'submitted' && kind !== 'max_loss_exit') return false
@@ -23,6 +23,7 @@ function isWorking({ kind, order }: Decision): boolean {
 function finality(decision: Decision): number {
   if (decision.kind === 'pending_approval') return FINALITY.waiting
   if (isOrderUnknown(decision)) return FINALITY.unknown
+  if (decision.kind === 'sending') return FINALITY.sending
   return isWorking(decision) ? FINALITY.working : FINALITY.settled
 }
 
@@ -34,7 +35,7 @@ const progressBeyond = (a: Decision, b: Decision): number =>
 
 /**
  * The later of two copies of one trade's outcome. A trade only moves forward,
- * from waiting to working to filled, so whichever copy is further on is the
+ * from waiting to sent to working to filled, so whichever copy is further on is the
  * later one, whether the stream is down or a poll has yet to run. Otherwise
  * the live one is.
  */

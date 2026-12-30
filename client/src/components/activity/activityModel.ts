@@ -80,6 +80,8 @@ export function categorize(
   switch (decision.kind) {
     case 'submitted':
       return hasEndedUnfilled(decision) ? 'not_traded' : 'trades'
+    case 'sending':
+      return isOrderUnknown(decision) ? 'attention' : 'trades'
     case 'max_loss_exit':
       return 'trades'
     case 'pending_approval':
@@ -173,7 +175,10 @@ export function activityState({ callout, decision }: ActivityItem): OrderStateLa
     if (callout?.parseStatus === 'failed') return { text: 'not read', tone: 'loss' }
     return { text: callout?.parseStatus === 'not_callout' ? 'not a callout' : 'not traded', tone: 'muted' }
   }
+  if (isOrderUnknown(decision)) return { text: 'order state unknown', tone: 'muted' }
   switch (decision.kind) {
+    case 'sending':
+      return { text: 'sent', tone: 'muted' }
     case 'submitted':
       return orderStateLabel(decision.order)
     case 'max_loss_exit':
@@ -181,9 +186,7 @@ export function activityState({ callout, decision }: ActivityItem): OrderStateLa
     case 'pending_approval':
       return { text: 'needs approval', tone: 'muted' }
     case 'execution_failed':
-      return isOrderUnknown(decision)
-        ? { text: 'order state unknown', tone: 'muted' }
-        : { text: 'failed', tone: 'loss' }
+      return { text: 'failed', tone: 'loss' }
     case 'parser_error':
       return { text: 'not read', tone: 'loss' }
     case 'risk_rejected':
