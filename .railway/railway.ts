@@ -7,7 +7,7 @@ const BRANCHES = { production: "main", Staging: "staging", "callout-trader": "re
 // so nothing can start it. Turning one off again deletes it from callout-trader
 // with its variables. The trader needs the ported schema and a sign-in with a
 // password first. README.md has the order for turning one on.
-const CALLOUT_TRADER_RUNS = { trader: false, worker: false };
+const CALLOUT_TRADER_RUNS = { trader: true, worker: false };
 
 // The port callout-trader's site finds its trader on; the trader has no public address.
 const CALLOUT_TRADER_PORT = "3000";
