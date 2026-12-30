@@ -68,6 +68,7 @@ import type { TrackedPosition } from './book/ladder.js';
 import type { AccountRow } from './broker/types.js';
 import { hashSessionToken } from './credentials.js';
 import {
+  CONNECTED,
   accounts,
   allowedEmails,
   callers,
@@ -84,6 +85,7 @@ import {
 } from './db/schema.js';
 import { realizedOptionPnl } from './dailyLoss.js';
 import { brokenConstraint, guardDatabase, isMissingTable, isSaleRefusal } from './db/errors.js';
+import { listenOn } from './db/listen.js';
 import { applyStartupSchema } from './db/startupSchema.js';
 import { openOptionLots, type LotRow, type OpenLotsOptions, type OpenOptionLot } from './lots.js';
 import { parseAlpacaCredentials, serializeAlpacaCredentials, type AlpacaStoredCredentials } from './alpaca/credentials.js';
@@ -527,8 +529,6 @@ export interface TraderDb {
 
 /** Notified by the Listener's insert (server/listener/src/listener/db.py). */
 const MESSAGES_CHANNEL = 'messages_captured';
-/** How long the startup probe gets to come back before notifications are written off. */
-const LISTEN_PROBE_TIMEOUT_MS = 5000;
 
 /** Apply the additive schema changes in db/startupSchema.ts, on a short-lived connection. */
 export async function ensureTraderSchema(): Promise<void> {
@@ -1101,23 +1101,7 @@ class DrizzleTraderDb implements TraderDb {
   }
 
   async listenForMessages(onMessage: () => void): Promise<boolean> {
-    let heard = (): void => {};
-    const delivered = new Promise<boolean>((resolve) => {
-      heard = () => resolve(true);
-    });
-    await this.client.listen(
-      MESSAGES_CHANNEL,
-      () => {
-        heard();
-        onMessage();
-      },
-      onMessage
-    );
-    await this.client.notify(MESSAGES_CHANNEL, 'probe');
-    const timedOut = new Promise<boolean>((resolve) => {
-      setTimeout(() => resolve(false), LISTEN_PROBE_TIMEOUT_MS).unref();
-    });
-    return Promise.race([delivered, timedOut]);
+    return listenOn(this.client, MESSAGES_CHANNEL, onMessage);
   }
 
   async listCallouts(limit: number): Promise<StoredCallout[]> {
@@ -1703,14 +1687,6 @@ const DIRECT_ROBINHOOD_ACCOUNT = {
 } as const;
 
 const ALPACA_ADAPTER = 'alpaca';
-
-/**
- * Whether an account has a connection of record: what the account list shows
- * and what the pipeline fans out over. One rule for every adapter: not
- * disconnected, not refused by its broker (needs reconnect), and holding its own
- * credentials.
- */
-const CONNECTED = sql<boolean>`(${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} and ${accounts.credentials} is not null)`;
 
 const ALPACA_WITHOUT_KEYS = and(
   eq(accounts.adapter, ALPACA_ADAPTER),

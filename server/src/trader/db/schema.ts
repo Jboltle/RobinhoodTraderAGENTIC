@@ -300,3 +300,11 @@ export const allowedEmails = pgTable('allowed_emails', {
   email: text('email').primaryKey(),
   addedAt: isoTimestamp('added_at').notNull().defaultNow(),
 });
+
+/**
+ * Whether an account has a connection of record: what the account list shows
+ * and what the pipeline fans out over. One rule for every adapter: not
+ * disconnected, not refused by its broker (needs reconnect), and holding its own
+ * credentials.
+ */
+export const CONNECTED = sql<boolean>`(${accounts.disconnectedAt} is null and not ${accounts.needsReconnect} and ${accounts.credentials} is not null)`;
