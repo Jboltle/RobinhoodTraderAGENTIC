@@ -1,4 +1,4 @@
-import { and, eq, getTableColumns, inArray, sql } from 'drizzle-orm';
+import { and, eq, getTableColumns, getTableName, inArray, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 
 import type { CallerTables, Signals } from './callerDirectory.js';
@@ -41,14 +41,19 @@ export const postgresCallerTables = (db: PostgresJsDatabase, roster: CallerRoste
   async findOrCreateCallers(identities) {
     if (identities.length === 0) return new Map();
     const byName = new Map(identities.map((identity) => [identity.nameKey, identity]));
-    await db
-      .insert(roster)
-      .values(inKeyOrder(byName).map(({ nameKey, displayName }) => ({ nameKey, displayName, lastSeenAt: sql`now()` })))
-      .onConflictDoNothing({ target: roster.nameKey });
+    const keys = [...byName.keys()];
+    // callout-trader keeps people in relaydesk_callers by hand; feeds are signals
+    // in caller_signals, not new roster rows (docs/ops/relaydesk-feeds.md).
+    if (getTableName(roster) !== 'relaydesk_callers') {
+      await db
+        .insert(roster)
+        .values(inKeyOrder(byName).map(({ nameKey, displayName }) => ({ nameKey, displayName, lastSeenAt: sql`now()` })))
+        .onConflictDoNothing({ target: roster.nameKey });
+    }
     const rows = await db
       .select({ id: roster.id, nameKey: roster.nameKey, displayName: roster.displayName })
       .from(roster)
-      .where(inArray(roster.nameKey, [...byName.keys()]));
+      .where(inArray(roster.nameKey, keys));
     return new Map(rows.flatMap(({ nameKey, ...caller }) => (nameKey === null ? [] : [[nameKey, caller] as const])));
   },
 

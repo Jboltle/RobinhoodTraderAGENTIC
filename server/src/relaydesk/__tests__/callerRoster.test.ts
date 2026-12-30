@@ -28,10 +28,9 @@ describe('profileListSql', () => {
     expect(profileListSql('relaydesk_callers')).not.toContain('discord_author_id');
   });
 
-  it('omits lone signal-only rows from the Callers page', () => {
-    expect(relaydeskTradingCallersSql()).toContain('caller_signals');
-    expect(relaydeskTradingCallersSql()).toContain('followed_caller_ids');
-    expect(relaydeskTradingCallersSql()).toMatch(/signal_name[\s\S]*display_name/);
+  it('lists only the people table, not caller_signals feeds', () => {
+    expect(relaydeskTradingCallersSql()).toContain('relaydesk_callers');
+    expect(relaydeskTradingCallersSql()).not.toContain('caller_signals');
   });
 });
 

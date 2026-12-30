@@ -28,28 +28,11 @@ export const CALLER_ROSTER_PROBE_SQL = `select
   to_regclass('public.relaydesk_callers') is not null as renamed_roster_exists`;
 
 /**
- * Traders on callout-trader: people in `relaydesk_callers`, not every feed the
- * worker auto-grouped into its own row (strategies like Dogwalker are signals).
- * Include someone with several feeds, anyone already followed, or a lone feed
- * whose name is not exactly the card title (e.g. "Shaymal Alerts" → Shaymal).
+ * People the operator seeded in `relaydesk_callers`. Feeds/strategies live in
+ * `caller_signals` only; the ingest worker does not insert feed names here.
  */
 export function relaydeskTradingCallersSql(): string {
-  return `select c.id::text as id, c.display_name, c.last_seen_at
-from public.relaydesk_callers c
-where exists (
-  select 1 from public.caller_signals cs where cs.caller_id = c.id and not cs.is_test
-)
-and (
-  (select count(*) from public.caller_signals cs where cs.caller_id = c.id and not cs.is_test) > 1
-  or exists (select 1 from public.accounts a where c.id = any(a.followed_caller_ids))
-  or not (
-    (select count(*) from public.caller_signals cs where cs.caller_id = c.id and not cs.is_test) = 1
-    and lower(trim((select cs.signal_name from public.caller_signals cs
-                     where cs.caller_id = c.id and not cs.is_test limit 1)))
-        = lower(trim(c.display_name))
-  )
-)
-order by c.display_name`;
+  return `select id::text as id, display_name, last_seen_at from public.relaydesk_callers order by display_name`;
 }
 
 /** Columns the Callers page needs. RelayDesk rename tables may lack Discord columns. */

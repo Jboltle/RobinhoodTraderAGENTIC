@@ -95,7 +95,7 @@ describe('PostgresIngestStore', () => {
     expect(onFeedChanges).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ kind: 'renamed', newName: CALLER_NAME })]);
   });
 
-  it('writes a new Caller on the renamed roster, not the Discord callers table', async () => {
+  it('does not insert feed names into relaydesk_callers, only looks up seeded people', async () => {
     const event = eventFrom('a');
     const entry = { ...event, raw: { ...event.raw, eventType: 'entry' } };
     const answer: Answer = async ({ text }) => {
@@ -106,7 +106,7 @@ describe('PostgresIngestStore', () => {
     };
     await new PostgresIngestStore(() => fakeClient(statements, answer)).insertNew([entry]);
 
-    expect(statements.some(({ text }) => text.includes('insert into "relaydesk_callers"'))).toBe(true);
+    expect(statements.some(({ text }) => text.includes('insert into "relaydesk_callers"'))).toBe(false);
     expect(statements.some(({ text }) => text.includes('insert into "callers"'))).toBe(false);
   });
 
