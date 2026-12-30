@@ -90,6 +90,11 @@ end
 $trades_message$`,
   },
   {
+    name: '20260830150000_recap_insights_content',
+    sql: `alter table if exists public.recap_insights
+  add column if not exists content text`,
+  },
+  {
     name: '20261229220000_password_sign_in',
     sql: `do $password$
 begin
