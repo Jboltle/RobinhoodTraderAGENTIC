@@ -31,6 +31,9 @@ export const Route = createFileRoute('/')({ component: Dashboard, ssr: false })
 
 /** Fallback cadence; the SSE `book` frame invalidates this query on every change. */
 const BOOK_POLL_MS = 60_000
+/** Alpaca rate limits: account totals do not need a live broker read every minute. */
+const PORTFOLIO_POLL_MS = 3 * 60_000
+const PORTFOLIO_POLL_ERROR_MS = 3 * 60_000
 
 /** One screen's worth: the book sits below them, and Activity lists every one. */
 const PENDING_SHOWN = 5
@@ -383,12 +386,13 @@ const USD = new Intl.NumberFormat(undefined, {
 })
 
 function PortfolioSummaryBar() {
-  // Polled: totals aren't on the SSE stream. A minute is fresh enough while
-  // the read is succeeding. A failed read is tried again in about 10 seconds.
+  // Polled: totals aren't on the SSE stream. Position PnL on the dashboard
+  // comes from the stream; this is account value / open count only.
   const portfolio = useQuery<PortfolioSummary>({
     queryKey: ['portfolio'],
     queryFn: fetchPortfolio,
-    refetchInterval: (query) => (query.state.status === 'error' ? 10_000 : 60_000),
+    refetchInterval: (query) =>
+      query.state.status === 'error' ? PORTFOLIO_POLL_ERROR_MS : PORTFOLIO_POLL_MS,
     retry: false,
   })
   const data = portfolio.data

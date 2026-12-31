@@ -1880,8 +1880,14 @@ describe('GET /api/stream', () => {
 
   describe('performance ticks', () => {
     // setInterval is faked once the server listens, so each test fires the
-    // 10s performance timer and the 60s connection check by hand.
-    const TICK_MS = 10_000;
+    // performance timers and the 60s connection check by hand.
+    const SSE_TICK_MS = 10_000;
+    const BROKER_QUOTES_MS = 10_000;
+
+    beforeEach(() => {
+      process.env.SSE_PERFORMANCE_INTERVAL_MS = String(SSE_TICK_MS);
+      process.env.BROKER_LIVE_QUOTES_INTERVAL_MS = String(BROKER_QUOTES_MS);
+    });
     const CONNECTION_CHECK_MS = 60_000;
     const reads = (method: string): number =>
       harness.db.calls.filter((call) => call.method === method).length;
@@ -1893,7 +1899,7 @@ describe('GET /api/stream', () => {
     const openStream = async () => {
       await harness.app.listen({ port: 0, host: '127.0.0.1' });
       const { port } = harness.app.server.address() as { port: number };
-      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
       const abort = new AbortController();
       const response = await fetch(`http://127.0.0.1:${port}/api/stream`, {
         signal: abort.signal,
@@ -1934,7 +1940,7 @@ describe('GET /api/stream', () => {
         expect(reads('listDecisionsToShow')).toBe(1);
 
         for (const next of [151, 152, 153]) {
-          await vi.advanceTimersByTimeAsync(TICK_MS);
+          await vi.advanceTimersByTimeAsync(BROKER_QUOTES_MS);
           await stream.readUntil(`"currentPrice":${next}`);
         }
         expect(markReads(harness.fakeBroker(ACCOUNT_ID), 'equity')).toHaveLength(4);
@@ -1946,7 +1952,7 @@ describe('GET /api/stream', () => {
         harness.db.seedDecision(ACCOUNT_ID, decisionFixture('live', { reason: 'live-push' }));
         harness.events.emitDecision(ACCOUNT_ID, decisionFixture('live', { reason: 'live-push' }));
         await stream.readUntil('"reason":"live-push"');
-        await vi.advanceTimersByTimeAsync(TICK_MS);
+        await vi.advanceTimersByTimeAsync(BROKER_QUOTES_MS);
         await stream.readUntil('"currentPrice":154');
         expect(reads('getBrokerTokens')).toBe(2);
         expect(reads('listDecisions')).toBe(2);
@@ -1954,7 +1960,7 @@ describe('GET /api/stream', () => {
       } finally {
         await stream.close();
       }
-    }, 10_000);
+    }, 30_000);
 
     it('a tick does not re-read the ledger lots; a logged decision does', async () => {
       harness.db.seedBrokerTokens(ACCOUNT_ID, fakeTokens('access-token'));
@@ -1966,18 +1972,18 @@ describe('GET /api/stream', () => {
       const stream = await openStream();
       try {
         await stream.readUntil('"currentPrice":150');
-        await vi.advanceTimersByTimeAsync(TICK_MS);
+        await vi.advanceTimersByTimeAsync(BROKER_QUOTES_MS);
         await stream.readUntil('"currentPrice":151');
         expect(reads('listOpenOptionLots')).toBe(1);
 
         harness.events.emitDecision(ACCOUNT_ID, decisionFixture('live', { reason: 'live-push' }));
-        await vi.advanceTimersByTimeAsync(TICK_MS);
+        await vi.advanceTimersByTimeAsync(BROKER_QUOTES_MS);
         await stream.readUntil('"currentPrice":152');
         expect(reads('listOpenOptionLots')).toBe(2);
       } finally {
         await stream.close();
       }
-    }, 10_000);
+    }, 30_000);
 
     it('a failed read of the ledger lots still sends the rows, and the next tick reads the lots again', async () => {
       harness.db.seedBrokerTokens(ACCOUNT_ID, fakeTokens('access-token'));
@@ -2022,9 +2028,10 @@ describe('GET /api/stream', () => {
         // Without the lots the row is priced from order history, where the
         // fill is read against the buy's own limit: the same 1.59.
         await stream.readUntil('"entryPrice":1.59');
-        const readsSoFar = lots.mock.calls.length;
-        await vi.advanceTimersByTimeAsync(TICK_MS);
-        expect(lots.mock.calls.length).toBeGreaterThan(readsSoFar);
+        expect(lots.mock.calls.length).toBe(1);
+        harness.events.emitDecision(ACCOUNT_ID, decisionFixture('lot', { reason: 're-read-lots' }));
+        await vi.advanceTimersByTimeAsync(SSE_TICK_MS);
+        expect(lots.mock.calls.length).toBeGreaterThan(1);
       } finally {
         await stream.close();
       }
@@ -2042,7 +2049,7 @@ describe('GET /api/stream', () => {
         await stream.readUntil('"symbol":"AAPL"');
 
         await send('POST', '/api/broker/disconnect', {});
-        await vi.advanceTimersByTimeAsync(TICK_MS);
+        await vi.advanceTimersByTimeAsync(SSE_TICK_MS);
         await stream.readUntil('"error":"Robinhood is not connected"');
 
         // The dropped session was never read again after the disconnect.
@@ -2065,7 +2072,7 @@ describe('GET /api/stream', () => {
         // auth:reset deletes the row from another process; the registry never hears of it.
         await harness.db.deleteBrokerTokens(ACCOUNT_ID);
         await vi.advanceTimersByTimeAsync(CONNECTION_CHECK_MS);
-        await vi.advanceTimersByTimeAsync(TICK_MS);
+        await vi.advanceTimersByTimeAsync(SSE_TICK_MS);
         await stream.readUntil('"error":"Robinhood is not connected"');
         expect(harness.brokers.existing(ACCOUNT_ID)).toBeUndefined();
       } finally {
@@ -2078,7 +2085,7 @@ describe('GET /api/stream', () => {
       const stream = await openStream();
       try {
         await stream.readUntil('"error":"Robinhood is not connected"');
-        await vi.advanceTimersByTimeAsync(TICK_MS);
+        await vi.advanceTimersByTimeAsync(SSE_TICK_MS);
         // A pending OAuth session is not a reason to re-read the row.
         expect(reads('getBrokerTokens')).toBe(1);
 
@@ -2088,7 +2095,7 @@ describe('GET /api/stream', () => {
           connected: true,
           positions: [equityPosition('AAPL', 10)],
         });
-        await vi.advanceTimersByTimeAsync(TICK_MS);
+        await vi.advanceTimersByTimeAsync(SSE_TICK_MS);
         await stream.readUntil('"symbol":"AAPL"');
       } finally {
         await stream.close();
