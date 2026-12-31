@@ -13,6 +13,11 @@ import { join, normalize } from 'node:path'
 
 const PORT = Number(process.env.PORT ?? 3001)
 const TRADER_URL = (process.env.API_URL ?? '').replace(/\/$/, '')
+/**
+ * Bun ends a response that is quiet for 10 s, and the live stream often is. This is
+ * longer than the trader's 20 s heartbeat, and still ends a stream whose trader is gone.
+ */
+const STREAM_IDLE_SECONDS = 60
 const CLIENT_DIR = join(import.meta.dir, 'dist/client')
 const INDEX_HTML = join(CLIENT_DIR, 'index.html')
 // Browser cannot reach Railway private DNS; leave those on same-origin + proxy.
@@ -72,6 +77,8 @@ async function proxyToTrader(req: Request, url: URL): Promise<Response> {
       // A redeploy replaces the trader's container without closing connections
       // to the old one. A request sent on a kept one would wait forever.
       keepalive: false,
+      // Without this the trader keeps serving a stream nobody reads any more.
+      signal: req.signal,
     } as RequestInit)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'trader unreachable'
@@ -133,7 +140,7 @@ async function serveStatic(req: Request, pathname: string): Promise<Response | n
 Bun.serve({
   port: PORT,
   hostname: '0.0.0.0',
-  async fetch(req: Request): Promise<Response> {
+  async fetch(req: Request, server): Promise<Response> {
     const url = new URL(req.url)
     const { pathname } = url
 
@@ -142,6 +149,7 @@ Bun.serve({
     }
 
     if (pathname.startsWith('/api/')) {
+      if (pathname === '/api/stream') server.timeout(req, STREAM_IDLE_SECONDS)
       return proxyToTrader(req, url)
     }
 
