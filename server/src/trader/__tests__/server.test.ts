@@ -1714,11 +1714,15 @@ describe('GET /api/stream', () => {
       },
     });
 
+    const SSE_TICK_MS = 5_000;
+    process.env.SSE_PERFORMANCE_INTERVAL_MS = String(SSE_TICK_MS);
+    process.env.BROKER_LIVE_QUOTES_INTERVAL_MS = String(SSE_TICK_MS);
     await harness.app.listen({ port: 0, host: '127.0.0.1' });
     const { port } = harness.app.server.address() as { port: number };
     const abort = new AbortController();
 
     try {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
       const response = await fetch(`http://127.0.0.1:${port}/api/stream`, {
         signal: abort.signal,
         headers: { authorization: `Bearer ${TOKEN}` },
@@ -1737,13 +1741,19 @@ describe('GET /api/stream', () => {
       expect(buffer).toContain('"positions":null');
       expect(buffer.toLowerCase()).not.toContain('robinhood');
 
-      await readUntil((text) => text.includes('"symbol":"AAPL"') && text.includes('"error":null'));
+      await vi.advanceTimersByTimeAsync(SSE_TICK_MS);
+      await readUntil(
+        (text) => text.includes('"symbol":"AAPL"') && text.includes('"error":null')
+      );
       expect(reads).toBe(2);
     } finally {
+      vi.useRealTimers();
+      delete process.env.SSE_PERFORMANCE_INTERVAL_MS;
+      delete process.env.BROKER_LIVE_QUOTES_INTERVAL_MS;
       abort.abort();
       await harness.app.close();
     }
-  }, 10_000);
+  }, 15_000);
 
   it('logs a failed stream write and the next connection still delivers decisions', async () => {
     harness.db.seedDecision(ACCOUNT_ID, decisionFixture('seed', { reason: 'after-reconnect' }));
