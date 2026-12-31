@@ -58,3 +58,15 @@ test("callout-trader allows Robinhood connect and Alpaca paper", async () => {
   assert.deepEqual(variables.TRADE_EXECUTION_MODE, APPROVAL);
   assert.deepEqual(variables.ALPACA_API_KEY, { type: "preserve" });
 });
+
+test("callout-trader wires Postgres as DATABASE_URL, not legacy SUPABASE_DB_URL", async () => {
+  const { resources = [] } = await evaluate("callout-trader", "plan");
+  const trader = resources.flat().find((resource) => resource.name === "RobinhoodTradingServer");
+  const worker = resources.flat().find((resource) => resource.name === "RelayDeskWorker");
+  const traderVars = (trader as { variables?: Record<string, unknown> }).variables ?? {};
+  const workerVars = (worker as { variables?: Record<string, unknown> }).variables ?? {};
+  assert.ok(traderVars.DATABASE_URL);
+  assert.equal(traderVars.SUPABASE_DB_URL, undefined);
+  assert.ok(workerVars.DATABASE_URL);
+  assert.equal(workerVars.SUPABASE_DB_URL, undefined);
+});
