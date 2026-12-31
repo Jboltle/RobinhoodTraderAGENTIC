@@ -84,9 +84,15 @@ const APPROVE_AGAIN = 'The trade is still waiting: approve it again to retry.';
 const PERFORMANCE_HISTORY_LIMIT = 500;
 // ponytail: fixed cadences; make these settings if anyone ever needs to
 // tune them.
-const SSE_PERFORMANCE_INTERVAL_MS = 10_000;
-/** One extra read after a 429, sooner than the regular tick, so the notice does not sit. */
-const BROKER_BUSY_RETRY_MS = 1_000;
+const intervalMs = (name: string, fallback: number): number => {
+  const parsed = Number(process.env[name]);
+  return Number.isFinite(parsed) && parsed >= 5_000 ? parsed : fallback;
+};
+/** How often the stream may call the broker for live marks and account reads. */
+const brokerLiveQuotesIntervalMs = (): number =>
+  intervalMs('BROKER_LIVE_QUOTES_INTERVAL_MS', 3 * 60_000);
+/** Between broker refreshes, resend the last performance rows (entry + last mark). */
+const ssePerformanceIntervalMs = (): number => intervalMs('SSE_PERFORMANCE_INTERVAL_MS', 30_000);
 const SSE_HEARTBEAT_INTERVAL_MS = 20_000;
 /**
  * How often a cached connection (an open stream, the status/portfolio polls)
@@ -712,14 +718,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // reconnect. One log, then the response ends.
     let finished = false;
     const timers: ReturnType<typeof setInterval>[] = [];
-    let busyRetry: ReturnType<typeof setTimeout> | undefined;
     let unsubscribe = (): void => undefined;
     let unsubscribeBook = (): void => undefined;
     const stop = (): void => {
       if (finished) return;
       finished = true;
       for (const timer of timers) clearInterval(timer);
-      clearTimeout(busyRetry);
       unsubscribe();
       unsubscribeBook();
       try {
@@ -787,7 +791,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       return cached === null ? live?.session.isConnected() === true : live?.broker !== cached;
     };
 
-    let retriedBusy = false;
+    let cachedPerformance: PerformanceRow[] | null = null;
+    let lastBrokerPerformanceAt = 0;
     const pushPerformance = async (): Promise<void> => {
       try {
         let tools = connection;
@@ -798,7 +803,16 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         if (tools === null) {
           // No connection of record (disconnected, or the row was removed):
           // an error frame, never data from a session that outlived its row.
+          cachedPerformance = null;
+          lastBrokerPerformanceAt = 0;
           sendPerformance({ positions: null, error: notConnectedError(deps, account) });
+          return;
+        }
+        const brokerFresh =
+          cachedPerformance === null ||
+          Date.now() - lastBrokerPerformanceAt >= brokerLiveQuotesIntervalMs();
+        if (!brokerFresh && cachedPerformance) {
+          sendPerformance({ positions: cachedPerformance, error: null });
           return;
         }
         // A failed read is not kept: the next tick tries again.
@@ -811,26 +825,21 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         lots ??= deps.db.listOpenOptionLots(accountId).catch((err: unknown) => {
           lots = undefined;
           throw err;
-        });
+          });
         const read = { tools, history, lots };
         const positions = await collectPerformance(read.tools, read.history, read.lots);
-        retriedBusy = false;
-        clearTimeout(busyRetry);
-        busyRetry = undefined;
+        cachedPerformance = positions;
+        lastBrokerPerformanceAt = Date.now();
         sendPerformance({ positions, error: null });
       } catch (err) {
         // Keep the stream alive with an error shape. A 429 names no broker
         // and carries no positions, so the page does not zero the card or
-        // blame Robinhood. One sooner read follows; the regular tick keeps
-        // trying after that, and a good read clears the notice.
-        sendPerformance({ positions: null, error: readFailure(account, err) });
-        if (err instanceof BrokerBusyError && !retriedBusy && !finished) {
-          retriedBusy = true;
-          busyRetry = setTimeout(() => {
-            busyRetry = undefined;
-            void pushPerformance();
-          }, BROKER_BUSY_RETRY_MS);
+        // blame Robinhood. The next scheduled tick retries; no tight loop.
+        if (cachedPerformance) {
+          sendPerformance({ positions: cachedPerformance, error: readFailure(account, err) });
+          return;
         }
+        sendPerformance({ positions: null, error: readFailure(account, err) });
       }
     };
 
@@ -842,6 +851,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         connection = undefined;
         history = undefined;
         lots = undefined;
+        lastBrokerPerformanceAt = 0;
       },
       onStage: (event) => send('stage', event),
     });
@@ -852,7 +862,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // ponytail: per-connection timers — N clients means N× Robinhood quote
     // traffic. Fine at invite-only scale; upgrade path is one shared broadcast
     // loop per account gated on client count. Zero clients = zero timers either way.
-    timers.push(setInterval(() => void pushPerformance(), SSE_PERFORMANCE_INTERVAL_MS));
+    timers.push(setInterval(() => void pushPerformance(), ssePerformanceIntervalMs()));
     timers.push(setInterval(() => writeFrame(': heartbeat\n\n'), SSE_HEARTBEAT_INTERVAL_MS));
     // A row removed out of process (auth:reset) leaves the registry alone, so
     // an id-only existence check, which never fetches the token blob, backs

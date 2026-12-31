@@ -187,6 +187,18 @@ describe('an outage', () => {
     expect(isDown(queryClient)).toBe(false)
   })
 
+  test('performance frames clear the outage banner without a decisions snapshot', async () => {
+    const { queryClient } = renderStream({ enabled: true, viewedAccountId: 'a' })
+    await vi.advanceTimersByTimeAsync(PAST_NOTICE_MS)
+    expect(isDown(queryClient)).toBe(true)
+
+    opened[0]!.push(
+      `event: performance\ndata: ${JSON.stringify({ positions: [{ symbol: 'AAPL' }], error: null })}\n\n`,
+    )
+    await vi.advanceTimersByTimeAsync(0)
+    expect(isDown(queryClient)).toBe(false)
+  })
+
   test('a dropped stream is not left down once the next connection sends decisions', async () => {
     const { queryClient } = renderStream({ enabled: true, viewedAccountId: 'a' })
     await vi.advanceTimersByTimeAsync(0)
