@@ -127,18 +127,29 @@ afterEach(() => {
   cleanup()
 })
 
-test('a busy portfolio notice clears on the read about 10 seconds later', async () => {
-  api.fetchBook.mockResolvedValue(EMPTY_BOOK)
-  api.fetchPortfolio
-    .mockRejectedValueOnce(new Error('the broker is busy'))
-    .mockResolvedValue({ portfolioValueUsd: 20, openPositions: 0 })
-  const { container } = await renderDashboard()
-  await waitFor(() => expect(container.textContent).toContain('Portfolio unavailable (the broker is busy)'))
-  expect(api.fetchPortfolio).toHaveBeenCalledTimes(1)
+test('a busy portfolio notice clears on the next scheduled portfolio poll', async () => {
+  const PORTFOLIO_POLL_MS = 3 * 60_000
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  try {
+    api.fetchBook.mockResolvedValue(EMPTY_BOOK)
+    api.fetchPortfolio
+      .mockRejectedValueOnce(new Error('the broker is busy'))
+      .mockResolvedValue({ portfolioValueUsd: 20, openPositions: 0 })
+    const { container } = await renderDashboard()
+    await waitFor(() =>
+      expect(container.textContent).toContain('Portfolio unavailable (the broker is busy)'),
+    )
+    expect(api.fetchPortfolio).toHaveBeenCalledTimes(1)
 
-  await waitFor(() => expect(container.textContent).not.toContain('Portfolio unavailable'), { timeout: 15_000 })
-  expect(container.textContent).toContain('$20.00')
-}, 20_000)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PORTFOLIO_POLL_MS)
+    })
+    await waitFor(() => expect(container.textContent).not.toContain('Portfolio unavailable'))
+    expect(container.textContent).toContain('$20.00')
+  } finally {
+    vi.useRealTimers()
+  }
+})
 
 test('figures that have not loaded read as placeholders, on first load and after an account switch', async () => {
   let answerBook = pendingBook()

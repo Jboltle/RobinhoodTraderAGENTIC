@@ -74,13 +74,19 @@ async function streamUntilAborted(
       if (!response.ok || !response.body) {
         throw new Error(`stream failed: ${response.status}`)
       }
-      await readFrames(response.body, (event, data) => {
-        // A frame already read when the stream was closed belongs to the
-        // account that was being viewed then; it must not reach the cache.
-        if (signal.aborted) return
-        applyEvent(queryClient, event, data)
-        if (event === 'decisions') outage.end()
-      })
+      await readFrames(
+        response.body,
+        (event, data) => {
+          // A frame already read when the stream was closed belongs to the
+          // account that was being viewed then; it must not reach the cache.
+          if (signal.aborted) return
+          applyEvent(queryClient, event, data)
+          outage.end()
+        },
+        () => {
+          if (!signal.aborted) outage.end()
+        },
+      )
     } catch {
       // Server restart, sleep, token refresh mid-flight: retry until unmounted.
     }
@@ -119,6 +125,7 @@ function trackOutage(queryClient: QueryClient, signal: AbortSignal): OutageTrack
 async function readFrames(
   body: ReadableStream<Uint8Array>,
   onFrame: (event: string, data: string) => void,
+  onComment?: () => void,
 ): Promise<void> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
@@ -143,6 +150,7 @@ async function readFrames(
         // Anything else is a comment (the server's heartbeat) — ignore it.
       }
       if (dataLines.length > 0) onFrame(event, dataLines.join('\n'))
+      else if (frame.trimStart().startsWith(':')) onComment?.()
     }
   }
 }
